@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-16
+
+### Fixed
+
+- The sidebar is readable again in dark mode: Windows could draw a light backdrop behind it, leaving white text on light grey.
+- Home shows "Listening" the moment you press the talk key, and its bars follow your voice from the start, even when you are dictating into another app. They now use the same microphone level as the floating pill.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added
@@ -83,7 +90,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.0...v1.0.1

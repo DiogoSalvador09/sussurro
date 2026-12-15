@@ -339,6 +339,7 @@ struct Hub {
     notice: Option<Notice>,
     /// Window focus last frame (re-reads the startup setting when it comes back).
     focused: bool,
+    minimized_now: bool,
     /// Minimized or in the background: repaint at most once a second.
     background: bool,
     // History page
@@ -492,6 +493,7 @@ impl Hub {
             autostart: config::autostart_enabled(),
             notice: None,
             focused: true,
+            minimized_now: false,
             background: false,
             search: String::new(),
             confirm_clear: false,
@@ -2645,6 +2647,7 @@ impl eframe::App for Hub {
         self.focused = focused;
         self.maximized = maximized;
         self.background = self.shot.is_none() && (minimized || !focused);
+        self.minimized_now = self.shot.is_none() && minimized;
         self.poll(&ctx, false);
         if self.shot_listening() {
             self.phase = "listening".into();
@@ -2662,7 +2665,8 @@ impl eframe::App for Hub {
             self.meter_for = None;
         }
         // The voice card listens only while you talk, with Home open and the window not minimized.
-        let want_live = self.shot.is_none() && self.welcome.is_none() && self.page == Page::Home && self.phase == "listening" && !minimized;
+        let shared = crate::livelevel::read();
+        let want_live = shared.is_none() && self.shot.is_none() && self.welcome.is_none() && self.page == Page::Home && self.phase == "listening" && !minimized;
         if want_live && self.live.is_none() {
             self.live = Some(BackgroundMeter::spawn_level_only(self.settings.mic.clone()));
         } else if !want_live && self.live.is_some() {
@@ -2673,13 +2677,17 @@ impl eframe::App for Hub {
         // Mic level for the Settings meter: jumps up at once, falls back gently.
         let raw = self.meter.as_ref().map(BackgroundMeter::level).unwrap_or(0.0);
         self.mic_level = if raw > self.mic_level { raw } else { self.mic_level * 0.88 + raw * 0.12 };
-        let live_raw = self.live.as_ref().map(BackgroundMeter::level).unwrap_or(0.0);
+        // The engine's own level (shared memory) when it has one: instant, no second microphone.
+        let live_raw = match shared {
+            Some(v) if self.phase == "listening" => v,
+            _ => self.live.as_ref().map(BackgroundMeter::level).unwrap_or(0.0),
+        };
         self.live_level = if live_raw > self.live_level { live_raw } else { self.live_level * 0.8 + live_raw * 0.2 };
         let wave_moving = self.tick_wave();
         // Pill bars: your voice while you talk (the real level when Home is listening), the
         // mic level on Settings.
         let target = if self.phase == "listening" {
-            if self.live.is_some() { 0.2 + 0.8 * self.live_level } else { 0.55 + 0.35 * (t * 7.3).sin().abs() }
+            if self.live.is_some() || shared.is_some() { 0.2 + 0.8 * self.live_level } else { 0.55 + 0.35 * (t * 7.3).sin().abs() }
         } else if self.page == Page::Settings {
             self.mic_level
         } else {
@@ -2701,7 +2709,7 @@ impl eframe::App for Hub {
             full.left()
         } else {
             // With Mica the rail is partly see-through so the backdrop shows; otherwise solid.
-            let rail = if self.mica { Color32::from_rgba_unmultiplied(p.rail.r(), p.rail.g(), p.rail.b(), if self.dark { 110 } else { 120 }) } else { p.rail };
+            let rail = if self.mica { Color32::from_rgba_unmultiplied(p.rail.r(), p.rail.g(), p.rail.b(), if self.dark { 228 } else { 214 }) } else { p.rail };
             egui::Panel::left("nav")
                 .exact_size(RAIL_W)
                 .resizable(false)
@@ -2809,10 +2817,14 @@ impl eframe::App for Hub {
             || self.welcome == Some(1)
             || self.live.is_some()
             || wave_moving;
-        let every = if self.background {
+        // Minimized: once a second. Behind another app (you're dictating into it): keep
+        // up with the engine, so "Listening" shows the moment you press the keys.
+        let every = if self.minimized_now {
             Duration::from_secs(1)
         } else if moving {
             Duration::from_millis(16)
+        } else if self.background {
+            Duration::from_millis(250)
         } else {
             Duration::from_millis(300)
         };
@@ -3055,7 +3067,10 @@ mod chrome {
                 f(hwnd as HWND, &m);
             }
         }
-        set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
+        let ok = set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW);
+        // Again after the backdrop, so Windows draws its dark Mica under a dark app.
+        set_dark(hwnd, dark);
+        ok
     }
 }
 

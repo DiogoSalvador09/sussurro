@@ -317,6 +317,7 @@ impl Pill {
         }
         if state == PillState::Listening {
             let lvl = level.map(audio::level_of).unwrap_or(0.0);
+            crate::livelevel::publish(lvl);
             const SHAPE: [f32; BARS] = [0.55, 0.85, 1.0, 0.8, 0.6];
             for i in 0..BARS {
                 let wobble = 0.72 + 0.28 * (t * (7.0 + i as f32 * 1.7) + i as f32 * 1.3).sin();
@@ -687,6 +688,9 @@ impl App {
             Phase::Transcribing | Phase::Pasting => "working",
             Phase::Idle => "idle",
         };
+        if phase != "listening" {
+            crate::livelevel::publish(0.0);
+        }
         let line = format!("{}\n{phase}", self.status_line().trim_start_matches("Sussurro: "));
         // Atomic, so the window never reads half a line.
         if crate::update::write_atomic(&config::status_path(), line.as_bytes()).is_err() {

@@ -18,6 +18,7 @@ mod config;
 mod history;
 mod hotkey;
 mod install;
+mod livelevel;
 mod model;
 mod paste;
 mod render;
