@@ -1,0 +1,151 @@
+# Builds sussurro.exe on Windows and publishes it as a GitHub Release.
+#
+# Runs when a version tag is pushed (git tag v1.0.0 && git push origin v1.0.0),
+# or by hand from the Actions tab with a tag name.
+#
+# The asset names are a fixed contract with the app's updater, which downloads
+# exactly `sussurro-windows-x64.exe` and checks it against
+# `sussurro-windows-x64.exe.sha256`. Do not rename them.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release, e.g. v1.0.0 (created on the current commit if it does not exist)"
+        required: true
+
+permissions:
+  contents: write # create the release and upload assets
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+  # Pinned Vulkan SDK. 1.4.309.0 is the version install-vulkan-sdk lists as known working.
+  VULKAN_SDK_VERSION_PIN: "1.4.309.0"
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@v6
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      # Exports VULKAN_SDK and adds its bin folder (glslc) to PATH.
+      # whisper.cpp's ggml-vulkan backend needs both at build time.
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: ${{ env.VULKAN_SDK_VERSION_PIN }}
+          cache: true
+
+      # cl.exe, link.exe and rc.exe on PATH for CMake, cc and embed-resource.
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # Ninja instead of MSBuild: MSBuild hits Windows' 260-character path limit
+      # inside ggml-vulkan's shader generator. cmake/ninja.cmake reads
+      # CMAKE_MAKE_PROGRAM from the environment for every nested CMake run.
+      - name: Install Ninja
+        run: |
+          choco install ninja --no-progress -y
+          $ninja = (Get-Command ninja).Source
+          "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
+          "CMAKE_MAKE_PROGRAM=$ninja" >> $env:GITHUB_ENV
+          "CMAKE_TOOLCHAIN_FILE=${{ github.workspace }}\cmake\ninja.cmake" >> $env:GITHUB_ENV
+
+      # bindgen (whisper-rs-sys) needs libclang. LLVM ships on GitHub's Windows
+      # images; fall back to the libclang wheel if it is ever missing.
+      - name: Locate libclang
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvm\libclang.dll") {
+            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+          } else {
+            python -m pip install --quiet libclang
+            $native = python -c "import clang, os; print(os.path.join(os.path.dirname(clang.__file__), 'native'))"
+            "LIBCLANG_PATH=$native" >> $env:GITHUB_ENV
+          }
+
+      - name: Show toolchain
+        run: |
+          rustc --version
+          cargo --version
+          cmake --version
+          ninja --version
+          Write-Host "VULKAN_SDK=$env:VULKAN_SDK"
+          Write-Host "LIBCLANG_PATH=$env:LIBCLANG_PATH"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --release --locked
+
+      # The updater expects these exact names. The .sha256 file holds only the
+      # lowercase hex digest, with no file name and no trailing newline.
+      - name: Package
+        run: |
+          Copy-Item target\release\sussurro.exe sussurro-windows-x64.exe
+          $hash = (Get-FileHash sussurro-windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$PWD\sussurro-windows-x64.exe.sha256", $hash)
+          Write-Host "sha256 $hash"
+
+      # Release notes come from the CHANGELOG.md section whose heading matches the
+      # tag without its leading "v", e.g. "## [1.0.0] - 2026-12-15" for v1.0.0.
+      - name: Extract release notes
+        id: notes
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $lines = Get-Content CHANGELOG.md -Encoding utf8
+          $out = New-Object System.Collections.Generic.List[string]
+          $inside = $false
+          foreach ($line in $lines) {
+            # Stop at the next version heading or the link definitions at the end.
+            if ($inside -and $line -match '^\[[^\]]+\]: ') { break }
+            if ($line -match '^## \[') {
+              if ($inside) { break }
+              if ($line -match ('^## \[' + [regex]::Escape($version) + '\]')) { $inside = $true; continue }
+            }
+            if ($inside) { $out.Add($line) }
+          }
+          $body = ($out -join "`n").Trim()
+          if ($body) {
+            [System.IO.File]::WriteAllText("$PWD\RELEASE_NOTES.md", $body)
+            "found=true" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "No CHANGELOG.md section for $version; using generated notes."
+            "found=false" >> $env:GITHUB_OUTPUT
+          }
+
+      # Creates the release, or updates it (and replaces the assets) if it exists.
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Sussurro ${{ env.TAG }}
+          body_path: ${{ steps.notes.outputs.found == 'true' && 'RELEASE_NOTES.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.found != 'true' }}
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          files: |
+            sussurro-windows-x64.exe
+            sussurro-windows-x64.exe.sha256

@@ -1,0 +1,315 @@
+//! Microphone capture with cpal. The stream only exists while the keys are held,
+//! so Windows only shows "microphone in use" while you are actually talking.
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+pub const WHISPER_RATE: u32 = 16_000;
+
+/// Collects mono samples at the device rate and keeps a live loudness value for the pill.
+#[derive(Clone)]
+pub struct Sink {
+    samples: Arc<Mutex<Vec<f32>>>,
+    level: Arc<AtomicU32>,
+}
+
+impl Sink {
+    pub fn new() -> Sink {
+        Sink { samples: Arc::new(Mutex::new(Vec::new())), level: Arc::new(AtomicU32::new(0)) }
+    }
+
+    pub fn level_handle(&self) -> Arc<AtomicU32> {
+        self.level.clone()
+    }
+
+    /// Accepts interleaved frames, mixes them down to mono.
+    pub fn push_interleaved(&self, data: &[f32], channels: usize) {
+        let ch = channels.max(1);
+        let mut sum_sq = 0.0f32;
+        let mut n = 0usize;
+        if let Ok(mut buf) = self.samples.lock() {
+            buf.reserve(data.len() / ch);
+            for frame in data.chunks_exact(ch) {
+                let m = frame.iter().sum::<f32>() / ch as f32;
+                sum_sq += m * m;
+                n += 1;
+                buf.push(m);
+            }
+        }
+        if n > 0 {
+            let rms = (sum_sq / n as f32).sqrt();
+            // Map roughly -55 dBFS..-12 dBFS onto 0..1 for the level bars.
+            let db = 20.0 * rms.max(1e-6).log10();
+            let lvl = ((db + 55.0) / 43.0).clamp(0.0, 1.0);
+            self.level.store(lvl.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn take(&self) -> Vec<f32> {
+        self.level.store(0f32.to_bits(), Ordering::Relaxed);
+        self.samples.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+    }
+
+    pub fn clear(&self) {
+        let _ = self.take();
+    }
+}
+
+pub fn level_of(h: &AtomicU32) -> f32 {
+    f32::from_bits(h.load(Ordering::Relaxed))
+}
+
+/// Band-limited (windowed-sinc) resampler, any ratio.
+pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || input.is_empty() {
+        return input.to_vec();
+    }
+    let ratio = to as f64 / from as f64;
+    let out_len = ((input.len() as f64) * ratio).floor() as usize;
+    let fc = ratio.min(1.0) * 0.95; // cutoff relative to the input Nyquist, small guard band
+    let half = (12.0 / fc).ceil() as isize;
+    let step = from as f64 / to as f64;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let t = i as f64 * step;
+        let centre = t.floor() as isize;
+        let mut acc = 0.0f64;
+        let mut wsum = 0.0f64;
+        for k in (centre - half + 1)..=(centre + half) {
+            if k < 0 || k as usize >= input.len() {
+                continue;
+            }
+            let x = t - k as f64;
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                let a = std::f64::consts::PI * fc * x;
+                a.sin() / a
+            };
+            // Blackman window over [-half, half]
+            let wpos = (x / half as f64 + 1.0) * 0.5;
+            let w = if (0.0..=1.0).contains(&wpos) {
+                0.42 - 0.5 * (2.0 * std::f64::consts::PI * wpos).cos()
+                    + 0.08 * (4.0 * std::f64::consts::PI * wpos).cos()
+            } else {
+                0.0
+            };
+            let h = sinc * w;
+            acc += input[k as usize] as f64 * h;
+            wsum += h;
+        }
+        out.push(if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 });
+    }
+    out
+}
+
+pub enum Cmd {
+    /// Start recording from this microphone (None = Windows default).
+    Start(Option<String>),
+    /// Stop and hand back the recording as 16 kHz mono.
+    Stop(Sender<Recording>),
+    /// Stop and throw the recording away.
+    Cancel,
+}
+
+pub struct Recording {
+    pub samples_16k: Vec<f32>,
+    pub error: Option<String>,
+}
+
+pub struct Recorder {
+    tx: Sender<Cmd>,
+    pub level: Arc<AtomicU32>,
+}
+
+impl Recorder {
+    pub fn spawn(on_error: impl Fn(String) + Send + 'static) -> Recorder {
+        let (tx, rx) = channel::<Cmd>();
+        let sink = Sink::new();
+        let level = sink.level_handle();
+        std::thread::Builder::new()
+            .name("sussurro-audio".into())
+            .spawn(move || audio_thread(rx, sink, on_error))
+            .expect("audio thread");
+        Recorder { tx, level }
+    }
+
+    pub fn start(&self, mic: Option<String>) {
+        let _ = self.tx.send(Cmd::Start(mic));
+    }
+
+    pub fn stop(&self) -> Receiver<Recording> {
+        let (tx, rx) = channel();
+        let _ = self.tx.send(Cmd::Stop(tx));
+        rx
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send(Cmd::Cancel);
+    }
+}
+
+fn audio_thread(rx: Receiver<Cmd>, sink: Sink, on_error: impl Fn(String)) {
+    let mut stream: Option<cpal::Stream> = None;
+    let mut rate = WHISPER_RATE;
+    let mut last_error: Option<String> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Start(mic) => {
+                stream = None;
+                sink.clear();
+                last_error = None;
+                match open_stream(&sink, mic.as_deref()) {
+                    Ok((s, r)) => {
+                        rate = r;
+                        stream = Some(s);
+                    }
+                    Err(e) => {
+                        on_error(e.clone());
+                        last_error = Some(e);
+                    }
+                }
+            }
+            Cmd::Stop(reply) => {
+                // Let the last buffer arrive before closing the device.
+                if stream.is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                stream = None;
+                let raw = sink.take();
+                let samples_16k = resample(&raw, rate, WHISPER_RATE);
+                let _ = reply.send(Recording { samples_16k, error: last_error.take() });
+            }
+            Cmd::Cancel => {
+                stream = None;
+                sink.clear();
+            }
+        }
+    }
+}
+
+/// What the default microphone is, without opening it (used by the self-test).
+pub fn default_input_summary() -> Option<String> {
+    let host = cpal::default_host();
+    let dev = host.default_input_device()?;
+    let cfg = dev.default_input_config().ok()?;
+    Some(format!("{} Hz, {} ch, {:?}", cfg.sample_rate(), cfg.channels(), cfg.sample_format()))
+}
+
+/// Names of the microphones Windows offers, for the settings page.
+pub fn input_names() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut out = Vec::new();
+    if let Ok(devs) = host.input_devices() {
+        for d in devs {
+            if let Ok(desc) = d.description() {
+                let n = desc.name().to_string();
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_input(name: Option<&str>) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if let Some(name) = name {
+        if let Ok(devs) = host.input_devices() {
+            for d in devs {
+                if d.description().map(|x| x.name() == name).unwrap_or(false) {
+                    return Some(d);
+                }
+            }
+        }
+    }
+    // The chosen mic is unplugged (or none chosen): use the Windows default.
+    host.default_input_device()
+}
+
+/// A live input level for the settings page; recording stops when it's dropped.
+pub struct Meter {
+    _stream: cpal::Stream,
+    sink: Sink,
+    pub level: Arc<AtomicU32>,
+}
+
+impl Meter {
+    pub fn open(mic: Option<&str>) -> Result<Meter, String> {
+        let sink = Sink::new();
+        let level = sink.level_handle();
+        let (stream, _) = open_stream(&sink, mic)?;
+        Ok(Meter { _stream: stream, sink, level })
+    }
+
+    /// Current level 0..1. Also drops the buffered audio so it never grows.
+    pub fn level(&self) -> f32 {
+        self.sink.clear();
+        level_of(&self.level)
+    }
+}
+
+fn open_stream(sink: &Sink, mic: Option<&str>) -> Result<(cpal::Stream, u32), String> {
+    let dev = find_input(mic).ok_or("No microphone found")?;
+    let supported = dev.default_input_config().map_err(|e| format!("Microphone unavailable: {e}"))?;
+    let fmt = supported.sample_format();
+    let config = supported.config();
+    let channels = config.channels as usize;
+    let rate = config.sample_rate;
+    let err_fn = |_e: cpal::Error| {};
+    let timeout = Some(std::time::Duration::from_secs(2));
+
+    macro_rules! build {
+        ($t:ty, $conv:expr) => {{
+            let s = sink.clone();
+            let mut scratch: Vec<f32> = Vec::new();
+            dev.build_input_stream::<$t, _, _>(
+                config.clone(),
+                move |data: &[$t], _| {
+                    scratch.clear();
+                    scratch.extend(data.iter().map(|&v| $conv(v)));
+                    s.push_interleaved(&scratch, channels);
+                },
+                err_fn,
+                timeout,
+            )
+        }};
+    }
+
+    let stream = match fmt {
+        cpal::SampleFormat::F32 => build!(f32, |v: f32| v),
+        cpal::SampleFormat::I16 => build!(i16, |v: i16| v as f32 / 32768.0),
+        cpal::SampleFormat::I32 => build!(i32, |v: i32| v as f32 / 2147483648.0),
+        cpal::SampleFormat::U16 => build!(u16, |v: u16| (v as f32 - 32768.0) / 32768.0),
+        cpal::SampleFormat::I8 => build!(i8, |v: i8| v as f32 / 128.0),
+        cpal::SampleFormat::U8 => build!(u8, |v: u8| (v as f32 - 128.0) / 128.0),
+        cpal::SampleFormat::F64 => build!(f64, |v: f64| v as f32),
+        other => return Err(format!("Unsupported microphone format {other:?}")),
+    }
+    .map_err(|e| format!("Microphone unavailable: {e}"))?;
+    stream.play().map_err(|e| format!("Microphone unavailable: {e}"))?;
+    Ok((stream, rate))
+}
+
+/// Reads any PCM WAV file as 16 kHz mono.
+pub fn read_wav_16k(path: &std::path::Path) -> Result<(Vec<f32>, f32), String> {
+    let mut r = hound::WavReader::open(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let spec = r.spec();
+    let ch = spec.channels as usize;
+    let interleaved: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => r.samples::<f32>().filter_map(Result::ok).collect(),
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
+            r.samples::<i32>().filter_map(Result::ok).map(|v| v as f32 * scale).collect()
+        }
+    };
+    let mono: Vec<f32> = interleaved
+        .chunks_exact(ch.max(1))
+        .map(|f| f.iter().sum::<f32>() / ch.max(1) as f32)
+        .collect();
+    let secs = mono.len() as f32 / spec.sample_rate as f32;
+    Ok((resample(&mono, spec.sample_rate, WHISPER_RATE), secs))
+}

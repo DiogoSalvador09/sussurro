@@ -1,0 +1,9 @@
+/target
+/shots
+*.bin
+# Machine-specific build tool paths (see .cargo/config.example.toml)
+.cargo/config.toml
+# Build-time notes from the first generated version
+MECHANICS.md
+mechanics.json
+__pycache__/

@@ -1,0 +1,12 @@
+# Copy to .cargo/config.toml and point these at your own install.
+# whisper.cpp needs CMake, libclang and (for the GPU build) the Vulkan SDK.
+[env]
+CMAKE = "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"
+# pip install libclang, then point at its native folder:
+LIBCLANG_PATH = "C:\\path\\to\\site-packages\\clang\\native"
+VULKAN_SDK = "C:\\VulkanSDK\\1.4.363.0"
+# MSBuild hits Windows' 260-character path limit inside ggml-vulkan's shader
+# generator; Ninja (also shipped with Visual Studio) doesn't.
+CMAKE_GENERATOR = "Ninja"
+CMAKE_MAKE_PROGRAM = "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\ninja.exe"
+CMAKE_TOOLCHAIN_FILE = { value = "cmake/ninja.cmake", relative = true }

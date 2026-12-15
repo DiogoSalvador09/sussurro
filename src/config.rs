@@ -1,0 +1,258 @@
+//! Where Sussurro keeps its files, and the settings it remembers.
+//! The tray engine and the window are separate processes; they share these files.
+
+use std::path::PathBuf;
+
+/// The speech model. Same Whisper large-v3-turbo in every case; the compressed
+/// versions use less graphics memory. SUSSURRO_MODEL=f16|q8_0|q5_0 overrides (for benchmarks).
+pub const DEFAULT_MODEL: &str = "q8_0";
+
+/// (name, file, size in bytes of the published file)
+const MODELS: [(&str, &str, u64); 3] = [
+    ("f16", "ggml-large-v3-turbo.bin", 1_624_555_275),
+    ("q8_0", "ggml-large-v3-turbo-q8_0.bin", 874_188_075),
+    ("q5_0", "ggml-large-v3-turbo-q5_0.bin", 574_041_195),
+];
+
+fn model_entry() -> (&'static str, &'static str, u64) {
+    let want = std::env::var("SUSSURRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+    MODELS.iter().copied().find(|m| m.0 == want).unwrap_or(MODELS[1])
+}
+
+pub fn model_file() -> &'static str {
+    model_entry().1
+}
+
+pub fn model_url() -> String {
+    format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", model_file())
+}
+
+/// Anything far smaller than the published file is a broken download.
+pub fn model_min_bytes() -> u64 {
+    model_entry().2 * 95 / 100
+}
+
+/// Registered window message the window sends the engine after changing settings or words.
+pub const RELOAD_MESSAGE: &str = "Sussurro.Reload";
+/// Class name of the engine's hidden window (the window finds the engine with it).
+pub const ENGINE_CLASS: &str = "sussurro_main";
+/// Title of the main window (the engine finds an open window with it).
+pub const WINDOW_TITLE: &str = "Sussurro";
+
+pub fn data_dir() -> PathBuf {
+    // Screenshots and tests point this at a scratch folder so your real files are untouched.
+    if let Some(d) = std::env::var_os("SUSSURRO_DATA") {
+        return PathBuf::from(d);
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir());
+    base.join("sussurro")
+}
+
+pub fn models_dir() -> PathBuf {
+    data_dir().join("models")
+}
+
+pub fn model_path() -> PathBuf {
+    models_dir().join(model_file())
+}
+
+pub fn history_path() -> PathBuf {
+    data_dir().join("history.jsonl")
+}
+
+pub fn words_path() -> PathBuf {
+    data_dir().join("words.json")
+}
+
+/// One line the engine rewrites whenever its state changes, read by the window.
+pub fn status_path() -> PathBuf {
+    data_dir().join("status.txt")
+}
+
+pub fn model_ready() -> bool {
+    std::fs::metadata(model_path())
+        .map(|m| m.len() >= model_min_bytes())
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Language {
+    /// Detect, but only ever choose between English and Portuguese.
+    Auto,
+    English,
+    Portuguese,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InsertMode {
+    /// Clipboard + Ctrl+V, then the previous clipboard is put back.
+    Paste,
+    /// Send the text as typed characters.
+    Type,
+}
+
+/// What you hold to talk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TalkKey {
+    CtrlWin,
+    RightCtrl,
+    CapsLock,
+}
+
+impl TalkKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            TalkKey::CtrlWin => "Left Ctrl + Win",
+            TalkKey::RightCtrl => "Right Ctrl",
+            TalkKey::CapsLock => "Caps Lock",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EnginePref {
+    /// Graphics card when there is one, processor otherwise.
+    Auto,
+    CpuOnly,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub language: Language,
+    pub insert: InsertMode,
+    pub talk_key: TalkKey,
+    /// Microphone by name; None = the Windows default.
+    pub mic: Option<String>,
+    pub engine: EnginePref,
+    pub keep_history: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            language: Language::Auto,
+            insert: InsertMode::Paste,
+            talk_key: TalkKey::CtrlWin,
+            mic: None,
+            engine: EnginePref::Auto,
+            keep_history: true,
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    data_dir().join("settings.ini")
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        let mut s = Settings::default();
+        if let Ok(text) = std::fs::read_to_string(settings_path()) {
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else { continue };
+                match (k.trim(), v.trim()) {
+                    ("language", "auto") => s.language = Language::Auto,
+                    ("language", "en") => s.language = Language::English,
+                    ("language", "pt") => s.language = Language::Portuguese,
+                    ("insert", "paste") => s.insert = InsertMode::Paste,
+                    ("insert", "type") => s.insert = InsertMode::Type,
+                    ("talk_key", "ctrl_win") => s.talk_key = TalkKey::CtrlWin,
+                    ("talk_key", "right_ctrl") => s.talk_key = TalkKey::RightCtrl,
+                    ("talk_key", "caps_lock") => s.talk_key = TalkKey::CapsLock,
+                    ("mic", "") => s.mic = None,
+                    ("mic", name) => s.mic = Some(name.to_string()),
+                    ("engine", "auto") => s.engine = EnginePref::Auto,
+                    ("engine", "cpu") => s.engine = EnginePref::CpuOnly,
+                    ("history", "on") => s.keep_history = true,
+                    ("history", "off") => s.keep_history = false,
+                    _ => {}
+                }
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let lang = match self.language {
+            Language::Auto => "auto",
+            Language::English => "en",
+            Language::Portuguese => "pt",
+        };
+        let insert = match self.insert {
+            InsertMode::Paste => "paste",
+            InsertMode::Type => "type",
+        };
+        let key = match self.talk_key {
+            TalkKey::CtrlWin => "ctrl_win",
+            TalkKey::RightCtrl => "right_ctrl",
+            TalkKey::CapsLock => "caps_lock",
+        };
+        let engine = match self.engine {
+            EnginePref::Auto => "auto",
+            EnginePref::CpuOnly => "cpu",
+        };
+        let mic = self.mic.clone().unwrap_or_default().replace(['\r', '\n'], " ");
+        let history = if self.keep_history { "on" } else { "off" };
+        let _ = std::fs::create_dir_all(data_dir());
+        let _ = std::fs::write(
+            settings_path(),
+            format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\n"),
+        );
+    }
+}
+
+/// Tells a running engine to re-read settings and words. Returns false when none is running.
+pub fn notify_engine() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
+    let class: Vec<u16> = ENGINE_CLASS.encode_utf16().chain(Some(0)).collect();
+    let msg: Vec<u16> = RELOAD_MESSAGE.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        if hwnd.is_null() {
+            return false;
+        }
+        let id = RegisterWindowMessageW(msg.as_ptr());
+        PostMessageW(hwnd, id, 0, 0);
+    }
+    true
+}
+
+// ------------------------------------------------------- start with Windows --
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "Sussurro";
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+pub fn autostart_enabled() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    unsafe {
+        let mut size: u32 = 0;
+        RegGetValueW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), w(RUN_VALUE).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) == 0
+    }
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::*;
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+            return Err("Couldn't open the Windows startup list".into());
+        }
+        let r = if on {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\" --tray", exe.display());
+            let data = w(&cmd);
+            RegSetValueExW(key, w(RUN_VALUE).as_ptr(), 0, REG_SZ, data.as_ptr() as *const u8, (data.len() * 2) as u32)
+        } else {
+            let r = RegDeleteValueW(key, w(RUN_VALUE).as_ptr());
+            if r == 2 { 0 } else { r } // already absent is fine
+        };
+        RegCloseKey(key);
+        if r == 0 { Ok(()) } else { Err(format!("Windows refused the change (code {r})")) }
+    }
+}
