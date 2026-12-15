@@ -702,8 +702,8 @@ mod tests {
         assert!(!tag_matches_version("1.0.2", "1.0.2"));
         assert!(!tag_matches_version("v1.0", "1.0.0"));
         assert!(!tag_matches_version("vnext", "1.0.2"));
-        // CI sets SUSSURRO_RELEASE_TAG to the tag being released.
-        if let Ok(tag) = std::env::var("SUSSURRO_RELEASE_TAG") {
+        // CI sets SUSSURRO_RELEASE_TAG to the tag being released (empty on main builds).
+        if let Ok(tag) = std::env::var("SUSSURRO_RELEASE_TAG").map(|t| t.trim().to_string()).and_then(|t| if t.is_empty() { Err(std::env::VarError::NotPresent) } else { Ok(t) }) {
             assert!(tag_matches_version(&tag, current()), "tag {tag} but Cargo.toml says {}", current());
         }
     }
