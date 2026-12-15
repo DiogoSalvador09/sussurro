@@ -120,7 +120,7 @@ fn style(ctx: &egui::Context, p: &Palette, dark: bool) {
         v.selection.stroke = Stroke::new(1.0, p.ink);
         v.hyperlink_color = p.ink;
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open, &mut v.widgets.noninteractive] {
-            w.corner_radius = CornerRadius::same(7);
+            w.corner_radius = CornerRadius::same(9);
             w.fg_stroke = Stroke::new(1.0, p.ink);
         }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
@@ -289,6 +289,7 @@ struct Hub {
     shot: Option<Shot>,
     // Brand mark in the sidebar
     logo: Option<egui::TextureHandle>,
+    mic_level: f32,
     // Updates
     update: Option<Available>,
     update_polled: Instant,
@@ -351,6 +352,7 @@ impl Hub {
             bars: [0.0; 5],
             shot: None,
             logo: load_logo(&cc.egui_ctx),
+            mic_level: 0.0,
             update: None,
             update_polled: Instant::now() - Duration::from_secs(60),
             job: Default::default(),
@@ -522,6 +524,38 @@ impl Palette {
     }
 }
 
+/// Small line icons for the sidebar, drawn at 16 px around `c`.
+fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.6, color);
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(c + vec2(x0, y0), c + vec2(x1, y1));
+    match page {
+        Page::Home => {
+            painter.line(vec![c + vec2(-7.0, -0.5), c + vec2(0.0, -7.0), c + vec2(7.0, -0.5)], st);
+            painter.rect_stroke(r(-5.0, -2.5, 5.0, 7.0), CornerRadius::same(2), st, egui::StrokeKind::Middle);
+        }
+        Page::History => {
+            painter.circle_stroke(c, 7.0, st);
+            painter.line(vec![c + vec2(0.0, -4.0), c, c + vec2(3.0, 2.0)], st);
+        }
+        Page::Dictionary => {
+            painter.rect_stroke(r(-6.0, -7.0, 6.0, 7.0), CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            painter.line_segment([c + vec2(-2.5, -7.0), c + vec2(-2.5, 7.0)], st);
+            painter.line_segment([c + vec2(0.5, -3.0), c + vec2(3.5, -3.0)], st);
+        }
+        Page::Snippets => {
+            painter.rect_stroke(r(-7.0, -6.0, 7.0, 6.0), CornerRadius::same(3), st, egui::StrokeKind::Middle);
+            painter.line_segment([c + vec2(-3.5, -1.5), c + vec2(3.5, -1.5)], st);
+            painter.line_segment([c + vec2(-3.5, 2.0), c + vec2(1.0, 2.0)], st);
+        }
+        Page::Settings => {
+            painter.line_segment([c + vec2(-7.0, -3.5), c + vec2(7.0, -3.5)], st);
+            painter.line_segment([c + vec2(-7.0, 3.5), c + vec2(7.0, 3.5)], st);
+            painter.circle_filled(c + vec2(-2.5, -3.5), 2.6, color);
+            painter.circle_filled(c + vec2(3.0, 3.5), 2.6, color);
+        }
+    }
+}
+
 fn engine_running() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
     let class: Vec<u16> = config::ENGINE_CLASS.encode_utf16().chain(Some(0)).collect();
@@ -648,7 +682,7 @@ fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::
         TextEdit::singleline(text)
             .hint_text(hint)
             .desired_width(width)
-            .margin(Margin::symmetric(10, 7))
+            .margin(Margin::symmetric(12, 9))
             .font(body(14.0)),
     )
 }
@@ -728,6 +762,7 @@ impl Hub {
                 ui.label(RichText::new("What you say will show up here, with how many words you've spoken and how much typing it saved you.").font(body(14.0)).color(p.muted));
             }
             Some(e) => {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let copy = card(ui, &p, Margin { left: 24, right: 18, top: 20, bottom: 16 }, |ui| {
                     ui.label(RichText::new("Last thing you said").font(body(13.0)).color(p.muted));
                     ui.add_space(6.0);
@@ -770,44 +805,52 @@ impl Hub {
                     );
                     ui.label(RichText::new(line).font(body(14.0)).color(p.muted));
                 }
-                ui.add_space(30.0);
-                ui.label(RichText::new("Recent").font(semi(15.0)).color(p.ink));
-                ui.add_space(4.0);
+                ui.add_space(28.0);
+                ui.label(RichText::new("Recent").font(semi(13.0)).color(p.muted));
+                ui.add_space(2.0);
                 let recent: Vec<Entry> = self.history.iter().rev().skip(1).take(5).cloned().collect();
                 if recent.is_empty() {
                     ui.label(RichText::new("Your earlier dictations will appear here.").font(body(13.0)).color(p.muted));
                 }
-                for e in recent {
-                    self.history_row(ui, &e, false);
+                if !recent.is_empty() {
+                    card(ui, &p, Margin::symmetric(18, 0), |ui| {
+                        for (i, e) in recent.iter().enumerate() {
+                            self.history_row(ui, e, false, i == 0);
+                        }
+                    });
                 }
+                ui.add_space(12.0);
+                });
             }
         }
     }
 
-    fn history_row(&mut self, ui: &mut egui::Ui, e: &Entry, deletable: bool) {
+    fn history_row(&mut self, ui: &mut egui::Ui, e: &Entry, deletable: bool, first: bool) {
         let p = self.p;
-        hairline(ui, &p);
+        if !first {
+            hairline(ui, &p);
+        }
         let row = ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(48.0);
-                ui.add_space(11.0);
+                ui.add_space(14.0);
                 ui.label(RichText::new(clock(e.t)).font(body(13.0)).color(p.faint));
             });
-            let w = (ui.available_width() - 150.0).max(120.0);
+            let w = (ui.available_width() - 118.0).max(120.0);
             ui.vertical(|ui| {
                 ui.set_width(w);
-                ui.add_space(9.0);
+                ui.add_space(12.0);
                 ui.add(egui::Label::new(RichText::new(&e.text).font(body(14.5)).color(p.ink)).wrap());
                 if !e.app.is_empty() {
                     ui.label(RichText::new(&e.app).font(body(12.0)).color(p.muted));
                 }
-                ui.add_space(9.0);
+                ui.add_space(12.0);
             });
             // Actions show while the pointer is over the row (known from the last frame).
             let hover_id = egui::Id::NULL.with(("history-row", e.t));
             let hovered = ui.ctx().data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
             ui.vertical(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if hovered {
                         if text_button(ui, &p, "Copy", p.ink) {
@@ -860,7 +903,7 @@ impl Hub {
                 }
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(20.0);
         let q = self.search.trim().to_lowercase();
         let list: Vec<Entry> = self
             .history
@@ -873,17 +916,25 @@ impl Hub {
         if list.is_empty() && n > 0 {
             ui.label(RichText::new(format!("Nothing you said matches \"{}\".", self.search.trim())).color(p.muted));
         }
+        // Consecutive entries from the same day share one card.
+        let mut days: Vec<(String, Vec<Entry>)> = Vec::new();
+        for e in list {
+            let d = day_label(e.t, self.today);
+            match days.last_mut() {
+                Some((day, items)) if *day == d => items.push(e),
+                _ => days.push((d, vec![e])),
+            }
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let mut last_day = String::new();
-            for e in &list {
-                let d = day_label(e.t, self.today);
-                if d != last_day {
-                    ui.add_space(if last_day.is_empty() { 0.0 } else { 18.0 });
-                    ui.label(RichText::new(&d).font(semi(13.0)).color(p.muted));
-                    ui.add_space(2.0);
-                    last_day = d;
-                }
-                self.history_row(ui, e, true);
+            for (day, items) in &days {
+                ui.label(RichText::new(day).font(semi(13.0)).color(p.muted));
+                ui.add_space(2.0);
+                card(ui, &p, Margin::symmetric(18, 0), |ui| {
+                    for (i, e) in items.iter().enumerate() {
+                        self.history_row(ui, e, true, i == 0);
+                    }
+                });
+                ui.add_space(22.0);
             }
         });
     }
@@ -894,16 +945,19 @@ impl Hub {
             ui,
             &p,
             "Dictionary",
-            "Names, slang and game words, spelled the way you want them. Sussurro gives these to the speech model and fixes them after.",
+            "Names, slang and rare words, spelled the way you want them. Sussurro gives these to the speech model and fixes them after.",
         );
         let mut add = false;
-        ui.horizontal(|ui| {
-            let r1 = field(ui, &mut self.new_word, "Word or phrase, e.g. Kubernetes", 260.0);
-            let r2 = field(ui, &mut self.new_replacement, "Write instead (optional)", 220.0);
-            let enter = (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if primary(ui, &p, "Add word", !self.new_word.trim().is_empty()) || (enter && !self.new_word.trim().is_empty()) {
-                add = true;
-            }
+        card(ui, &p, Margin::same(16), |ui| {
+            ui.horizontal(|ui| {
+                let w = ((ui.available_width() - 130.0) / 2.0).max(140.0);
+                let r1 = field(ui, &mut self.new_word, "Word or phrase, e.g. Kubernetes", w);
+                let r2 = field(ui, &mut self.new_replacement, "Write instead (optional)", w);
+                let enter = (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if primary(ui, &p, "Add word", !self.new_word.trim().is_empty()) || (enter && !self.new_word.trim().is_empty()) {
+                    add = true;
+                }
+            });
         });
         if add {
             let phrase = self.new_word.trim().to_string();
@@ -920,10 +974,16 @@ impl Hub {
         }
         let mut remove = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if self.words.words.is_empty() {
+                return;
+            }
+            card(ui, &p, Margin::symmetric(18, 0), |ui| {
             for (i, w) in self.words.words.iter().enumerate() {
-                hairline(ui, &p);
+                if i > 0 {
+                    hairline(ui, &p);
+                }
                 ui.horizontal(|ui| {
-                    ui.set_min_height(40.0);
+                    ui.set_min_height(46.0);
                     ui.label(RichText::new(&w.phrase).font(body(14.5)).color(p.ink));
                     if !w.replacement.is_empty() {
                         ui.label(RichText::new("→").color(p.faint));
@@ -936,6 +996,7 @@ impl Hub {
                     });
                 });
             }
+            });
         });
         if let Some(i) = remove {
             self.words.words.remove(i);
@@ -947,15 +1008,16 @@ impl Hub {
     fn snippets(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         page_title(ui, &p, "Snippets", "Say a short phrase and Sussurro types the full text: an address, a sign-off, a link.");
-        ui.horizontal(|ui| {
+        card(ui, &p, Margin::same(16), |ui| {
+        ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                field(ui, &mut self.new_trigger, "When I say…  e.g. o meu email", 260.0);
+                field(ui, &mut self.new_trigger, "When I say…  e.g. o meu email", 240.0);
             });
             ui.vertical(|ui| {
                 ui.add(
                     TextEdit::multiline(&mut self.new_snippet)
                         .hint_text("…type this")
-                        .desired_width(300.0)
+                        .desired_width((ui.available_width() - 140.0).max(200.0))
                         .desired_rows(2)
                         .margin(Margin::symmetric(10, 7))
                         .font(body(14.0)),
@@ -972,14 +1034,21 @@ impl Hub {
                 self.flash("Snippet added");
             }
         });
+        });
         ui.add_space(16.0);
         if self.words.snippets.is_empty() {
             ui.label(RichText::new("No snippets yet.").color(p.muted));
         }
         let mut remove = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if self.words.snippets.is_empty() {
+                return;
+            }
+            card(ui, &p, Margin::symmetric(18, 0), |ui| {
             for (i, s) in self.words.snippets.iter().enumerate() {
-                hairline(ui, &p);
+                if i > 0 {
+                    hairline(ui, &p);
+                }
                 ui.horizontal(|ui| {
                     ui.set_min_height(44.0);
                     ui.vertical(|ui| {
@@ -1000,6 +1069,7 @@ impl Hub {
                     });
                 });
             }
+            });
         });
         if let Some(i) = remove {
             self.words.snippets.remove(i);
@@ -1022,7 +1092,7 @@ impl Hub {
             self.meter_for = Some(self.settings.mic.clone());
             self.mics = audio::input_names();
         }
-        let level = self.meter.as_ref().map(|m| m.level()).unwrap_or(0.0);
+        let level = self.mic_level;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut changed = false;
@@ -1224,11 +1294,14 @@ impl eframe::App for Hub {
             self.meter_for = None;
         }
         let t = self.started.elapsed().as_secs_f32();
+        // Mic level for the Settings meter: jumps up at once, falls back gently.
+        let raw = self.meter.as_ref().map(|m| m.level()).unwrap_or(0.0);
+        self.mic_level = if raw > self.mic_level { raw } else { self.mic_level * 0.88 + raw * 0.12 };
         // Bars: the mic level on Settings, a gentle wobble while you talk anywhere else.
         let target = if self.phase == "listening" {
             0.55 + 0.35 * (t * 7.3).sin().abs()
         } else if self.page == Page::Settings {
-            self.meter.as_ref().map(|m| m.level()).unwrap_or(0.0)
+            self.mic_level
         } else {
             0.0
         };
@@ -1255,14 +1328,15 @@ impl eframe::App for Hub {
             for page in Page::ALL {
                 let on = self.page == page;
                 let galley = ui.painter().layout_no_wrap(page.label().to_string(), if on { semi(14.5) } else { body(14.5) }, if on { p.ink } else { p.muted });
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if on {
                     ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg);
                 } else if resp.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
                 }
-                ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, p.ink);
+                nav_icon(ui.painter(), page, pos2(rect.left() + 21.0, rect.center().y), if on { p.ink } else { p.muted });
+                ui.painter().galley(pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, p.ink);
                 if resp.clicked() {
                     self.page = page;
                     self.confirm_clear = false;

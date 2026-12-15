@@ -1,17 +1,14 @@
-"""Generate Sussurro's icons.
+"""Generate Sussurro's icons ("Calm").
 
     python assets/make_icons.py            # writes the .ico/.png files next to this script
     python assets/make_icons.py --sheet X  # also writes a 4x contact sheet to X
 
-A near-black squircle tile with white rounded sound bars, the same five bars as
-the dictation pill. Every size is drawn on its own pixel grid rather than scaled
-from one master, so the bars land on whole pixels:
+A near-black squircle tile holding a white disc with one quiet black wave
+through it: a whisper rather than a shout. Each size is drawn on its own
+(supersampled, then downscaled); at 16-24 px the disc grows and the wave
+thickens so it still reads in the tray.
 
-  * 16, 20, 24 px: three hand-placed bars, square ends, no half pixels.
-  * 32 px and up: five bars, geometry snapped to whole pixels, then rendered at
-    4x and downscaled so only the rounded ends and tile corners are smoothed.
-
-Outputs: icon.ico, icon-recording.ico (red bars, for the tray while recording),
+Outputs: icon.ico, icon-recording.ico (red disc, for the tray while recording),
 icon-256.png, icon-512.png.
 """
 
@@ -30,18 +27,7 @@ RED = (0xE5, 0x48, 0x4D, 255)
 
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
 
-# Same shape as the pill's bars (src/app.rs, SHAPE).
-SHAPE5 = [0.55, 0.85, 1.0, 0.8, 0.6]
-
-# Hand-tuned small sizes: (bar width, gap, [bar heights]), all whole pixels.
-# Heights share the tile's parity so every bar is centred exactly.
-SMALL = {
-    16: (2, 2, [6, 10, 6]),
-    20: (2, 3, [8, 12, 8]),
-    24: (2, 3, [10, 14, 10]),
-}
-
-SS = 4  # supersampling factor
+SS = 8  # supersampling factor
 
 
 def inset(size: int) -> int:
@@ -83,58 +69,58 @@ def tile(size: int) -> Image.Image:
     return img
 
 
-def bars_small(size: int, color) -> Image.Image:
-    bw, gap, heights = SMALL[size]
-    layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    total = len(heights) * bw + (len(heights) - 1) * gap
-    assert (size - total) % 2 == 0, f"{size}px bars not centred"
-    x = (size - total) // 2
-    for h in heights:
-        assert (size - h) % 2 == 0
-        y = (size - h) // 2
-        d.rectangle([x, y, x + bw - 1, y + h - 1], fill=color)
-        x += bw + gap
-    return layer
+def bezier(p0, p1, p2, p3, steps=200):
+    pts = []
+    for i in range(steps + 1):
+        t = i / steps
+        u = 1 - t
+        x = u**3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t**3 * p3[0]
+        y = u**3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t**3 * p3[1]
+        pts.append((x, y))
+    return pts
 
 
-def bars_large(size: int, color) -> Image.Image:
-    m = inset(size)
-    t = size - 2 * m  # tile size in pixels
-    # Proportions of the tile, snapped to whole pixels. Five bars plus four gaps
-    # has the bar width's parity, so an even bar width keeps the group centred
-    # on whole pixels in an even-sized icon.
-    bw = max(2, 2 * round(t * 0.085 / 2))
-    gap = max(2, round(t * 0.06), round(bw * 0.7))
-    total = 5 * bw + 4 * gap
-    assert (size - total) % 2 == 0
-    tallest = t * 0.5
-    heights = []
-    for f in SHAPE5:
-        h = round(tallest * f)
-        if (size - h) % 2:
-            h += 1
-        heights.append(h)
-
+def calm(size: int, disc) -> Image.Image:
+    """The disc and its wave, in a 100-unit box mapped onto the tile."""
+    small = size <= 24
+    radius = 36 if small else 30  # disc radius, in units
+    width = 13 if small else 7  # wave thickness, in units
+    amp = 9 if small else 12  # wave height, in units
     big = size * SS
+    k = big / 100.0
     layer = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
-    x = (size - total) // 2
-    for h in heights:
-        y = (size - h) // 2
-        d.rounded_rectangle(
-            [x * SS, y * SS, (x + bw) * SS - 1, (y + h) * SS - 1],
-            radius=bw * SS / 2,
-            fill=color,
-        )
-        x += bw + gap
+    d.ellipse([(50 - radius) * k, (50 - radius) * k, (50 + radius) * k, (50 + radius) * k], fill=disc)
+    # One full wave through the centre, ending outside the disc (dark on dark there).
+    pts = bezier((4, 50), (24, 50 - amp * 1.4), (38, 50 - amp * 1.4), (50, 50))
+    pts += bezier((50, 50), (62, 50 + amp * 1.4), (76, 50 + amp * 1.4), (96, 50))[1:]
+    pts = [(x * k, y * k) for x, y in pts]
+    # Thick stroke as one polygon (offset both sides along the normal): smooth
+    # edges, unlike a wide polyline whose joints leave notches.
+    import math
+
+    h = width * k / 2
+    left, right = [], []
+    for i, (x, y) in enumerate(pts):
+        x0, y0 = pts[max(i - 1, 0)]
+        x1, y1 = pts[min(i + 1, len(pts) - 1)]
+        dx, dy = x1 - x0, y1 - y0
+        n = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / n * h, dx / n * h
+        left.append((x + nx, y + ny))
+        right.append((x - nx, y - ny))
+    d.polygon(left + right[::-1], fill=TILE)
+    # Keep everything inside the squircle.
     return layer.resize((size, size), Image.LANCZOS)
 
 
 def render(size: int, color) -> Image.Image:
     img = tile(size)
-    bars = bars_small(size, color) if size in SMALL else bars_large(size, color)
-    return Image.alpha_composite(img, bars)
+    art = calm(size, color)
+    mask = squircle_mask(size, inset(size))
+    clipped = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    clipped.paste(art, (0, 0), Image.composite(art.getchannel("A"), Image.new("L", (size, size), 0), mask))
+    return Image.alpha_composite(img, clipped)
 
 
 def ico_entry_bmp(img: Image.Image) -> bytes:

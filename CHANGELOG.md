@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-15
+
+### Changed
+
+- New app icon: a white disc with a quiet wave through it ("Calm"). It turns red in the tray while you talk.
+- Refreshed window: lists and forms sit on rounded cards, the sidebar has icons, fields are a little roomier.
+
+### Fixed
+
+- The Home page now scrolls when your recent dictations don't fit.
+- The microphone level in Settings now moves when you speak. It used to reset itself every frame and stayed empty.
+
 ## [1.0.0] - 2026-12-15
 
 First public release.
@@ -30,5 +42,6 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/DiogoSalvador09/sussurro/releases/tag/v1.0.0

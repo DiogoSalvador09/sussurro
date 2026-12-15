@@ -55,6 +55,13 @@ impl Sink {
     pub fn clear(&self) {
         let _ = self.take();
     }
+
+    /// Drops buffered audio but keeps the current level (for the level meter).
+    pub fn drop_samples(&self) {
+        if let Ok(mut b) = self.samples.lock() {
+            b.clear();
+        }
+    }
 }
 
 pub fn level_of(h: &AtomicU32) -> f32 {
@@ -247,7 +254,7 @@ impl Meter {
 
     /// Current level 0..1. Also drops the buffered audio so it never grows.
     pub fn level(&self) -> f32 {
-        self.sink.clear();
+        self.sink.drop_samples();
         level_of(&self.level)
     }
 }
