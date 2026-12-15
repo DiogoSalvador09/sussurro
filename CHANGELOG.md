@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-15
+
+### Fixed
+
+- Sussurro now starts on PCs without the Visual C++ runtime or a Vulkan driver. It used to fail with "DLL not found"; it now falls back to the processor.
+- Auto language is more reliable: it listens only to your voice (not the silence around it), checks close calls in both languages, and leans toward the language you just used in the same app.
+- The talk key no longer gets stuck after locking the PC, Ctrl+Alt+Del or an admin prompt.
+- The keyboard listener runs on its own thread, so a slow clipboard can't freeze typing or make Windows drop the talk key.
+- The first model download resumes after a dropped connection, retries on its own, and never hangs.
+- The previous clipboard is put back only after the app you dictated into has pasted, and never over something you copied meanwhile.
+- Pressing the talk key while the last dictation is still being written now records instead of losing your words.
+- Short real phrases like "Obrigado." or "Thank you." are no longer thrown away.
+- Recordings stop by themselves after 5 minutes.
+- "Later" on the update banner now hides it for a day instead of skipping the version for good; "Skip this version" is separate, and "Check now" always shows the newest version.
+- Changes made from the tray menu are no longer undone by the window.
+- The app icon refreshes in the taskbar and Start menu after an update.
+- The sidebar logo is smooth, and the whole page scrolls with one scrollbar on the window's edge.
+- Tray "Quit" no longer leaves a ghost icon.
+- Narrow windows: Settings controls stack under their text and "Add snippet" stays visible.
+- The window uses much less CPU when minimized, and History stays fast with thousands of dictations ("Show more" past 500).
+- Keyboard: Ctrl+1 to 5 switch pages, Ctrl+F searches History, Esc cancels, and focus is visible. Faint text is easier to read.
+- Click a dictation in History to copy it. Errors stay on screen until you close them.
+
 ## [1.0.1] - 2026-12-15
 
 ### Changed
@@ -43,6 +66,7 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/DiogoSalvador09/sussurro/releases/tag/v1.0.0

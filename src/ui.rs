@@ -2,7 +2,7 @@
 //! Runs as its own process (`sussurro --window`); the engine keeps dictating
 //! whether it's open or not. Both share the files in %LOCALAPPDATA%\sussurro.
 
-use crate::audio::{self, Meter};
+use crate::audio::BackgroundMeter;
 use crate::config::{self, EnginePref, InsertMode, Language, Settings, TalkKey};
 use crate::history::{self, Entry, Stats};
 use crate::update::{self, Available};
@@ -24,7 +24,10 @@ struct Palette {
     card: Color32,
     ink: Color32,
     muted: Color32,
+    /// The quietest text (times, version). Still at least 4.5:1 on bg, card and rail.
     faint: Color32,
+    /// Quiet non-text marks: disabled fills, hover outlines.
+    subtle: Color32,
     line: Color32,
     hover: Color32,
     /// The pill: same object that appears above the taskbar while you talk.
@@ -38,8 +41,10 @@ const LIGHT: Palette = Palette {
     rail: Color32::from_rgb(0xEC, 0xEC, 0xEB),
     card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     ink: Color32::from_rgb(0x11, 0x11, 0x11),
-    muted: Color32::from_rgb(0x6E, 0x6E, 0x6E),
-    faint: Color32::from_rgb(0xA6, 0xA6, 0xA6),
+    // On the rail (#ECECEB, the darkest light surface): muted 4.8:1, faint 4.5:1.
+    muted: Color32::from_rgb(0x67, 0x67, 0x67),
+    faint: Color32::from_rgb(0x6B, 0x6B, 0x6B),
+    subtle: Color32::from_rgb(0xA6, 0xA6, 0xA6),
     line: Color32::from_rgb(0xE4, 0xE4, 0xE2),
     hover: Color32::from_rgb(0xE6, 0xE6, 0xE5),
     pill: Color32::from_rgb(0x11, 0x11, 0x11),
@@ -52,8 +57,10 @@ const DARK: Palette = Palette {
     rail: Color32::from_rgb(0x0B, 0x0B, 0x0B),
     card: Color32::from_rgb(0x1A, 0x1A, 0x1A),
     ink: Color32::from_rgb(0xEC, 0xEC, 0xEC),
+    // On the card (#1A1A1A, the lightest dark surface): muted 5.3:1, faint 4.7:1.
     muted: Color32::from_rgb(0x8E, 0x8E, 0x8E),
-    faint: Color32::from_rgb(0x55, 0x55, 0x55),
+    faint: Color32::from_rgb(0x84, 0x84, 0x84),
+    subtle: Color32::from_rgb(0x55, 0x55, 0x55),
     line: Color32::from_rgb(0x27, 0x27, 0x27),
     hover: Color32::from_rgb(0x22, 0x22, 0x22),
     pill: Color32::from_rgb(0xEC, 0xEC, 0xEC),
@@ -129,7 +136,7 @@ fn style(ctx: &egui::Context, p: &Palette, dark: bool) {
         v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
         v.widgets.hovered.bg_fill = p.hover;
         v.widgets.hovered.weak_bg_fill = p.hover;
-        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.faint);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.subtle);
         v.widgets.active.bg_fill = p.hover;
         v.widgets.active.weak_bg_fill = p.hover;
         v.widgets.active.bg_stroke = Stroke::new(1.0, p.ink);
@@ -196,15 +203,31 @@ fn clock(ms: i64) -> String {
     format!("{:02}:{:02}", l.hour, l.minute)
 }
 
+/// Days since 1970-01-01 for a calendar date (Howard Hinnant's days_from_civil).
+fn day_number(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The local calendar day `ms` falls on, as a day number.
+fn local_day(ms: i64) -> i64 {
+    let l = local(ms);
+    day_number(l.year as i64, l.month as i64, l.day as i64)
+}
+
+/// "Today", "Yesterday" or "Monday 3 Mar", from local calendar dates (so a
+/// 23 or 25 hour day around a clock change doesn't shift the labels).
 fn day_label(ms: i64, today: i64) -> String {
-    let d = local_midnight(ms);
-    if d >= today {
-        "Today".into()
-    } else if d >= today - 86_400_000 {
-        "Yesterday".into()
-    } else {
-        let l = local(ms);
-        format!("{} {} {}", DAYS[l.weekday as usize % 7], l.day, MONTHS[(l.month as usize).saturating_sub(1) % 12])
+    let l = local(ms);
+    match today - day_number(l.year as i64, l.month as i64, l.day as i64) {
+        ..=0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ => format!("{} {} {}", DAYS[l.weekday as usize % 7], l.day, MONTHS[(l.month as usize).saturating_sub(1) % 12]),
     }
 }
 
@@ -259,21 +282,38 @@ struct Hub {
     p: Palette,
     dark: bool,
     settings: Settings,
+    /// The settings as last read from or written to disk; saving merges only
+    /// the fields changed since, so changes made from the tray survive.
+    settings_base: Settings,
+    settings_seen: Option<std::time::SystemTime>,
     words: Words,
     history: Vec<Entry>,
     history_seen: Option<std::time::SystemTime>,
+    /// Bytes of history.jsonl already read; new lines are read from here.
+    history_read: u64,
+    /// Goes up whenever `history` changes (keys the caches below).
+    history_version: u64,
     stats: Stats,
+    stats_key: (u64, i64),
+    /// Local midnight today (Unix ms) and today's calendar day number.
     today: i64,
+    today_day: i64,
     status: String,
     phase: String,
     last_poll: Instant,
     started: Instant,
     engine_running: bool,
     autostart: bool,
-    notice: Option<(String, Instant)>,
+    notice: Option<Notice>,
+    /// Window focus last frame (re-reads the startup setting when it comes back).
+    focused: bool,
+    /// Minimized or in the background: repaint at most once a second.
+    background: bool,
     // History page
     search: String,
     confirm_clear: bool,
+    history_limit: usize,
+    list: ListCache,
     // Dictionary page
     new_word: String,
     new_replacement: String,
@@ -282,19 +322,44 @@ struct Hub {
     new_snippet: String,
     // Settings page
     mics: Vec<String>,
-    meter: Option<Meter>,
+    meter: Option<BackgroundMeter>,
     meter_for: Option<Option<String>>,
-    meter_error: Option<String>,
+    /// Whether the chosen mic was missing when the meter opened (reopen when that changes).
+    mic_missing: Option<bool>,
     bars: [f32; 5],
     shot: Option<Shot>,
     // Brand mark in the sidebar
-    logo: Option<egui::TextureHandle>,
+    /// The sidebar logo and the display scale it was made for.
+    logo: Option<(egui::TextureHandle, f32)>,
     mic_level: f32,
     // Updates
     update: Option<Available>,
     update_polled: Instant,
+    /// Why the last update failed; shown in the banner until it works or you try again.
+    update_error: Option<String>,
     job: Arc<std::sync::Mutex<Job>>,
 }
+
+/// The message at the bottom right. Info fades after 1.8 s; errors stay until dismissed.
+#[derive(Clone)]
+struct Notice {
+    text: String,
+    at: Instant,
+    error: bool,
+}
+
+/// The History page's filtered list, grouped by day, rebuilt only when its key changes.
+#[derive(Default)]
+struct ListCache {
+    /// (history version, search text, today, how many to show)
+    key: Option<(u64, String, i64, usize)>,
+    days: Vec<(String, Vec<Entry>)>,
+    /// How many entries match in total (more than shown means "Show more").
+    matches: usize,
+}
+
+const SEARCH_ID: &str = "history-search";
+const PAGE_STEP: usize = 500;
 
 /// A background update task: checking GitHub, or downloading the new version.
 #[derive(Default)]
@@ -303,6 +368,8 @@ struct Job {
     progress: f32,
     /// Ok(message) or Err(message), shown once as a notice.
     done: Option<Result<String, String>>,
+    /// Installing the update failed: the banner shows this.
+    failed: Option<String>,
     /// The new version is in place and started: this window should close.
     restart: bool,
 }
@@ -322,16 +389,23 @@ impl Hub {
         let dark = !windows_uses_light_theme();
         let p = if dark { DARK } else { LIGHT };
         style(&cc.egui_ctx, &p, dark);
+        let settings = Settings::load();
         let mut h = Hub {
             page: Page::Home,
             p,
             dark,
-            settings: Settings::load(),
+            settings_base: settings.clone(),
+            settings,
+            settings_seen: config::settings_modified(),
             words: Words::load(),
             history: Vec::new(),
             history_seen: None,
+            history_read: 0,
+            history_version: 0,
             stats: Stats::default(),
+            stats_key: (u64::MAX, 0),
             today: 0,
+            today_day: 0,
             status: String::new(),
             phase: "idle".into(),
             last_poll: Instant::now() - Duration::from_secs(5),
@@ -339,8 +413,12 @@ impl Hub {
             engine_running: false,
             autostart: config::autostart_enabled(),
             notice: None,
+            focused: true,
+            background: false,
             search: String::new(),
             confirm_clear: false,
+            history_limit: PAGE_STEP,
+            list: ListCache::default(),
             new_word: String::new(),
             new_replacement: String::new(),
             new_trigger: String::new(),
@@ -348,16 +426,17 @@ impl Hub {
             mics: Vec::new(),
             meter: None,
             meter_for: None,
-            meter_error: None,
+            mic_missing: None,
             bars: [0.0; 5],
             shot: None,
-            logo: load_logo(&cc.egui_ctx),
+            logo: None,
             mic_level: 0.0,
             update: None,
             update_polled: Instant::now() - Duration::from_secs(60),
+            update_error: None,
             job: Default::default(),
         };
-        h.poll(true);
+        h.poll(&cc.egui_ctx, true);
         // Opening the window looks for a new version (unless checked in the last 5 minutes);
         // poll_update shows the banner as soon as the answer lands in update.json.
         if h.shot.is_none() {
@@ -366,8 +445,9 @@ impl Hub {
         h
     }
 
-    /// Re-reads what the engine writes: its status line and the history file.
-    fn poll(&mut self, force: bool) {
+    /// Re-reads what the engine and the tray write (status line, history,
+    /// settings) and the Windows theme, a few times a second.
+    fn poll(&mut self, ctx: &egui::Context, force: bool) {
         if !force && self.last_poll.elapsed() < Duration::from_millis(250) {
             return;
         }
@@ -382,23 +462,82 @@ impl Hub {
             self.status = "Not running".into();
             self.phase = "idle".into();
         }
-        let seen = history::modified();
-        if force || seen != self.history_seen {
-            self.history_seen = seen;
-            self.history = history::load();
+        // Settings changed elsewhere (the tray menu): pick them up, but not while
+        // a drop-down is open, so the list doesn't change under the pointer.
+        let seen = config::settings_modified();
+        if seen != self.settings_seen && !egui::Popup::is_any_open(ctx) {
+            self.settings_seen = seen;
+            let s = Settings::load();
+            self.settings = s.clone();
+            self.settings_base = s;
         }
-        self.today = local_midnight(history::now_ms());
-        self.stats = history::stats(&self.history, self.today);
+        self.refresh_history(force);
+        let now = history::now_ms();
+        let today = local_midnight(now);
+        if today != self.today {
+            self.today = today;
+            self.today_day = local_day(now);
+        }
+        if self.stats_key != (self.history_version, self.today) {
+            self.stats_key = (self.history_version, self.today);
+            // Local midnight six calendar days ago (noon of that day, then back to its midnight).
+            let week_start = local_midnight(self.today - 6 * 86_400_000 + 12 * 3_600_000);
+            self.stats = history::stats(&self.history, self.today, week_start);
+        }
+        // Follow Windows if light/dark changes while open.
+        let dark = !windows_uses_light_theme();
+        if dark != self.dark {
+            self.dark = dark;
+            self.p = if dark { DARK } else { LIGHT };
+            style(ctx, &self.p, dark);
+        }
     }
 
+    /// Reads only the lines the engine appended since last time; reads the
+    /// whole file again when it shrank or was rewritten (a delete or a clear).
+    fn refresh_history(&mut self, force: bool) {
+        let seen = history::modified();
+        if !force && seen == self.history_seen {
+            return;
+        }
+        self.history_seen = seen;
+        let more = if force { None } else { history::read_from(self.history_read) };
+        match more {
+            Some((new, at)) => {
+                self.history_read = at;
+                if !new.is_empty() {
+                    self.history.extend(new);
+                    self.history_version += 1;
+                }
+            }
+            None => {
+                let (all, at) = history::read_from(0).unwrap_or_default();
+                self.history = all;
+                self.history_read = at;
+                self.history_version += 1;
+            }
+        }
+    }
+
+    /// Saves what changed here on top of what's on disk now (the tray may have
+    /// changed another setting since this window read the file).
     fn save_settings(&mut self) {
-        self.settings.save();
+        let merged = Settings::merged(&self.settings_base, &self.settings, Settings::load());
+        merged.save();
+        self.settings_seen = config::settings_modified();
+        self.settings = merged.clone();
+        self.settings_base = merged;
         config::notify_engine();
         self.flash("Saved");
     }
 
     fn flash(&mut self, s: &str) {
-        self.notice = Some((s.to_string(), Instant::now()));
+        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: false });
+    }
+
+    /// An error message: stays until you dismiss it.
+    fn flash_error(&mut self, s: &str) {
+        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: true });
     }
 
     fn talk_hint(&self) -> String {
@@ -424,9 +563,26 @@ impl Hub {
         };
     }
 
+    /// Starts a background job unless one is already running. Returns false if refused.
+    fn begin_job(&self, name: &'static str) -> bool {
+        let mut j = self.job.lock().unwrap();
+        if j.running.is_some() {
+            return false;
+        }
+        j.running = Some(name);
+        j.progress = 0.0;
+        true
+    }
+
+    fn job_running(&self) -> Option<&'static str> {
+        self.job.lock().unwrap().running
+    }
+
     fn check_for_updates(&mut self) {
+        if !self.begin_job("checking") {
+            return;
+        }
         let job = self.job.clone();
-        job.lock().unwrap().running = Some("checking");
         std::thread::spawn(move || {
             let r = match update::check_now() {
                 Ok(Some(a)) => Ok(format!("Sussurro {} is available", a.version)),
@@ -440,35 +596,38 @@ impl Hub {
     }
 
     fn start_update(&mut self) {
-        let job = self.job.clone();
-        {
-            let mut j = job.lock().unwrap();
-            j.running = Some("updating");
-            j.progress = 0.0;
+        if !self.begin_job("updating") {
+            return;
         }
+        self.update_error = None;
+        let job = self.job.clone();
         std::thread::spawn(move || {
             let r = update::apply(|f| job.lock().unwrap().progress = f);
             let mut j = job.lock().unwrap();
             j.running = None;
             match r {
                 Ok(()) => j.restart = true,
-                Err(e) => j.done = Some(Err(format!("Update failed: {e}"))),
+                Err(e) => j.failed = Some(e),
             }
         });
     }
 
     /// Finished background work: show its message, close the window after an update.
     fn settle_job(&mut self, ctx: &egui::Context) {
-        let (done, restart) = {
+        let (done, failed, restart) = {
             let mut j = self.job.lock().unwrap();
-            (j.done.take(), std::mem::take(&mut j.restart))
+            (j.done.take(), j.failed.take(), std::mem::take(&mut j.restart))
         };
         if restart {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if let Some(e) = failed {
+            self.update_error = Some(e);
+        }
         if let Some(r) = done {
             match r {
-                Ok(m) | Err(m) => self.flash(&m),
+                Ok(m) => self.flash(&m),
+                Err(m) => self.flash_error(&m),
             }
             self.update_polled = Instant::now() - Duration::from_secs(60);
         }
@@ -481,37 +640,67 @@ impl Hub {
             let j = self.job.lock().unwrap();
             (j.running, j.progress)
         };
+        let error = self.update_error.clone();
         let soft = p.bg.gamma_multiply(0.62);
+        let inv = p.inverted();
         let notes = a.notes.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("").trim_start_matches(['-', '*', ' ']).to_string();
         Frame::new().fill(p.ink).corner_radius(CornerRadius::same(12)).inner_margin(Margin { left: 20, right: 14, top: 14, bottom: 14 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                // Room for the buttons on the right, measured, so they never overlap the text.
+                let (b1, b2) = if error.is_some() { ("Try again", "Release notes") } else { ("Update now", "Later") };
+                let measure = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_string(), f, p.bg).size().x;
+                let buttons = measure(b1, semi(13.5)) + 28.0 + measure(b2, body(13.0)) + 14.0 + ui.spacing().item_spacing.x;
+                let reserve = if running == Some("updating") { 160.0 } else { buttons } + 24.0;
                 ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - 230.0).max(200.0));
-                    ui.label(RichText::new(format!("Sussurro {} is ready to install", a.version)).font(semi(14.5)).color(p.bg));
-                    let line = if running == Some("updating") {
-                        format!("Downloading the new version… {:.0}%", progress * 100.0)
-                    } else if notes.is_empty() {
-                        format!("You have {}. It takes a few seconds and keeps your settings.", update::current())
-                    } else {
-                        notes.clone()
-                    };
-                    ui.add(egui::Label::new(RichText::new(line).font(body(13.0)).color(soft)).truncate());
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_width((ui.available_width() - reserve).max(160.0));
+                    let title = if error.is_some() { format!("Sussurro {} didn't install", a.version) } else { format!("Sussurro {} is ready to install", a.version) };
+                    ui.label(RichText::new(title).font(semi(14.5)).color(p.bg));
                     if running == Some("updating") {
+                        let line = format!("Downloading the new version… {:.0}%", progress * 100.0);
+                        ui.add(egui::Label::new(RichText::new(line).font(body(13.0)).color(soft)).truncate());
+                    } else if let Some(e) = &error {
+                        // The reason stays readable in full: it's what you'd search for or report.
+                        ui.add(egui::Label::new(RichText::new(e).font(body(13.0)).color(soft)).wrap());
+                    } else {
+                        let line = if notes.is_empty() { format!("You have {}. It takes a few seconds and keeps your settings.", update::current()) } else { notes.clone() };
+                        ui.add(egui::Label::new(RichText::new(line).font(body(13.0)).color(soft)).truncate());
+                    }
+                    if running.is_none() && error.is_none() && link(ui, "Skip this version", soft, 12.0).clicked() {
+                        update::skip(&a.version);
+                        self.update = None;
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match running {
+                    Some("updating") => {
                         let (rect, _) = ui.allocate_exact_size(vec2(160.0, 4.0), Sense::hover());
                         ui.painter().rect_filled(rect, CornerRadius::same(2), p.bg.gamma_multiply(0.25));
                         let mut done = rect;
                         done.set_width(rect.width() * progress.clamp(0.0, 1.0));
                         ui.painter().rect_filled(done, CornerRadius::same(2), p.bg);
-                        ui.ctx().request_repaint_after(Duration::from_millis(50));
-                    } else {
+                        if !self.background {
+                            ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        }
+                    }
+                    // Another job (a check) is running: no buttons until it's done.
+                    Some(_) => {
+                        ui.label(RichText::new("Checking…").font(body(13.0)).color(soft));
+                    }
+                    None if error.is_some() => {
+                        if solid(ui, "Try again", p.bg, p.ink) {
+                            self.start_update();
+                        }
+                        if text_button(ui, &inv, "Release notes", soft) {
+                            let url = if a.page_url.is_empty() { format!("https://github.com/{}/releases", update::REPO) } else { a.page_url.clone() };
+                            let _ = std::process::Command::new("explorer").arg(url).spawn();
+                        }
+                    }
+                    None => {
                         if solid(ui, "Update now", p.bg, p.ink) {
                             self.start_update();
                         }
-                        if text_button(ui, &p.inverted(), "Later", soft) {
-                            update::skip(&a.version);
+                        if text_button(ui, &inv, "Later", soft) {
+                            update::remind_later(&a.version);
                             self.update = None;
                         }
                     }
@@ -561,6 +750,23 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: Color32) 
     }
 }
 
+/// The engine wrote something other than its known states: that's its error message
+/// (it writes "ready on…", "downloading…", "loading…" or the reason it stopped).
+fn engine_failed(status: &str) -> bool {
+    !status.is_empty()
+        && status != "Not running"
+        && !["ready on", "downloading", "loading"].iter().any(|k| status.starts_with(k))
+}
+
+/// "model load failed…" -> "Model load failed…".
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 fn engine_running() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
     let class: Vec<u16> = config::ENGINE_CLASS.encode_utf16().chain(Some(0)).collect();
@@ -579,6 +785,7 @@ fn pill(ui: &mut egui::Ui, p: &Palette, phase: &str, status: &str, bars: &[f32; 
         _ if status.starts_with("downloading") => "Downloading".into(),
         _ if status.starts_with("loading") => "Loading".into(),
         _ if status == "Not running" => "Off".into(),
+        _ if engine_failed(status) => "Error".into(),
         _ => "Starting".into(),
     };
     let galley = ui.painter().layout_no_wrap(label, semi(13.0), p.pill_ink);
@@ -630,6 +837,10 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T,
         }
         let color = if on { p.bg } else { p.ink };
         painter.text(r.center(), egui::Align2::CENTER_CENTER, *l, font.clone(), color);
+        if resp.has_focus() {
+            // Inside the control's outline, so it isn't clipped; on the filled one, in its own ink.
+            painter.rect_stroke(r.shrink(1.5), CornerRadius::same(5), Stroke::new(1.5, if on { p.bg } else { p.ink }), egui::StrokeKind::Middle);
+        }
         if resp.clicked() && !on {
             *value = *v;
             changed = true;
@@ -653,28 +864,63 @@ fn switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> bool {
     painter.rect_filled(rect, CornerRadius::same(11), track);
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     painter.circle_filled(pos2(x, rect.center().y), 8.0, if *on { p.bg } else { Color32::WHITE });
+    focus_ring(ui, &resp, rect, 13, p.ink);
     resp.clicked()
+}
+
+/// Keyboard focus: a thin ring just outside the control.
+fn focus_ring(ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect, radius: u8, color: Color32) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.5), CornerRadius::same(radius), Stroke::new(1.5, color), egui::StrokeKind::Middle);
+    }
 }
 
 /// Plain text button: quiet until hovered.
 fn text_button(ui: &mut egui::Ui, p: &Palette, label: &str, color: Color32) -> bool {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), body(13.0), color);
+    text_button_ex(ui, p, label, color, 13.0, true).clicked()
+}
+
+/// [`text_button`] at any size. When not `visible` it still takes its place and
+/// can be reached with Tab: it draws itself only once it has keyboard focus.
+fn text_button_ex(ui: &mut egui::Ui, p: &Palette, label: &str, color: Color32, size: f32, visible: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), body(size), color);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(14.0, 8.0), Sense::click());
+    let show = visible || resp.has_focus();
+    if !show {
+        return resp;
+    }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
     }
     ui.painter().galley(rect.min + vec2(7.0, 4.0), galley, color);
-    resp.clicked()
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.shrink(0.5), CornerRadius::same(6), Stroke::new(1.5, color), egui::StrokeKind::Middle);
+    }
+    resp
+}
+
+/// Small text link with no padding (lines up with the text above it); underlined on hover.
+fn link(ui: &mut egui::Ui, label: &str, color: Color32, size: f32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), body(size), color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.painter().galley(rect.min, galley, color);
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().line_segment([rect.left_bottom() + vec2(0.0, 0.5), rect.right_bottom() + vec2(0.0, 0.5)], Stroke::new(1.0, color));
+    }
+    focus_ring(ui, &resp, rect, 4, color);
+    resp
 }
 
 /// Solid button for the one main action on a page.
 fn primary(ui: &mut egui::Ui, p: &Palette, label: &str, enabled: bool) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), semi(13.5), p.bg);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
-    let fill = if !enabled { p.faint } else if resp.hovered() { p.ink.gamma_multiply(0.85) } else { p.ink };
+    let fill = if !enabled { p.subtle } else if resp.hovered() { p.ink.gamma_multiply(0.85) } else { p.ink };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.bg);
+    focus_ring(ui, &resp, rect, 10, p.ink);
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
     } else {
@@ -699,6 +945,7 @@ fn solid(ui: &mut egui::Ui, label: &str, fill: Color32, ink: Color32) -> bool {
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     ui.painter().rect_filled(rect, CornerRadius::same(8), if resp.hovered() { fill.gamma_multiply(0.88) } else { fill });
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+    focus_ring(ui, &resp, rect, 10, fill);
     resp.clicked()
 }
 
@@ -739,35 +986,91 @@ fn group(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui
 
 /// A settings row inside a group: name and a short explanation on the left, the
 /// control on the right. Rows after the first get a divider above them.
+/// When the window is too narrow for both side by side, the control goes under
+/// the text. (The control's width is measured each frame and used the next.)
 fn setting_row(ui: &mut egui::Ui, p: &Palette, first: bool, name: &str, help: &str, control: impl FnOnce(&mut egui::Ui)) {
     if !first {
         hairline(ui, p);
     }
     ui.add_space(14.0);
-    ui.horizontal(|ui| {
+    let id = egui::Id::NULL.with(("setting-row-width", name));
+    let control_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let avail = ui.available_width();
+    let text_w = (avail - control_w - 24.0).min(300.0);
+    let stacked = control_w > 0.0 && text_w < 180.0;
+    let text = |ui: &mut egui::Ui| {
+        ui.label(RichText::new(name).font(semi(14.5)).color(p.ink));
+        ui.add(egui::Label::new(RichText::new(help).font(body(13.0)).color(p.muted)).wrap());
+    };
+    let measured = if stacked {
         ui.vertical(|ui| {
-            ui.set_width((ui.available_width() * 0.42).min(300.0));
-            ui.label(RichText::new(name).font(semi(14.5)).color(p.ink));
-            ui.label(RichText::new(help).font(body(13.0)).color(p.muted));
+            ui.set_width(avail);
+            text(ui);
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
-    });
+        ui.add_space(4.0);
+        ui.horizontal(control).response.rect.width()
+    } else {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(text_w.max(120.0));
+                text(ui);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), control).response.rect.width()
+        })
+        .inner
+    };
+    if (measured - control_w).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, measured));
+        ui.ctx().request_repaint();
+    }
     ui.add_space(14.0);
+}
+
+/// Whether a row's actions should show: the pointer was over it, or one of its
+/// controls had keyboard focus, last frame.
+fn row_active(ui: &egui::Ui, id: egui::Id) -> bool {
+    ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false)
+}
+
+fn set_row_active(ui: &egui::Ui, id: egui::Id, rect: egui::Rect, focus: bool) {
+    // Up to the right edge of the card, so moving to the buttons doesn't hide them.
+    let over = ui.rect_contains_pointer(egui::Rect::from_min_max(rect.min, pos2(ui.max_rect().right(), rect.max.y)));
+    let active = over || focus;
+    if active != row_active(ui, id) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, active));
+        ui.ctx().request_repaint();
+    }
 }
 
 // ---------------------------------------------------------------- pages ----
 
 impl Hub {
+    /// The engine stopped on an error: say so at the top of Home, in its words.
+    fn engine_error(&self, ui: &mut egui::Ui) {
+        let p = self.p;
+        if !engine_failed(&self.status) {
+            return;
+        }
+        card(ui, &p, Margin { left: 24, right: 18, top: 18, bottom: 18 }, |ui| {
+            ui.label(RichText::new("Sussurro can't dictate right now").font(semi(15.0)).color(p.ink));
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(sentence(&self.status)).font(body(13.5)).color(p.muted)).wrap());
+        });
+        ui.add_space(14.0);
+    }
+
     fn home(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         let last = self.history.last().cloned();
         match last {
             None => {
                 page_title(ui, &p, "Nothing dictated yet", &self.talk_hint());
+                self.engine_error(ui);
                 ui.label(RichText::new("What you say will show up here, with how many words you've spoken and how much typing it saved you.").font(body(14.0)).color(p.muted));
             }
             Some(e) => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.scope(|ui| {
+                self.engine_error(ui);
                 let copy = card(ui, &p, Margin { left: 24, right: 18, top: 20, bottom: 16 }, |ui| {
                     ui.label(RichText::new("Last thing you said").font(body(13.0)).color(p.muted));
                     ui.add_space(6.0);
@@ -830,51 +1133,67 @@ impl Hub {
         }
     }
 
+    /// One dictation. Click (or Enter on) the row to copy it; Copy and Delete
+    /// show while the pointer is over the row or one of them has keyboard focus.
     fn history_row(&mut self, ui: &mut egui::Ui, e: &Entry, deletable: bool, first: bool) {
         let p = self.p;
         if !first {
             hairline(ui, &p);
         }
-        let row = ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(48.0);
-                ui.add_space(14.0);
-                ui.label(RichText::new(clock(e.t)).font(body(13.0)).color(p.faint));
-            });
-            let w = (ui.available_width() - 118.0).max(120.0);
-            ui.vertical(|ui| {
-                ui.set_width(w);
-                ui.add_space(12.0);
-                ui.add(egui::Label::new(RichText::new(&e.text).font(body(14.5)).color(p.ink)).wrap());
-                if !e.app.is_empty() {
-                    ui.label(RichText::new(&e.app).font(body(12.0)).color(p.muted));
-                }
-                ui.add_space(12.0);
-            });
-            // Actions show while the pointer is over the row (known from the last frame).
-            let hover_id = egui::Id::NULL.with(("history-row", e.t));
-            let hovered = ui.ctx().data(|d| d.get_temp::<bool>(hover_id)).unwrap_or(false);
-            ui.vertical(|ui| {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if hovered {
-                        if text_button(ui, &p, "Copy", p.ink) {
-                            ui.ctx().copy_text(e.text.clone());
-                            self.flash("Copied");
+        let row_id = egui::Id::NULL.with(("history-row", e.t, deletable));
+        let show = row_active(ui, row_id);
+        let mut copy = false;
+        let mut delete = false;
+        let mut focus = false;
+        let resp = ui
+            .scope_builder(egui::UiBuilder::new().id_salt(row_id).sense(Sense::click()), |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(48.0);
+                        ui.add_space(14.0);
+                        ui.add(egui::Label::new(RichText::new(clock(e.t)).font(body(13.0)).color(p.faint)).selectable(false));
+                    });
+                    let w = (ui.available_width() - 118.0).max(120.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        ui.add_space(12.0);
+                        ui.add(egui::Label::new(RichText::new(&e.text).font(body(14.5)).color(p.ink)).wrap().selectable(false));
+                        if !e.app.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&e.app).font(body(12.0)).color(p.muted)).selectable(false));
                         }
-                        if deletable && text_button(ui, &p, "Delete", p.muted) {
-                            history::delete(e.t);
-                            self.poll(true);
-                            self.flash("Deleted");
-                        }
-                    }
+                        ui.add_space(12.0);
+                    });
+                    ui.vertical(|ui| {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let c = text_button_ex(ui, &p, "Copy", p.ink, 13.0, show);
+                            focus |= c.has_focus();
+                            copy |= c.clicked();
+                            if deletable {
+                                let d = text_button_ex(ui, &p, "Delete", p.muted, 13.0, show);
+                                focus |= d.has_focus();
+                                delete |= d.clicked();
+                            }
+                        });
+                    });
                 });
-            });
-            hover_id
-        });
-        let rect = row.response.rect;
-        let over = ui.rect_contains_pointer(egui::Rect::from_min_max(rect.min, pos2(ui.max_rect().right(), rect.max.y)));
-        ui.ctx().data_mut(|d| d.insert_temp(row.inner, over));
+            })
+            .response
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(resp.rect.expand2(vec2(8.0, -1.0)), CornerRadius::same(6), Stroke::new(1.5, p.ink), egui::StrokeKind::Middle);
+        }
+        set_row_active(ui, row_id, resp.rect, focus || resp.has_focus());
+        if copy || resp.clicked() {
+            ui.ctx().copy_text(e.text.clone());
+            self.flash("Copied");
+        }
+        if delete {
+            history::delete(e.t, &e.text);
+            let ctx = ui.ctx().clone();
+            self.poll(&ctx, true);
+            self.flash("Deleted");
+        }
     }
 
     fn history_page(&mut self, ui: &mut egui::Ui) {
@@ -888,8 +1207,19 @@ impl Hub {
             format!("{} dictations, kept on this PC only.", thousands(n))
         };
         page_title(ui, &p, "History", &line);
+        if self.confirm_clear && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm_clear = false;
+        }
         ui.horizontal(|ui| {
-            field(ui, &mut self.search, "Search what you said", 320.0);
+            let search_w = (ui.available_width() - 200.0).clamp(160.0, 320.0);
+            ui.add(
+                TextEdit::singleline(&mut self.search)
+                    .id(egui::Id::NULL.with(SEARCH_ID))
+                    .hint_text("Search what you said")
+                    .desired_width(search_w)
+                    .margin(Margin::symmetric(12, 9))
+                    .font(body(14.0)),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if n > 0 {
                     if self.confirm_clear {
@@ -899,7 +1229,8 @@ impl Hub {
                         if text_button(ui, &p, "Yes, delete everything", p.live) {
                             history::clear();
                             self.confirm_clear = false;
-                            self.poll(true);
+                            let ctx = ui.ctx().clone();
+                            self.poll(&ctx, true);
                             self.flash("History cleared");
                         }
                     } else if text_button(ui, &p, "Clear history", p.muted) {
@@ -909,29 +1240,36 @@ impl Hub {
             });
         });
         ui.add_space(20.0);
+        // The filtered, day-grouped list is rebuilt only when the history, the
+        // search, the day or the page size changes.
         let q = self.search.trim().to_lowercase();
-        let list: Vec<Entry> = self
-            .history
-            .iter()
-            .rev()
-            .filter(|e| q.is_empty() || e.text.to_lowercase().contains(&q) || e.app.to_lowercase().contains(&q))
-            .take(500)
-            .cloned()
-            .collect();
-        if list.is_empty() && n > 0 {
+        let key = (self.history_version, q.clone(), self.today_day, self.history_limit);
+        if self.list.key.as_ref() != Some(&key) {
+            let mut matches = 0;
+            let mut days: Vec<(String, Vec<Entry>)> = Vec::new();
+            for e in self.history.iter().rev() {
+                if !(q.is_empty() || e.text.to_lowercase().contains(&q) || e.app.to_lowercase().contains(&q)) {
+                    continue;
+                }
+                matches += 1;
+                if matches > self.history_limit {
+                    continue;
+                }
+                // Consecutive entries from the same day share one card.
+                let d = day_label(e.t, self.today_day);
+                match days.last_mut() {
+                    Some((day, items)) if *day == d => items.push(e.clone()),
+                    _ => days.push((d, vec![e.clone()])),
+                }
+            }
+            self.list = ListCache { key: Some(key), days, matches };
+        }
+        if self.list.matches == 0 && n > 0 {
             ui.label(RichText::new(format!("Nothing you said matches \"{}\".", self.search.trim())).color(p.muted));
         }
-        // Consecutive entries from the same day share one card.
-        let mut days: Vec<(String, Vec<Entry>)> = Vec::new();
-        for e in list {
-            let d = day_label(e.t, self.today);
-            match days.last_mut() {
-                Some((day, items)) if *day == d => items.push(e),
-                _ => days.push((d, vec![e])),
-            }
-        }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (day, items) in &days {
+        let list = std::mem::take(&mut self.list);
+        ui.scope(|ui| {
+            for (day, items) in &list.days {
                 ui.label(RichText::new(day).font(semi(13.0)).color(p.muted));
                 ui.add_space(2.0);
                 card(ui, &p, Margin::symmetric(18, 0), |ui| {
@@ -942,6 +1280,18 @@ impl Hub {
                 ui.add_space(22.0);
             }
         });
+        let shown = list.matches.min(self.history_limit);
+        if list.matches > shown {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Showing the newest {} of {}.", thousands(shown), thousands(list.matches))).font(body(13.0)).color(p.muted));
+                if text_button(ui, &p, "Show more", p.ink) {
+                    self.history_limit += PAGE_STEP;
+                }
+            });
+            ui.add_space(12.0);
+        }
+        // After a delete or "Show more" its key no longer matches, so it's rebuilt next frame.
+        self.list = list;
     }
 
     fn dictionary(&mut self, ui: &mut egui::Ui) {
@@ -955,7 +1305,8 @@ impl Hub {
         let mut add = false;
         card(ui, &p, Margin::same(16), |ui| {
             ui.horizontal(|ui| {
-                let w = ((ui.available_width() - 130.0) / 2.0).max(140.0);
+                let button_w = ui.painter().layout_no_wrap("Add word".into(), semi(13.5), p.bg).size().x + 28.0;
+                let w = ((ui.available_width() - button_w - ui.spacing().item_spacing.x * 2.0) / 2.0).max(100.0);
                 let r1 = field(ui, &mut self.new_word, "Word or phrase, e.g. Kubernetes", w);
                 let r2 = field(ui, &mut self.new_replacement, "Write instead (optional)", w);
                 let enter = (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -978,7 +1329,7 @@ impl Hub {
             ui.label(RichText::new("No words yet. Add the names Whisper keeps getting wrong.").color(p.muted));
         }
         let mut remove = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.scope(|ui| {
             if self.words.words.is_empty() {
                 return;
             }
@@ -987,19 +1338,38 @@ impl Hub {
                 if i > 0 {
                     hairline(ui, &p);
                 }
-                ui.horizontal(|ui| {
-                    ui.set_min_height(46.0);
-                    ui.label(RichText::new(&w.phrase).font(body(14.5)).color(p.ink));
-                    if !w.replacement.is_empty() {
-                        ui.label(RichText::new("→").color(p.faint));
-                        ui.label(RichText::new(&w.replacement).font(body(14.5)).color(p.muted));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.rect_contains_pointer(ui.max_rect().expand2(vec2(600.0, 0.0))) && text_button(ui, &p, "Remove", p.muted) {
-                            remove = Some(i);
-                        }
+                let id = egui::Id::NULL.with(("word-row", &w.phrase));
+                let show = row_active(ui, id);
+                let mut focus = false;
+                let row = ui.horizontal_top(|ui| {
+                    // Long words and replacements wrap inside their column; Remove keeps its place.
+                    let text_w = (ui.available_width() - 90.0).max(120.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(text_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add(egui::Label::new(RichText::new(&w.phrase).font(body(14.5)).color(p.ink)).wrap());
+                            if !w.replacement.is_empty() {
+                                ui.label(RichText::new("→").color(p.faint));
+                                ui.add(egui::Label::new(RichText::new(&w.replacement).font(body(14.5)).color(p.muted)).wrap());
+                            }
+                        });
+                        ui.add_space(8.0);
+                    });
+                    ui.vertical(|ui| {
+                        ui.add_space(8.0);
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            let r = text_button_ex(ui, &p, "Remove", p.muted, 13.0, show);
+                            focus = r.has_focus();
+                            if r.clicked() {
+                                remove = Some(i);
+                            }
+                        });
                     });
                 });
+                set_row_active(ui, id, row.response.rect, focus);
             }
             });
         });
@@ -1013,39 +1383,51 @@ impl Hub {
     fn snippets(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         page_title(ui, &p, "Snippets", "Say a short phrase and Sussurro types the full text: an address, a sign-off, a link.");
+        let mut add = false;
         card(ui, &p, Margin::same(16), |ui| {
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                field(ui, &mut self.new_trigger, "When I say…  e.g. o meu email", 240.0);
-            });
-            ui.vertical(|ui| {
+            let ok = !self.new_trigger.trim().is_empty() && !self.new_snippet.trim().is_empty();
+            // Wide: both fields and the button on one line. Narrow: the button
+            // goes on its own line under the fields, so it's never cut off.
+            let avail = ui.available_width();
+            let wide = avail >= 620.0;
+            let button_w = ui.painter().layout_no_wrap("Add snippet".into(), semi(13.5), p.bg).size().x + 28.0;
+            let gap = ui.spacing().item_spacing.x;
+            let trigger_w = if wide { 240.0 } else { ((avail - gap) * 0.4).max(110.0) };
+            let snippet_w = if wide { avail - trigger_w - button_w - gap * 2.0 } else { avail - trigger_w - gap };
+            ui.horizontal_top(|ui| {
+                field(ui, &mut self.new_trigger, "When I say…  e.g. o meu email", trigger_w);
                 ui.add(
                     TextEdit::multiline(&mut self.new_snippet)
                         .hint_text("…type this")
-                        .desired_width((ui.available_width() - 140.0).max(200.0))
+                        .desired_width(snippet_w)
                         .desired_rows(2)
                         .margin(Margin::symmetric(10, 7))
                         .font(body(14.0)),
                 );
+                if wide {
+                    add = primary(ui, &p, "Add snippet", ok);
+                }
             });
-            let ok = !self.new_trigger.trim().is_empty() && !self.new_snippet.trim().is_empty();
-            if primary(ui, &p, "Add snippet", ok) {
-                let trigger = self.new_trigger.trim().to_string();
-                self.words.snippets.retain(|s| !s.trigger.eq_ignore_ascii_case(&trigger));
-                self.words.snippets.insert(0, Snippet { trigger, text: self.new_snippet.trim_end().to_string() });
-                self.words.save();
-                self.new_trigger.clear();
-                self.new_snippet.clear();
-                self.flash("Snippet added");
+            if !wide {
+                ui.add_space(4.0);
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| add = primary(ui, &p, "Add snippet", ok));
             }
         });
-        });
+        if add {
+            let trigger = self.new_trigger.trim().to_string();
+            self.words.snippets.retain(|s| !s.trigger.eq_ignore_ascii_case(&trigger));
+            self.words.snippets.insert(0, Snippet { trigger, text: self.new_snippet.trim_end().to_string() });
+            self.words.save();
+            self.new_trigger.clear();
+            self.new_snippet.clear();
+            self.flash("Snippet added");
+        }
         ui.add_space(16.0);
         if self.words.snippets.is_empty() {
             ui.label(RichText::new("No snippets yet.").color(p.muted));
         }
         let mut remove = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.scope(|ui| {
             if self.words.snippets.is_empty() {
                 return;
             }
@@ -1054,12 +1436,17 @@ impl Hub {
                 if i > 0 {
                     hairline(ui, &p);
                 }
-                ui.horizontal(|ui| {
+                let id = egui::Id::NULL.with(("snippet-row", &s.trigger));
+                let show = row_active(ui, id);
+                let mut focus = false;
+                let row = ui.horizontal_top(|ui| {
                     ui.set_min_height(44.0);
+                    let trigger_w = (ui.available_width() * 0.32).min(220.0);
                     ui.vertical(|ui| {
-                        ui.set_width(220.0);
+                        ui.set_width(trigger_w);
                         ui.add_space(10.0);
-                        ui.label(RichText::new(format!("\u{201C}{}\u{201D}", s.trigger)).font(semi(14.5)).color(p.ink));
+                        ui.add(egui::Label::new(RichText::new(format!("\u{201C}{}\u{201D}", s.trigger)).font(semi(14.5)).color(p.ink)).wrap());
+                        ui.add_space(10.0);
                     });
                     ui.vertical(|ui| {
                         ui.set_width((ui.available_width() - 90.0).max(100.0));
@@ -1067,12 +1454,18 @@ impl Hub {
                         ui.add(egui::Label::new(RichText::new(&s.text).font(body(14.0)).color(p.muted)).wrap());
                         ui.add_space(10.0);
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.rect_contains_pointer(ui.max_rect().expand2(vec2(600.0, 0.0))) && text_button(ui, &p, "Remove", p.muted) {
-                            remove = Some(i);
-                        }
+                    ui.vertical(|ui| {
+                        ui.add_space(6.0);
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            let r = text_button_ex(ui, &p, "Remove", p.muted, 13.0, show);
+                            focus = r.has_focus();
+                            if r.clicked() {
+                                remove = Some(i);
+                            }
+                        });
                     });
                 });
+                set_row_active(ui, id, row.response.rect, focus);
             }
             });
         });
@@ -1086,20 +1479,33 @@ impl Hub {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         page_title(ui, &p, "Settings", "Changes apply straight away.");
-        // The level meter listens only while this page is open.
+        // The level meter listens only while this page is open. It opens on its own
+        // thread (opening a device can take a moment) and lists the mics every few seconds.
         if self.meter_for.as_ref() != Some(&self.settings.mic) {
-            self.meter = None;
-            self.meter_error = None;
-            match Meter::open(self.settings.mic.as_deref()) {
-                Ok(m) => self.meter = Some(m),
-                Err(e) => self.meter_error = Some(e),
-            }
+            self.meter = Some(BackgroundMeter::spawn(self.settings.mic.clone()));
             self.meter_for = Some(self.settings.mic.clone());
-            self.mics = audio::input_names();
+            self.mic_missing = None;
         }
+        let info = self.meter.as_ref().map(|m| m.info()).unwrap_or_default();
+        if let Some(names) = &info.names {
+            if *names != self.mics {
+                self.mics = names.clone();
+            }
+            let missing = self.settings.mic.as_ref().is_some_and(|m| !names.contains(m));
+            // The chosen mic was unplugged or plugged back in: reopen on the right device.
+            if self.mic_missing.is_some_and(|was| was != missing) {
+                self.meter_for = None;
+            }
+            self.mic_missing = Some(missing);
+        }
+        let mic_help = if self.mic_missing == Some(true) {
+            "Microphone not found, using Windows default.".to_string()
+        } else {
+            info.error.clone().unwrap_or_else(|| "Talk to check the level.".into())
+        };
         let level = self.mic_level;
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.scope(|ui| {
             let mut changed = false;
             let status = self.status.clone();
             let now = if status.starts_with("ready on GPU") {
@@ -1108,6 +1514,8 @@ impl Hub {
                 "running on your processor".to_string()
             } else if status.is_empty() {
                 "starting".to_string()
+            } else if engine_failed(&status) {
+                "stopped by an error (see Home)".to_string()
             } else {
                 status.to_lowercase()
             };
@@ -1121,8 +1529,7 @@ impl Hub {
 
                 let mut mic = self.settings.mic.clone();
                 let mics = self.mics.clone();
-                let err = self.meter_error.clone();
-                setting_row(ui, &p, false, "Microphone", err.as_deref().unwrap_or("Talk to check the level."), |ui| {
+                setting_row(ui, &p, false, "Microphone", &mic_help, |ui| {
                     let shown = mic.clone().unwrap_or_else(|| "Windows default".into());
                     egui::ComboBox::from_id_salt("mic").width(260.0).selected_text(shown).show_ui(ui, |ui| {
                         if ui.selectable_label(mic.is_none(), "Windows default").clicked() {
@@ -1181,7 +1588,7 @@ impl Hub {
                             self.autostart = auto;
                             self.flash(if auto { "Starts with Windows" } else { "Won't start with Windows" });
                         }
-                        Err(e) => self.flash(&e),
+                        Err(e) => self.flash_error(&e),
                     }
                 }
 
@@ -1195,12 +1602,13 @@ impl Hub {
             });
 
             group(ui, &p, "About", |ui| {
-                let checking = self.job.lock().unwrap().running.is_some();
+                let running = self.job_running();
                 let mut check = false;
                 let line = format!("Version {}. Checks for new versions while it runs; nothing is installed until you say so.", update::current());
                 setting_row(ui, &p, true, "Updates", &line, |ui| {
-                    if checking {
-                        ui.label(RichText::new("Checking…").font(body(13.0)).color(p.muted));
+                    if let Some(job) = running {
+                        let what = if job == "updating" { "Updating…" } else { "Checking…" };
+                        ui.label(RichText::new(what).font(body(13.0)).color(p.muted));
                     } else {
                         check = text_button(ui, &p, "Check now", p.ink);
                     }
@@ -1284,23 +1692,24 @@ impl eframe::App for Hub {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drive_shots(&ctx);
-        // Follow Windows if light/dark changes while open.
-        let dark = !windows_uses_light_theme();
-        if dark != self.dark && self.last_poll.elapsed() > Duration::from_millis(200) {
-            self.dark = dark;
-            self.p = if dark { DARK } else { LIGHT };
-            style(ui.ctx(), &self.p, dark);
+        let (focused, minimized) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().minimized.unwrap_or(false)));
+        // Back in the window: the startup switch may have been changed in Task Manager.
+        if focused && !self.focused {
+            self.autostart = config::autostart_enabled();
         }
-        self.poll(false);
+        self.focused = focused;
+        self.background = self.shot.is_none() && (minimized || !focused);
+        self.poll(&ctx, false);
         self.poll_update();
         self.settle_job(&ctx);
+        self.shortcuts(&ctx);
         if self.page != Page::Settings && self.meter.is_some() {
             self.meter = None;
             self.meter_for = None;
         }
         let t = self.started.elapsed().as_secs_f32();
         // Mic level for the Settings meter: jumps up at once, falls back gently.
-        let raw = self.meter.as_ref().map(|m| m.level()).unwrap_or(0.0);
+        let raw = self.meter.as_ref().map(BackgroundMeter::level).unwrap_or(0.0);
         self.mic_level = if raw > self.mic_level { raw } else { self.mic_level * 0.88 + raw * 0.12 };
         // Bars: the mic level on Settings, a gentle wobble while you talk anywhere else.
         let target = if self.phase == "listening" {
@@ -1317,12 +1726,16 @@ impl eframe::App for Hub {
             self.bars[i] += (goal - self.bars[i]) * 0.3;
         }
         let p = self.p;
-        let pill_phase = if self.page == Page::Settings && self.phase == "idle" && target > 0.05 { "listening".to_string() } else { self.phase.clone() };
+        let pill_phase = if self.page == Page::Settings && self.phase == "idle" && target > 0.3 { "listening".to_string() } else { self.phase.clone() };
 
         egui::Panel::left("nav").exact_size(210.0).resizable(false).frame(Frame::new().fill(p.rail).inner_margin(Margin { left: 20, right: 16, top: 24, bottom: 20 })).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if let Some(logo) = &self.logo {
+                let ppp = ui.ctx().pixels_per_point();
+                if self.logo.as_ref().map(|l| l.1) != Some(ppp) {
+                    self.logo = load_logo(ui.ctx(), (28.0 * ppp).round() as usize).map(|t| (t, ppp));
+                }
+                if let Some((logo, _)) = &self.logo {
                     ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(28.0, 28.0)));
                 }
                 ui.label(RichText::new("Sussurro").font(semi(19.0)).color(p.ink));
@@ -1339,6 +1752,9 @@ impl eframe::App for Hub {
                     ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg);
                 } else if resp.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
+                }
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, p.ink), egui::StrokeKind::Middle);
                 }
                 nav_icon(ui.painter(), page, pos2(rect.left() + 21.0, rect.center().y), if on { p.ink } else { p.muted });
                 ui.painter().galley(pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, p.ink);
@@ -1358,42 +1774,98 @@ impl eframe::App for Hub {
         let full = ui.ctx().content_rect();
         let area = egui::Rect::from_min_max(pos2(full.left() + 210.0, full.top()), full.max);
         ui.painter().rect_filled(area, CornerRadius::ZERO, p.bg);
-        let inner = egui::Rect::from_min_max(area.min + vec2(44.0, 36.0), area.max - vec2(44.0, 24.0));
-        let inner = egui::Rect::from_min_size(inner.min, vec2(inner.width().min(760.0), inner.height()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        // One scroll area for the whole page, so its bar sits on the window's right edge;
+        // the content inside stays a readable column (max 760 px). Each page keeps its own position.
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             ui.set_clip_rect(area);
-            if let Some(a) = self.update.clone() {
-                self.update_banner(ui, &a);
-            }
-            match self.page {
-                Page::Home => self.home(ui),
-                Page::History => self.history_page(ui),
-                Page::Dictionary => self.dictionary(ui),
-                Page::Snippets => self.snippets(ui),
-                Page::Settings => self.settings_page(ui),
-            }
+            egui::ScrollArea::vertical().id_salt(self.page.label()).auto_shrink([false, false]).show(ui, |ui| {
+                let width = (area.width() - 88.0).clamp(200.0, 760.0);
+                Frame::new().inner_margin(Margin { left: 44, right: 44, top: 36, bottom: 32 }).show(ui, |ui| {
+                    ui.set_width(width);
+                    if let Some(a) = self.update.clone() {
+                        self.update_banner(ui, &a);
+                    }
+                    match self.page {
+                        Page::Home => self.home(ui),
+                        Page::History => self.history_page(ui),
+                        Page::Dictionary => self.dictionary(ui),
+                        Page::Snippets => self.snippets(ui),
+                        Page::Settings => self.settings_page(ui),
+                    }
+                });
+            });
         });
 
-        // A short confirmation at the bottom right ("Saved", "Copied").
-        if let Some((text, at)) = self.notice.clone() {
-            let age = at.elapsed().as_secs_f32();
-            if age > 1.8 {
+        // A short confirmation at the bottom right ("Saved", "Copied"). Errors stay
+        // until dismissed with their x.
+        if let Some(n) = self.notice.clone() {
+            let age = n.at.elapsed().as_secs_f32();
+            if !n.error && age > 1.8 {
                 self.notice = None;
             } else {
-                let alpha = (1.0 - ((age - 1.4).max(0.0) / 0.4)).clamp(0.0, 1.0);
-                let screen = ui.ctx().content_rect();
-                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("notice")));
-                let galley = painter.layout_no_wrap(text, semi(13.0), p.pill_ink.gamma_multiply(alpha));
-                let size = galley.size() + vec2(28.0, 16.0);
-                let rect = egui::Rect::from_min_size(screen.right_bottom() - size - vec2(24.0, 24.0), size);
-                painter.rect_filled(rect, CornerRadius::same(15), p.pill.gamma_multiply(alpha));
-                painter.galley(rect.min + vec2(14.0, 8.0), galley, p.pill_ink);
+                let alpha = if n.error { 1.0 } else { (1.0 - ((age - 1.4).max(0.0) / 0.4)).clamp(0.0, 1.0) };
+                let inv = p.inverted();
+                let mut close = false;
+                egui::Area::new(egui::Id::NULL.with("notice"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0))
+                    .interactable(n.error)
+                    .show(&ctx, |ui| {
+                        let right = if n.error { 6 } else { 14 };
+                        Frame::new()
+                            .fill(p.pill.gamma_multiply(alpha))
+                            .corner_radius(CornerRadius::same(15))
+                            .inner_margin(Margin { left: 14, right, top: if n.error { 4 } else { 8 }, bottom: if n.error { 4 } else { 8 } })
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let label = egui::Label::new(RichText::new(&n.text).font(semi(13.0)).color(p.pill_ink.gamma_multiply(alpha)));
+                                    if n.error {
+                                        ui.set_max_width(440.0);
+                                        ui.add(label.wrap());
+                                        close = text_button_ex(ui, &inv, "\u{00D7}", p.pill_ink, 15.0, true).on_hover_text("Dismiss").clicked();
+                                    } else {
+                                        ui.add(label.extend());
+                                    }
+                                });
+                            });
+                    });
+                if close {
+                    self.notice = None;
+                }
             }
         }
 
-        // Keep animating while something moves; otherwise check the engine a few times a second.
-        let moving = self.phase != "idle" || self.page == Page::Settings || self.notice.is_some() || self.job.lock().unwrap().running.is_some();
-        ui.ctx().request_repaint_after(if moving { Duration::from_millis(16) } else { Duration::from_millis(300) });
+        // Keep animating while something moves; otherwise check the engine a few times a
+        // second. Minimized or in the background: at most once a second.
+        let moving = self.phase != "idle" || self.page == Page::Settings || self.notice.as_ref().is_some_and(|n| !n.error) || self.job_running().is_some();
+        let every = if self.background {
+            Duration::from_secs(1)
+        } else if moving {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(300)
+        };
+        ui.ctx().request_repaint_after(every);
+    }
+}
+
+impl Hub {
+    /// Ctrl+1..5 switch pages, Ctrl+F jumps to the History search.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
+        let (go, find) = ctx.input_mut(|i| {
+            let go = keys.iter().position(|k| i.consume_key(egui::Modifiers::COMMAND, *k));
+            (go, i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        });
+        if let Some(n) = go {
+            self.page = Page::ALL[n];
+            self.confirm_clear = false;
+        }
+        if find {
+            self.page = Page::History;
+            ctx.memory_mut(|m| m.request_focus(egui::Id::NULL.with(SEARCH_ID)));
+        }
     }
 }
 
@@ -1424,9 +1896,48 @@ fn window_icon() -> egui::IconData {
     }
 }
 
-fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+/// Box weights for shrinking `from` pixels to `to`: for each output pixel, the
+/// source pixels it covers and how much of each.
+fn area_weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+    let scale = from as f32 / to as f32;
+    (0..to)
+        .map(|o| {
+            let (a, b) = (o as f32 * scale, (o + 1) as f32 * scale);
+            (a.floor() as usize..(b.ceil() as usize).min(from))
+                .map(|i| (i, ((i + 1) as f32).min(b) - (i as f32).max(a)))
+                .filter(|&(_, w)| w > 0.0)
+                .collect()
+        })
+        .collect()
+}
+
+/// The app icon shrunk on the CPU to exactly `px` screen pixels (averaging every
+/// source pixel), so the sidebar logo has smooth edges at any display scale.
+fn load_logo(ctx: &egui::Context, px: usize) -> Option<egui::TextureHandle> {
     let (rgba, w, h) = decode_icon()?;
-    let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let (w, h, px) = (w as usize, h as usize, px.clamp(8, 256));
+    let (wx, wy) = (area_weights(w, px), area_weights(h, px));
+    let norm = (w as f32 / px as f32) * (h as f32 / px as f32);
+    let mut out = Vec::with_capacity(px * px * 4);
+    for row in &wy {
+        for col in &wx {
+            let mut acc = [0f32; 4];
+            for &(y, fy) in row {
+                for &(x, fx) in col {
+                    let i = (y * w + x) * 4;
+                    let a = rgba[i + 3] as f32 / 255.0;
+                    let k = fx * fy;
+                    // Premultiplied, so transparent pixels don't darken the edge.
+                    acc[0] += rgba[i] as f32 * a * k;
+                    acc[1] += rgba[i + 1] as f32 * a * k;
+                    acc[2] += rgba[i + 2] as f32 * a * k;
+                    acc[3] += rgba[i + 3] as f32 * k;
+                }
+            }
+            out.extend(acc.iter().map(|v| (v / norm).round().clamp(0.0, 255.0) as u8));
+        }
+    }
+    let img = egui::ColorImage::from_rgba_premultiplied([px, px], &out);
     Some(ctx.load_texture("logo", img, egui::TextureOptions::LINEAR))
 }
 
@@ -1455,16 +1966,68 @@ pub fn shots(dir: &std::path::Path) -> i32 {
     if r.is_ok() { 0 } else { 1 }
 }
 
+/// The open Sussurro window of another process: a top-level window titled
+/// "Sussurro" whose process is a sussurro*.exe. (Matching the title alone also
+/// finds an Explorer window open on a folder called "sussurro".)
+fn find_open_window() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn each(h: HWND, found: LPARAM) -> windows_sys::core::BOOL {
+        unsafe {
+            let mut buf = [0u16; 64];
+            let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+            if String::from_utf16_lossy(&buf[..n]) != config::WINDOW_TITLE || !GetWindow(h, GW_OWNER).is_null() {
+                return 1;
+            }
+            let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+            if String::from_utf16_lossy(&buf[..n]) == config::ENGINE_CLASS {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == std::process::id() || !process_is_sussurro(pid) {
+                return 1;
+            }
+            *(found as *mut HWND) = h;
+            0
+        }
+    }
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe { EnumWindows(Some(each), &mut found as *mut HWND as LPARAM) };
+    found
+}
+
+/// Whether process `pid` runs an exe named sussurro*.exe.
+fn process_is_sussurro(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::*;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size) != 0;
+        CloseHandle(h);
+        if !ok {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..size as usize]).to_lowercase();
+        let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+        name.starts_with("sussurro") && name.ends_with(".exe")
+    }
+}
+
 /// Opens the window; returns when it's closed. Only one window at a time.
 pub fn run() -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
     unsafe {
         let name: Vec<u16> = "Local\\sussurro.window".encode_utf16().chain(Some(0)).collect();
         let _m = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let title: Vec<u16> = config::WINDOW_TITLE.encode_utf16().chain(Some(0)).collect();
-            let h = FindWindowW(std::ptr::null(), title.as_ptr());
+            let h = find_open_window();
             if !h.is_null() {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);

@@ -210,6 +210,22 @@ pub fn masked_win_up(win_vk: u32) {
     ]);
 }
 
+/// The clipboard's change counter: it moves whenever anyone copies.
+pub fn clipboard_seq() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// True when the window's thread answers a no-op message within 100 ms, i.e.
+/// it is pumping messages and has had its chance to handle our Ctrl+V.
+pub fn responds(hwnd: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL};
+    if hwnd.is_null() {
+        return true;
+    }
+    let mut out = 0usize;
+    unsafe { SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &mut out) != 0 }
+}
+
 pub fn keys_physically_down(vks: &[i32]) -> bool {
     vks.iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0)
 }

@@ -259,6 +259,79 @@ impl Meter {
     }
 }
 
+/// A [`Meter`] that opens, runs and closes on its own thread, so opening the
+/// device never stalls the window. It also keeps the list of microphones fresh.
+/// Dropping it stops the thread and frees the microphone.
+pub struct BackgroundMeter {
+    level: Arc<AtomicU32>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    shared: Arc<Mutex<MeterInfo>>,
+}
+
+#[derive(Default, Clone)]
+pub struct MeterInfo {
+    /// The device is open and the level is live.
+    pub open: bool,
+    pub error: Option<String>,
+    /// Microphone names, refreshed every few seconds; None until the first look.
+    pub names: Option<Vec<String>>,
+}
+
+impl BackgroundMeter {
+    pub fn spawn(mic: Option<String>) -> BackgroundMeter {
+        use std::sync::atomic::AtomicBool;
+        let level = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(MeterInfo::default()));
+        let (l, st, sh) = (level.clone(), stop.clone(), shared.clone());
+        let _ = std::thread::Builder::new().name("sussurro-meter".into()).spawn(move || {
+            let names = input_names();
+            if let Ok(mut i) = sh.lock() {
+                i.names = Some(names);
+            }
+            if st.load(Ordering::Relaxed) {
+                return;
+            }
+            let meter = Meter::open(mic.as_deref());
+            if let Ok(mut i) = sh.lock() {
+                match &meter {
+                    Ok(_) => i.open = true,
+                    Err(e) => i.error = Some(e.clone()),
+                }
+            }
+            let mut ticks = 0u32;
+            while !st.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                if let Ok(m) = &meter {
+                    l.store(m.level().to_bits(), Ordering::Relaxed);
+                }
+                ticks += 1;
+                if ticks % 100 == 0 {
+                    let names = input_names();
+                    if let Ok(mut i) = sh.lock() {
+                        i.names = Some(names);
+                    }
+                }
+            }
+        });
+        BackgroundMeter { level, stop, shared }
+    }
+
+    pub fn level(&self) -> f32 {
+        level_of(&self.level)
+    }
+
+    pub fn info(&self) -> MeterInfo {
+        self.shared.lock().map(|i| i.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for BackgroundMeter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 fn open_stream(sink: &Sink, mic: Option<&str>) -> Result<(cpal::Stream, u32), String> {
     let dev = find_input(mic).ok_or("No microphone found")?;
     let supported = dev.default_input_config().map_err(|e| format!("Microphone unavailable: {e}"))?;

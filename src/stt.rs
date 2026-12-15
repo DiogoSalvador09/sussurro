@@ -42,16 +42,62 @@ pub struct Transcript {
     pub text: String,
     pub language: &'static str,
     pub elapsed: Duration,
+    /// On Auto: how sure the pick was that it's Portuguese (0..1, after the
+    /// conversation hint). None when the language was set by hand.
+    pub pt_share: Option<f32>,
+}
+
+/// On Auto, a pick this close (Portuguese share between these) is checked by
+/// writing the clip in both languages and keeping the one Whisper is surer of.
+const UNSURE: (f32, f32) = (0.25, 0.75);
+
+/// Your speech without the quiet start and end (keeps 0.2 s around it), so the
+/// language check hears the voice, not room noise.
+fn voiced_part(pcm: &[f32]) -> &[f32] {
+    let rms: Vec<f32> = window_rms(pcm).collect();
+    let peak = rms.iter().copied().fold(0.0f32, f32::max);
+    let gate = (peak * 0.1).max(SPEECH_RMS);
+    let (Some(first), Some(last)) = (rms.iter().position(|&r| r > gate), rms.iter().rposition(|&r| r > gate)) else {
+        return pcm;
+    };
+    let a = (first * 480).saturating_sub(3_200);
+    let b = ((last + 1) * 480 + 3_200).min(pcm.len());
+    &pcm[a..b]
+}
+
+/// Close call settled: the language guess (as log-odds) plus how much surer
+/// Whisper was writing it in Portuguese than in English (mean token probability).
+pub fn prefer_pt(share: f32, p_pt: f32, p_en: f32) -> bool {
+    let s = share.clamp(1e-4, 1.0 - 1e-4);
+    let guess = (s / (1.0 - s)).ln();
+    let check = 4.0 * (p_pt.max(1e-3) / p_en.max(1e-3)).ln();
+    guess + check > 0.0
+}
+
+/// Moves a Portuguese share toward the language you were just using in the same
+/// app ("pt" or "en"): a strong hint for close calls, barely felt on clear ones.
+pub fn apply_hint(share: f32, hint: Option<&str>) -> f32 {
+    let w: f32 = match hint {
+        Some("pt") => 3.0,
+        Some("en") => 1.0 / 3.0,
+        _ => return share,
+    };
+    let s = share.clamp(1e-4, 1.0 - 1e-4);
+    s * w / (s * w + (1.0 - s))
 }
 
 pub fn threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
 }
 
-/// Names of the Vulkan GPUs whisper.cpp can use (empty when none or built without Vulkan).
+/// Names of the Vulkan GPUs whisper.cpp can use (empty when none, when the PC
+/// has no vulkan-1.dll, or when built without Vulkan).
 pub fn gpu_names() -> Vec<String> {
     #[cfg(feature = "vulkan")]
     {
+        if !crate::vulkan::available() {
+            return Vec::new();
+        }
         whisper_rs::vulkan::list_devices().into_iter().map(|d| d.name).collect()
     }
     #[cfg(not(feature = "vulkan"))]
@@ -97,22 +143,21 @@ impl Engine {
         }
     }
 
-    fn pick_language(&self, pcm: &[f32], lang: Language) -> Result<&'static str, String> {
-        match lang {
-            Language::English => Ok("en"),
-            Language::Portuguese => Ok("pt"),
-            Language::Auto => {
-                // Reuses the engine's state, so no fresh GPU setup for this check.
-                let mut st = self.state.borrow_mut();
-                st.pcm_to_mel(pcm, threads()).map_err(|e| format!("{e:?}"))?;
-                let (_, probs) = st.lang_detect(0, threads()).map_err(|e| format!("{e:?}"))?;
-                let en = whisper_rs::get_lang_id("en").unwrap_or(0) as usize;
-                let pt = whisper_rs::get_lang_id("pt").unwrap_or(8) as usize;
-                let pe = probs.get(en).copied().unwrap_or(0.0);
-                let pp = probs.get(pt).copied().unwrap_or(0.0);
-                Ok(if pp > pe { "pt" } else { "en" })
-            }
+    /// Portuguese share of Whisper's English-or-Portuguese guess for this audio (0..1).
+    fn pt_share(&self, pcm: &[f32]) -> Result<f32, String> {
+        let mut voice = voiced_part(pcm).to_vec();
+        if voice.len() < 16_000 + 1_600 {
+            voice.resize(16_000 + 1_600, 0.0);
         }
+        // Reuses the engine's state, so no fresh GPU setup for this check.
+        let mut st = self.state.borrow_mut();
+        st.pcm_to_mel(&voice, threads()).map_err(|e| format!("{e:?}"))?;
+        let (_, probs) = st.lang_detect(0, threads()).map_err(|e| format!("{e:?}"))?;
+        let en = whisper_rs::get_lang_id("en").unwrap_or(0) as usize;
+        let pt = whisper_rs::get_lang_id("pt").unwrap_or(8) as usize;
+        let pe = probs.get(en).copied().unwrap_or(0.0);
+        let pp = probs.get(pt).copied().unwrap_or(0.0);
+        Ok(if pe + pp > 0.0 { pp / (pe + pp) } else { 0.5 })
     }
 
     pub fn transcribe(&self, pcm_16k: &[f32], lang: Language) -> Result<Transcript, String> {
@@ -121,6 +166,12 @@ impl Engine {
 
     /// `terms`: your dictionary words, so Whisper knows how they're spelled.
     pub fn transcribe_with(&self, pcm_16k: &[f32], lang: Language, terms: &str) -> Result<Transcript, String> {
+        self.transcribe_hinted(pcm_16k, lang, terms, None)
+    }
+
+    /// Like `transcribe_with`; `hint` is the language you last used in the same
+    /// app a few minutes ago ("pt" / "en"), which settles close calls on Auto.
+    pub fn transcribe_hinted(&self, pcm_16k: &[f32], lang: Language, terms: &str, hint: Option<&str>) -> Result<Transcript, String> {
         let t0 = Instant::now();
         // A short silence tail helps the last word come out whole.
         let mut pcm = pcm_16k.to_vec();
@@ -129,8 +180,39 @@ impl Engine {
         if pcm.len() < 16_000 + 1_600 {
             pcm.resize(16_000 + 1_600, 0.0);
         }
-        let language = self.pick_language(&pcm, lang)?;
+        let (language, pt_share, both) = match lang {
+            Language::English => ("en", None, false),
+            Language::Portuguese => ("pt", None, false),
+            Language::Auto => {
+                let share = apply_hint(self.pt_share(&pcm)?, hint);
+                let force = std::env::var_os("SUSSURRO_LANG_BOTH").is_some();
+                let unsure = force || (share > UNSURE.0 && share < UNSURE.1);
+                (if share > 0.5 { "pt" } else { "en" }, Some(share), unsure)
+            }
+        };
+        let (language, (raw, _, no_speech)) = if both {
+            // Close call: write it both ways and keep the one Whisper is surer of.
+            // Whisper sounds sure of a wrong-language version too, so the
+            // check only adds to the guess: a clear guess can't be overruled.
+            let a = self.decode(&pcm, "pt", terms)?;
+            let b = self.decode(&pcm, "en", terms)?;
+            if prefer_pt(pt_share.unwrap_or(0.5), a.1, b.1) { ("pt", a) } else { ("en", b) }
+        } else {
+            (language, self.decode(&pcm, language, terms)?)
+        };
+        let mut out = text::tidy(&raw);
+        if language == "pt" {
+            out = text::to_pt_pt(&out);
+        }
+        let (peak, voiced_secs) = speech_stats(pcm_16k);
+        if text::drop_as_hallucination(&out, &text::Evidence { peak, voiced_secs, no_speech }) {
+            out.clear();
+        }
+        Ok(Transcript { text: out, language, elapsed: t0.elapsed(), pt_share })
+    }
 
+    /// One pass of Whisper in `language`: (raw text, mean token probability, no-speech).
+    fn decode(&self, pcm: &[f32], language: &'static str, terms: &str) -> Result<(String, f32, f32), String> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_n_threads(threads() as i32);
         params.set_language(Some(language));
@@ -151,25 +233,32 @@ impl Engine {
         params.set_audio_ctx(audio_ctx_for(pcm.len()));
 
         let mut st = self.state.borrow_mut();
-        st.full(params, &pcm).map_err(|e| format!("transcription failed: {e:?}"))?;
+        st.full(params, pcm).map_err(|e| format!("transcription failed: {e:?}"))?;
         let mut raw = String::new();
+        let mut no_speech = 0.0f32;
+        let (mut psum, mut pn) = (0.0f32, 0u32);
         for seg in st.as_iter() {
-            if seg.no_speech_probability() > 0.75 {
+            let p = seg.no_speech_probability();
+            if p > 0.75 {
                 continue;
+            }
+            no_speech = no_speech.max(p);
+            for i in 0..seg.n_tokens() {
+                if let Some(tok) = seg.get_token(i) {
+                    // Text tokens only: special ones (timestamps, [_BEG_]) come after end-of-text.
+                    if tok.token_data().id < self._ctx.token_eot() {
+                        psum += tok.token_probability();
+                        pn += 1;
+                    }
+                }
             }
             if let Ok(s) = seg.to_str_lossy() {
                 raw.push_str(&s);
                 raw.push(' ');
             }
         }
-        let mut out = text::tidy(&raw);
-        if language == "pt" {
-            out = text::to_pt_pt(&out);
-        }
-        if text::is_hallucination(&out) {
-            out.clear();
-        }
-        Ok(Transcript { text: out, language, elapsed: t0.elapsed() })
+        let mean = if pn > 0 { psum / pn as f32 } else { 0.0 };
+        Ok((raw, mean, no_speech))
     }
 }
 
@@ -189,15 +278,55 @@ pub fn audio_ctx_for(n_samples: usize) -> i32 {
     ((need + 63) / 64 * 64).clamp(floor, 1500)
 }
 
+/// A 30 ms window louder than this (roughly -45 dBFS) may hold speech.
+const SPEECH_RMS: f32 = 0.0056;
+
+/// Loudness of each 30 ms window.
+fn window_rms(pcm_16k: &[f32]) -> impl Iterator<Item = f32> + '_ {
+    pcm_16k.chunks(480).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt())
+}
+
 /// Loudness check so silence never reaches the model (which would invent words).
 pub fn has_speech(pcm_16k: &[f32]) -> bool {
     if pcm_16k.len() < 16_000 / 4 {
         return false;
     }
-    // Loudest 30 ms window must clear roughly -45 dBFS.
-    pcm_16k
-        .chunks(480)
-        .map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt())
-        .fold(0.0f32, f32::max)
-        > 0.0056
+    // Loudest 30 ms window must clear the speech level.
+    window_rms(pcm_16k).fold(0.0f32, f32::max) > SPEECH_RMS
+}
+
+/// (loudest 30 ms window, seconds of windows above the speech level).
+pub fn speech_stats(pcm_16k: &[f32]) -> (f32, f32) {
+    let mut peak = 0.0f32;
+    let mut voiced = 0usize;
+    for r in window_rms(pcm_16k) {
+        peak = peak.max(r);
+        if r > SPEECH_RMS {
+            voiced += 1;
+        }
+    }
+    (peak, voiced as f32 * 0.03)
+}
+
+#[cfg(test)]
+mod lang_tests {
+    use super::*;
+
+    #[test]
+    fn hint_moves_close_calls_only() {
+        assert!(apply_hint(0.4, Some("pt")) > 0.6);
+        assert!(apply_hint(0.6, Some("en")) < 0.4);
+        assert!(apply_hint(0.02, Some("pt")) < 0.1);
+        assert_eq!(apply_hint(0.4, None), 0.4);
+    }
+
+    #[test]
+    fn clear_guess_beats_the_check() {
+        // Sure it's Portuguese, but the English version reads more fluently.
+        assert!(prefer_pt(0.999, 0.6, 0.9));
+        assert!(!prefer_pt(0.001, 0.9, 0.6));
+        // A real coin flip goes to the surer version.
+        assert!(prefer_pt(0.5, 0.8, 0.7));
+        assert!(!prefer_pt(0.5, 0.7, 0.8));
+    }
 }

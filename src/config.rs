@@ -146,6 +146,11 @@ fn settings_path() -> PathBuf {
     data_dir().join("settings.ini")
 }
 
+/// When settings.ini last changed, so the window notices changes made from the tray.
+pub fn settings_modified() -> Option<std::time::SystemTime> {
+    std::fs::metadata(settings_path()).and_then(|m| m.modified()).ok()
+}
+
 impl Settings {
     pub fn load() -> Settings {
         let mut s = Settings::default();
@@ -201,6 +206,32 @@ impl Settings {
             format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\n"),
         );
     }
+
+    /// `disk` with only the fields that differ between `base` (what this copy
+    /// last loaded) and `mine` (what it holds now) taken from `mine`. Saving
+    /// the result keeps changes another process made to the other fields.
+    pub fn merged(base: &Settings, mine: &Settings, disk: Settings) -> Settings {
+        let mut out = disk;
+        if mine.language != base.language {
+            out.language = mine.language;
+        }
+        if mine.insert != base.insert {
+            out.insert = mine.insert;
+        }
+        if mine.talk_key != base.talk_key {
+            out.talk_key = mine.talk_key;
+        }
+        if mine.mic != base.mic {
+            out.mic = mine.mic.clone();
+        }
+        if mine.engine != base.engine {
+            out.engine = mine.engine;
+        }
+        if mine.keep_history != base.keep_history {
+            out.keep_history = mine.keep_history;
+        }
+        out
+    }
 }
 
 /// Tells a running engine to re-read settings and words. Returns false when none is running.
@@ -228,11 +259,42 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Where Task Manager's Startup tab and Settings > Apps > Startup record that you
+/// switched an entry off. Each value is 12 bytes: a flag, then the FILETIME of the
+/// change. Observed flags: 0x02 (and 0x06) = enabled, 0x03 (and 0x07) = disabled,
+/// i.e. an odd first byte means off. No value means enabled.
+const APPROVED_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+/// True when the Run entry exists and Windows hasn't been told to skip it.
 pub fn autostart_enabled() -> bool {
     use windows_sys::Win32::System::Registry::*;
     unsafe {
         let mut size: u32 = 0;
-        RegGetValueW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), w(RUN_VALUE).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) == 0
+        let listed = RegGetValueW(HKEY_CURRENT_USER, w(RUN_KEY).as_ptr(), w(RUN_VALUE).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut size) == 0;
+        if !listed {
+            return false;
+        }
+        let mut data = [0u8; 32];
+        let mut size = data.len() as u32;
+        let r = RegGetValueW(HKEY_CURRENT_USER, w(APPROVED_KEY).as_ptr(), w(RUN_VALUE).as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), data.as_mut_ptr() as *mut _, &mut size);
+        r != 0 || size == 0 || approved_flag_on(data[0])
+    }
+}
+
+/// The first byte of a StartupApproved value: odd = switched off.
+fn approved_flag_on(b: u8) -> bool {
+    b & 1 == 0
+}
+
+/// Forgets a "switched off" mark so turning it on here really turns it on.
+fn clear_startup_approved() {
+    use windows_sys::Win32::System::Registry::*;
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w(APPROVED_KEY).as_ptr(), 0, KEY_SET_VALUE, &mut key) == 0 {
+            RegDeleteValueW(key, w(RUN_VALUE).as_ptr());
+            RegCloseKey(key);
+        }
     }
 }
 
@@ -253,6 +315,34 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
             if r == 2 { 0 } else { r } // already absent is fine
         };
         RegCloseKey(key);
+        if r == 0 && on {
+            clear_startup_approved();
+        }
         if r == 0 { Ok(()) } else { Err(format!("Windows refused the change (code {r})")) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_keeps_other_fields() {
+        let base = Settings::default();
+        let mut mine = base.clone();
+        mine.language = Language::Portuguese;
+        let mut disk = base.clone();
+        disk.talk_key = TalkKey::CapsLock; // changed from the tray meanwhile
+        let out = Settings::merged(&base, &mine, disk);
+        assert_eq!(out.language, Language::Portuguese);
+        assert_eq!(out.talk_key, TalkKey::CapsLock);
+    }
+
+    #[test]
+    fn approved_flags() {
+        assert!(approved_flag_on(0x02));
+        assert!(approved_flag_on(0x06));
+        assert!(!approved_flag_on(0x03));
+        assert!(!approved_flag_on(0x07));
     }
 }

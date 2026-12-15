@@ -156,16 +156,51 @@ pub fn tidy(s: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Phrases whisper is known to invent from silence or noise.
-pub fn is_hallucination(s: &str) -> bool {
-    let l = s.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-    l.is_empty()
-        || [
-            "thank you", "thanks for watching", "thank you for watching", "you", "bye",
-            "obrigado", "obrigada", "legendas pela comunidade amara.org", "tchau",
-            "subtitles by the amara.org community", "e aí", "até a próxima",
-        ]
-        .contains(&l.as_str())
+/// Phrases whisper invents from silence or noise that nobody dictates
+/// (video outros, subtitle credits): always dropped.
+const ALWAYS_INVENTED: &[&str] = &[
+    "thanks for watching", "thank you for watching", "legendas pela comunidade amara.org",
+    "subtitles by the amara.org community",
+];
+
+/// Short phrases whisper also invents from noise, but that people really say
+/// ("Obrigado.", "Thank you."): dropped only when the audio backs that up.
+const OFTEN_INVENTED: &[&str] = &[
+    "thank you", "you", "bye", "obrigado", "obrigada", "tchau", "e aí", "até a próxima",
+];
+
+fn normalise(s: &str) -> String {
+    s.trim().trim_end_matches(['.', '!', '?']).to_lowercase()
+}
+
+/// What the audio looked like, to tell a real "Obrigado." from an invented one.
+#[derive(Clone, Copy, Debug)]
+pub struct Evidence {
+    /// Loudest 30 ms window (RMS, 0..1).
+    pub peak: f32,
+    /// Seconds of audio above the speech level.
+    pub voiced_secs: f32,
+    /// Highest no-speech probability whisper gave a segment it kept.
+    pub no_speech: f32,
+}
+
+/// Quiet: a peak under about -34 dBFS is background noise, not a voice at the mic.
+const WEAK_PEAK: f32 = 0.02;
+/// Short: even "Bye." takes longer than this.
+const SHORT_VOICED_SECS: f32 = 0.25;
+/// Whisper itself doubts there was speech.
+const DOUBTFUL_NO_SPEECH: f32 = 0.4;
+
+/// True when `s` should be thrown away as invented: always for the stock
+/// outro phrases, and for the short ones only when the audio was weak or short,
+/// or whisper thought it was probably not speech.
+pub fn drop_as_hallucination(s: &str, ev: &Evidence) -> bool {
+    let l = normalise(s);
+    if l.is_empty() || ALWAYS_INVENTED.contains(&l.as_str()) {
+        return true;
+    }
+    OFTEN_INVENTED.contains(&l.as_str())
+        && (ev.peak < WEAK_PEAK || ev.voiced_secs < SHORT_VOICED_SECS || ev.no_speech > DOUBTFUL_NO_SPEECH)
 }
 
 #[cfg(test)]
@@ -176,5 +211,22 @@ mod tests {
         assert_eq!(to_pt_pt("Estou fazendo o registro de fato."), "Estou a fazer o registo de facto.");
         assert_eq!(to_pt_pt("O usuário perdeu o celular no ônibus"), "O utilizador perdeu o telemóvel no autocarro");
         assert_eq!(tidy("  [BLANK_AUDIO]  olá   mundo "), "olá mundo");
+    }
+
+    #[test]
+    fn hallucinations_need_weak_audio() {
+        let clear = Evidence { peak: 0.2, voiced_secs: 0.6, no_speech: 0.05 };
+        // Really said, clearly: kept.
+        assert!(!drop_as_hallucination("Obrigado.", &clear));
+        assert!(!drop_as_hallucination("Thank you.", &clear));
+        // Same words from a quiet room, a blip, or audio whisper doubts: dropped.
+        assert!(drop_as_hallucination("Obrigado.", &Evidence { peak: 0.01, ..clear }));
+        assert!(drop_as_hallucination("Thank you.", &Evidence { voiced_secs: 0.1, ..clear }));
+        assert!(drop_as_hallucination("you", &Evidence { no_speech: 0.6, ..clear }));
+        // Video outros and subtitle credits are never dictation.
+        assert!(drop_as_hallucination("Thanks for watching!", &clear));
+        assert!(drop_as_hallucination("  ", &clear));
+        // Ordinary text is never touched.
+        assert!(!drop_as_hallucination("Obrigado pela ajuda.", &Evidence { peak: 0.01, voiced_secs: 0.0, no_speech: 0.7 }));
     }
 }

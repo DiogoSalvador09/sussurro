@@ -105,7 +105,7 @@ pub fn run(args: &[String]) -> i32 {
                 let rtf = secs as f64 / h.elapsed.as_secs_f64().max(1e-6);
                 println!("  first     {}", ms(c.elapsed));
                 println!("  warm      {}  ({rtf:.1}x real time)", ms(h.elapsed));
-                println!("  language  {}", h.language);
+                println!("  language  {}  (pt share {})", h.language, h.pt_share.map(|s| format!("{s:.3}")).unwrap_or("-".into()));
                 println!("  text      {}", h.text);
                 warm[slot] = Some(h.elapsed);
             }

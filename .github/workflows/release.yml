@@ -28,6 +28,11 @@ concurrency:
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: always
+  # Static C/C++ runtime, so the exe doesn't need MSVCP140/VCRUNTIME140 on the
+  # user's PC (same as .cargo/config.example.toml, which CI doesn't read).
+  RUSTFLAGS: "-C target-feature=+crt-static"
+  CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
+  CMAKE_POLICY_DEFAULT_CMP0091: NEW
   # Pinned Vulkan SDK. 1.4.309.0 is the version install-vulkan-sdk lists as known working.
   VULKAN_SDK_VERSION_PIN: "1.4.309.0"
 
@@ -41,6 +46,30 @@ jobs:
       - name: Check out
         uses: actions/checkout@v6
 
+      # Manual runs: build the tag itself, not whatever the branch has now.
+      # (A tag that doesn't exist yet is created on this commit when publishing.)
+      - name: Check out the tag (manual runs)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          git fetch --force --tags origin
+          if (git tag --list $env:TAG) {
+            git checkout --force "refs/tags/$env:TAG"
+          } else {
+            Write-Host "Tag $env:TAG does not exist yet; building the current commit."
+          }
+
+      # The tag (v1.2.3) must name the version in Cargo.toml, or the updater
+      # would offer an exe that reports a different version.
+      - name: Check tag matches Cargo.toml
+        run: |
+          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $version = $line.Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") {
+            Write-Error "Tag $env:TAG does not match Cargo.toml version $version (expected v$version)."
+            exit 1
+          }
+          Write-Host "Tag $env:TAG matches Cargo.toml $version"
+
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
@@ -50,11 +79,14 @@ jobs:
         uses: humbletim/install-vulkan-sdk@v1.2
         with:
           version: ${{ env.VULKAN_SDK_VERSION_PIN }}
-          cache: true
+          # Its cache step uses actions/cache@v4 (Node 20, deprecated); the
+          # installer is downloaded each release instead.
+          cache: false
 
       # cl.exe, link.exe and rc.exe on PATH for CMake, cc and embed-resource.
+      # Maintained fork of ilammy/msvc-dev-cmd (which still runs on Node 20).
       - name: Set up MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: TheMrMilchmann/setup-msvc-dev@v4
         with:
           arch: x64
 
@@ -99,6 +131,8 @@ jobs:
 
       - name: Test
         run: cargo test --release --locked
+        env:
+          SUSSURRO_RELEASE_TAG: ${{ env.TAG }}
 
       # The updater expects these exact names. The .sha256 file holds only the
       # lowercase hex digest, with no file name and no trailing newline.

@@ -5,13 +5,14 @@ use crate::audio::{self, Recorder, Recording};
 use crate::config::{self, EnginePref, InsertMode, Language, Settings};
 use crate::history;
 use crate::words::Words;
-use crate::hotkey::{Action, Chord, Mode};
+use crate::hotkey::{self, Action, Mode};
 use crate::paste;
 use crate::render::{self, BARS, PillFrame, PillState};
 use crate::stt::{self, Backend, Engine};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicU32;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -28,11 +29,18 @@ const TIMER_ANIM: usize = 1;
 const TIMER_PASTE: usize = 2;
 const TIMER_RESTORE: usize = 3;
 const TIMER_NOTICE: usize = 4;
+const TIMER_MAX_RECORD: usize = 5;
 
 /// Holds shorter than this are treated as an accidental tap.
 pub const MIN_HOLD_MS: u64 = 300;
-/// How long the target app gets to read the clipboard before it is restored.
-pub const RESTORE_DELAY_MS: u32 = 450;
+/// The clipboard is put back no sooner than this after Ctrl+V...
+pub const RESTORE_MIN_MS: u64 = 600;
+/// ...and once the target app has answered twice in a row (it is pumping
+/// messages, so it has handled the paste), or at the latest after this.
+pub const RESTORE_MAX_MS: u64 = 2000;
+const RESTORE_POLL_MS: u32 = 100;
+/// Safety cap: a recording stops on its own after 5 minutes.
+pub const MAX_RECORD_MS: u32 = 5 * 60 * 1000;
 /// Longest wait for Ctrl/Win to be physically released before pasting anyway.
 pub const KEY_RELEASE_WAIT_MS: u64 = 1500;
 pub const NOTICE_MS: u32 = 1600;
@@ -50,9 +58,11 @@ fn copy_wide(dst: &mut [u16], s: &str) {
 // ---------------------------------------------------------------- worker ----
 
 pub enum WorkerMsg {
-    Audio { rec: Recording, lang: Language },
+    Audio { rec: Recording, lang: Language, hint: Option<String> },
     /// Settings changed which processor runs the model: load it again.
     SetEngine(EnginePref),
+    /// Try the model download (or load) again now (tray menu).
+    Retry,
 }
 
 pub enum Event {
@@ -60,8 +70,11 @@ pub enum Event {
     Loading,
     Ready { backend: Backend, gpu: Option<String> },
     ModelError(String),
-    Text { text: String, lang: String },
+    /// The answer to one recording: its text (empty = nothing heard).
+    Text { text: String, lang: String, pt_share: Option<f32> },
+    /// The answer to one recording: it failed.
     Failed(String),
+    /// The microphone couldn't be opened (from the recorder, not an answer).
     MicError(String),
     /// The update check found a newer release (version) not yet announced.
     UpdateAvailable(String),
@@ -110,75 +123,108 @@ fn load_engine(pref: EnginePref) -> Result<Engine, String> {
     }
 }
 
-fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EnginePref) {
-    if !config::model_ready() {
-        post(main, &events, Event::Downloading(0.0));
-        let r = crate::model::download(|done, total| {
-            let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
-            post(main, &events, Event::Downloading(p));
-        });
-        if let Err(e) = r {
-            post(main, &events, Event::ModelError(e));
-            return;
-        }
-    }
-    post(main, &events, Event::Loading);
-    let mut pref = pref;
-    let mut engine = match load_engine(pref) {
-        Ok(e) => e,
-        Err(e) => {
-            post(main, &events, Event::ModelError(e));
-            return;
-        }
-    };
-    engine.warm_up();
-    post(main, &events, Event::Ready { backend: engine.backend, gpu: engine.gpu_name.clone() });
+/// After a failed download the engine tries again on its own after these waits
+/// (the last one repeats). "Retry download" in the tray menu skips the wait.
+const DOWNLOAD_RETRY: [Duration; 4] =
+    [Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(300), Duration::from_secs(600)];
 
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            WorkerMsg::SetEngine(p) => {
-                if p == pref {
-                    continue;
-                }
-                pref = p;
-                post(main, &events, Event::Loading);
-                drop(engine);
-                engine = match load_engine(pref) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        post(main, &events, Event::ModelError(e));
-                        return;
-                    }
-                };
-                engine.warm_up();
-                post(main, &events, Event::Ready { backend: engine.backend, gpu: engine.gpu_name.clone() });
+/// Downloads the model if needed, loads it and warms it up.
+fn prepare(pref: EnginePref, events: &Sender<Event>, main: usize) -> Result<Engine, String> {
+    if !config::model_ready() {
+        post(main, events, Event::Downloading(0.0));
+        crate::model::download(|done, total| {
+            let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
+            post(main, events, Event::Downloading(p));
+        })?;
+    }
+    post(main, events, Event::Loading);
+    let engine = load_engine(pref)?;
+    engine.warm_up();
+    post(main, events, Event::Ready { backend: engine.backend, gpu: engine.gpu_name.clone() });
+    Ok(engine)
+}
+
+fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EnginePref) {
+    let mut pref = pref;
+    let mut failures = 0usize;
+    loop {
+        let mut engine = match prepare(pref, &events, main) {
+            Ok(e) => {
+                failures = 0;
+                e
             }
-            WorkerMsg::Audio { rec, lang } => {
-                if let Some(e) = rec.error {
-                    post(main, &events, Event::MicError(e));
-                    continue;
-                }
-                if !stt::has_speech(&rec.samples_16k) {
-                    post(main, &events, Event::Text { text: String::new(), lang: String::new() });
-                    continue;
-                }
-                let words = Words::load();
-                let terms = words.prompt_terms();
-                let mut res = engine.transcribe_with(&rec.samples_16k, lang, &terms);
-                if res.is_err() && engine.backend == Backend::Gpu {
-                    // GPU trouble mid-session: switch to the CPU and try once more.
-                    if let Ok(cpu) = Engine::load(&config::model_path(), Backend::Cpu) {
-                        engine = cpu;
-                        post(main, &events, Event::Ready { backend: Backend::Cpu, gpu: None });
-                        res = engine.transcribe_with(&rec.samples_16k, lang, &terms);
+            Err(e) => {
+                // Stay alive: show the error, answer dictations, try again later
+                // (a failed download on a timer; a failed load when asked).
+                let wait = (!config::model_ready()).then(|| DOWNLOAD_RETRY[failures.min(DOWNLOAD_RETRY.len() - 1)]);
+                failures += 1;
+                let shown = match wait {
+                    Some(w) => format!("{e} (trying again in {} min)", w.as_secs().div_ceil(60)),
+                    None => e,
+                };
+                post(main, &events, Event::ModelError(shown));
+                let until = wait.map(|w| Instant::now() + w);
+                loop {
+                    let got = match until {
+                        Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match got {
+                        Ok(WorkerMsg::Audio { .. }) => {
+                            post(main, &events, Event::Failed("The speech model isn't ready yet".into()))
+                        }
+                        Ok(WorkerMsg::SetEngine(p)) => {
+                            pref = p;
+                            break;
+                        }
+                        Ok(WorkerMsg::Retry) | Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
-                match res {
-                    Ok(t) => {
-                        let text = if t.text.is_empty() { t.text } else { words.apply(&t.text) };
-                        post(main, &events, Event::Text { text, lang: t.language.to_string() })
+                continue;
+            }
+        };
+
+        loop {
+            let Ok(msg) = rx.recv() else { return };
+            match msg {
+                WorkerMsg::Retry => {}
+                WorkerMsg::SetEngine(p) => {
+                    if p == pref {
+                        continue;
                     }
-                    Err(e) => post(main, &events, Event::Failed(e)),
+                    pref = p;
+                    // Free the old one (graphics memory) before loading the new one.
+                    drop(engine);
+                    break;
+                }
+                WorkerMsg::Audio { rec, lang, hint } => {
+                    if let Some(e) = rec.error {
+                        post(main, &events, Event::Failed(e));
+                        continue;
+                    }
+                    if !stt::has_speech(&rec.samples_16k) {
+                        post(main, &events, Event::Text { text: String::new(), lang: String::new(), pt_share: None });
+                        continue;
+                    }
+                    let words = Words::load();
+                    let terms = words.prompt_terms();
+                    let mut res = engine.transcribe_hinted(&rec.samples_16k, lang, &terms, hint.as_deref());
+                    if res.is_err() && engine.backend == Backend::Gpu {
+                        // GPU trouble mid-session: switch to the CPU and try once more.
+                        if let Ok(cpu) = Engine::load(&config::model_path(), Backend::Cpu) {
+                            engine = cpu;
+                            post(main, &events, Event::Ready { backend: Backend::Cpu, gpu: None });
+                            res = engine.transcribe_hinted(&rec.samples_16k, lang, &terms, hint.as_deref());
+                        }
+                    }
+                    match res {
+                        Ok(t) => {
+                            let text = if t.text.is_empty() { t.text } else { words.apply(&t.text) };
+                            post(main, &events, Event::Text { text, lang: t.language.to_string(), pt_share: t.pt_share })
+                        }
+                        Err(e) => post(main, &events, Event::Failed(e)),
+                    }
                 }
             }
         }
@@ -367,6 +413,87 @@ enum Phase {
     Pasting,
 }
 
+/// Where dictation stands, kept as facts rather than one phase, so a new
+/// recording can start while the last one is still being written, and no
+/// answer can leave the microphone open or the phase stuck.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct Flow {
+    /// The microphone is open.
+    recording: bool,
+    /// Recordings handed to the engine that have no answer yet.
+    in_flight: u32,
+}
+
+impl Flow {
+    fn phase(&self, paste_waiting: bool) -> Phase {
+        if self.recording {
+            Phase::Recording
+        } else if self.in_flight > 0 {
+            Phase::Transcribing
+        } else if paste_waiting {
+            Phase::Pasting
+        } else {
+            Phase::Idle
+        }
+    }
+
+    /// False when already recording.
+    fn start(&mut self) -> bool {
+        !std::mem::replace(&mut self.recording, true)
+    }
+
+    /// Ends the recording; `keep` hands it to the engine. False when not recording.
+    fn stop(&mut self, keep: bool) -> bool {
+        if !std::mem::replace(&mut self.recording, false) {
+            return false;
+        }
+        if keep {
+            self.in_flight += 1;
+        }
+        true
+    }
+
+    /// The engine answered one recording.
+    fn answered(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    /// The model is gone: nothing handed over will come back as text.
+    fn model_failed(&mut self) {
+        self.in_flight = 0;
+    }
+}
+
+/// Where a recording came from, kept until its text is pasted (for history).
+struct Take {
+    app: String,
+    spoke_ms: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreStep {
+    Wait,
+    Restore,
+    /// Give up: something new was copied, or the target app never answered
+    /// and a late Ctrl+V must not paste the old clipboard into it.
+    Abandon,
+}
+
+/// When to put the clipboard back. `streak` = polls in a row the target app answered.
+fn restore_step(elapsed_ms: u64, streak: u32, copied_meanwhile: bool) -> RestoreStep {
+    if copied_meanwhile {
+        // You copied something new: never overwrite it.
+        return RestoreStep::Abandon;
+    }
+    if elapsed_ms >= RESTORE_MIN_MS && streak >= 2 {
+        return RestoreStep::Restore;
+    }
+    if elapsed_ms >= RESTORE_MAX_MS {
+        return if streak >= 1 { RestoreStep::Restore } else { RestoreStep::Abandon };
+    }
+    RestoreStep::Wait
+}
+
 enum Engine_ {
     Downloading(f32),
     Loading,
@@ -378,11 +505,17 @@ struct PendingPaste {
     text: String,
     since: Instant,
     lang: String,
+    pt_share: Option<f32>,
+    take: Take,
 }
 
 struct PendingRestore {
     saved: paste::Saved,
-    seq: Option<u32>,
+    seq: u32,
+    /// The window that got Ctrl+V, and since when.
+    target: HWND,
+    since: Instant,
+    streak: u32,
 }
 
 struct App {
@@ -392,7 +525,9 @@ struct App {
     worker: Sender<WorkerMsg>,
     events: Receiver<Event>,
     settings: Settings,
-    phase: Phase,
+    flow: Flow,
+    /// One per recording handed to the engine, oldest first.
+    takes: VecDeque<Take>,
     rec_started: Instant,
     engine: Engine_,
     paste: Option<PendingPaste>,
@@ -403,15 +538,15 @@ struct App {
     reload_msg: u32,
     /// Lets background threads (the update checker) send events to this window.
     events_tx: Sender<Event>,
-    /// The app you were in when you started talking, and how long you spoke.
+    /// The app you were in when you started talking.
     target_app: String,
-    spoke_ms: u64,
+    /// Balloons already shown, so retries don't repeat them.
+    download_announced: bool,
+    failure_announced: bool,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    static CHORD: RefCell<Chord> = RefCell::new(Chord::default());
-    static MAIN_HWND: RefCell<usize> = const { RefCell::new(0) };
 }
 
 pub fn make_icon(recording: bool) -> HICON {
@@ -493,18 +628,55 @@ impl App {
         }
     }
 
+    fn phase(&self) -> Phase {
+        self.flow.phase(self.paste.is_some())
+    }
+
     fn update_tray(&self, balloon: Option<(&str, &str)>) {
-        let icon = if self.phase == Phase::Recording { self.icon_rec } else { self.icon_idle };
+        let icon = if self.phase() == Phase::Recording { self.icon_rec } else { self.icon_idle };
         let mut tip = self.status_line();
         tip.push_str(&format!("\nHold {} to talk", self.settings.talk_key.label()));
         tray(self.main, NIM_MODIFY, icon, &tip, balloon);
         let _ = std::fs::create_dir_all(config::data_dir());
-        let phase = match self.phase {
+        let phase = match self.phase() {
             Phase::Recording => "listening",
             Phase::Transcribing | Phase::Pasting => "working",
             Phase::Idle => "idle",
         };
-        let _ = std::fs::write(config::status_path(), format!("{}\n{phase}", self.status_line().trim_start_matches("Sussurro: ")));
+        let line = format!("{}\n{phase}", self.status_line().trim_start_matches("Sussurro: "));
+        // Atomic, so the window never reads half a line.
+        if crate::update::write_atomic(&config::status_path(), line.as_bytes()).is_err() {
+            let _ = std::fs::write(config::status_path(), line);
+        }
+    }
+
+    /// The pill once something finished: still working, or gone.
+    fn settle_pill(&mut self) {
+        match self.phase() {
+            Phase::Recording => {}
+            Phase::Transcribing => {
+                let st = if matches!(self.engine, Engine_::Loading) { PillState::Loading } else { PillState::Transcribing };
+                self.pill.show(st);
+            }
+            Phase::Idle | Phase::Pasting => self.pill.hide(),
+        }
+    }
+
+    /// A short message on the pill, unless it is showing that you're talking.
+    fn notice_unless_recording(&mut self, text: &str) {
+        if !self.flow.recording {
+            self.notice(text);
+        }
+    }
+
+    /// Ends the recording and throws it away.
+    fn drop_recording(&mut self) {
+        if self.flow.stop(false) {
+            self.recorder.cancel();
+            unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
+            self.settle_pill();
+            self.update_tray(None);
+        }
     }
 
     fn notice(&mut self, text: &str) {
@@ -515,7 +687,8 @@ impl App {
     fn on_hotkey(&mut self, action: Action) {
         match action {
             Action::Start => {
-                if self.phase != Phase::Idle && self.phase != Phase::Pasting {
+                // Allowed while the last one is still being written: it waits its turn.
+                if self.flow.recording {
                     return;
                 }
                 match &self.engine {
@@ -536,44 +709,41 @@ impl App {
                 self.recorder.start(self.settings.mic.clone());
                 self.rec_started = Instant::now();
                 self.target_app = foreground_app();
-                self.phase = Phase::Recording;
+                self.flow.start();
+                unsafe { SetTimer(self.main, TIMER_MAX_RECORD, MAX_RECORD_MS, None) };
                 self.pill.show(PillState::Listening);
                 self.update_tray(None);
             }
             Action::Stop => {
-                if self.phase != Phase::Recording {
+                if !self.flow.recording {
                     return;
                 }
                 if self.rec_started.elapsed() < Duration::from_millis(MIN_HOLD_MS) {
-                    self.recorder.cancel();
-                    self.phase = Phase::Idle;
-                    self.pill.hide();
-                    self.update_tray(None);
+                    self.drop_recording();
                     return;
                 }
-                self.phase = Phase::Transcribing;
-                self.spoke_ms = self.rec_started.elapsed().as_millis() as u64;
+                unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
+                self.flow.stop(true);
+                self.takes.push_back(Take {
+                    app: std::mem::take(&mut self.target_app),
+                    spoke_ms: self.rec_started.elapsed().as_millis() as u64,
+                });
                 let lang = self.settings.language;
+                let app = self.takes.back().map(|t| t.app.clone()).unwrap_or_default();
                 let worker = self.worker.clone();
                 let rx = self.recorder.stop();
                 // Hand the recording straight to the engine without blocking the UI thread.
                 std::thread::spawn(move || {
+                    // On Auto, the language you just used in this app settles close calls.
+                    let hint = if lang == Language::Auto { history::recent_lang(&app, 15 * 60 * 1000) } else { None };
                     if let Ok(rec) = rx.recv() {
-                        let _ = worker.send(WorkerMsg::Audio { rec, lang });
+                        let _ = worker.send(WorkerMsg::Audio { rec, lang, hint });
                     }
                 });
-                let st = if matches!(self.engine, Engine_::Loading) { PillState::Loading } else { PillState::Transcribing };
-                self.pill.show(st);
+                self.settle_pill();
                 self.update_tray(None);
             }
-            Action::Cancel => {
-                if self.phase == Phase::Recording {
-                    self.recorder.cancel();
-                    self.phase = Phase::Idle;
-                    self.pill.hide();
-                    self.update_tray(None);
-                }
-            }
+            Action::Cancel => self.drop_recording(),
             Action::None => {}
         }
     }
@@ -581,9 +751,9 @@ impl App {
     fn on_event(&mut self, e: Event) {
         match e {
             Event::Downloading(p) => {
-                let first = !matches!(self.engine, Engine_::Downloading(_));
                 self.engine = Engine_::Downloading(p);
-                if first {
+                if !self.download_announced {
+                    self.download_announced = true;
                     self.update_tray(Some((
                         "Sussurro",
                         "Downloading the speech model once (under 1 GB). It stays on this PC.",
@@ -602,6 +772,7 @@ impl App {
             Event::Ready { backend, gpu } => {
                 let first = !matches!(self.engine, Engine_::Ready(..));
                 self.engine = Engine_::Ready(backend, gpu);
+                self.failure_announced = false;
                 if self.pill.state == Some(PillState::Loading) {
                     self.pill.show(PillState::Transcribing);
                 }
@@ -615,25 +786,55 @@ impl App {
             }
             Event::ModelError(err) => {
                 self.engine = Engine_::Failed(err.clone());
-                self.update_tray(Some(("Sussurro", &short(&err))));
+                // Nothing already handed over will come back as text: don't stay "working".
+                let was_working = self.flow.in_flight > 0;
+                self.flow.model_failed();
+                self.takes.clear();
+                if was_working {
+                    self.notice_unless_recording(&short(&err));
+                }
+                if self.failure_announced {
+                    self.update_tray(None);
+                } else {
+                    self.failure_announced = true;
+                    self.update_tray(Some(("Sussurro", &short(&err))));
+                }
             }
-            Event::Text { text, lang } => {
+            Event::Text { text, lang, pt_share } => {
+                self.flow.answered();
+                let take = self.takes.pop_front().unwrap_or(Take { app: String::new(), spoke_ms: 0 });
                 if text.is_empty() {
-                    self.phase = Phase::Idle;
-                    self.notice("Nothing heard");
+                    self.notice_unless_recording("Nothing heard");
                     self.update_tray(None);
                     return;
                 }
-                self.phase = Phase::Pasting;
-                self.paste = Some(PendingPaste { text, since: Instant::now(), lang });
+                match &mut self.paste {
+                    // The last one is still waiting for the keys to come up: add to it.
+                    Some(p) => {
+                        p.text.push(' ');
+                        p.text.push_str(&text);
+                    }
+                    None => self.paste = Some(PendingPaste { text, since: Instant::now(), lang, pt_share, take }),
+                }
                 unsafe { SetTimer(self.main, TIMER_PASTE, 15, None) };
+                self.update_tray(None);
             }
             Event::UpdateAvailable(version) => {
                 let title = format!("Sussurro {version} is available");
                 self.update_tray(Some((&title, "Open Sussurro to update.")));
             }
-            Event::Failed(err) | Event::MicError(err) => {
-                self.phase = Phase::Idle;
+            Event::Failed(err) => {
+                self.flow.answered();
+                self.takes.pop_front();
+                self.notice_unless_recording(&short(&err));
+                self.update_tray(None);
+            }
+            Event::MicError(err) => {
+                // The microphone didn't open: end this recording.
+                if self.flow.stop(false) {
+                    self.recorder.cancel();
+                    unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
+                }
                 self.notice(&short(&err));
                 self.update_tray(None);
             }
@@ -641,40 +842,47 @@ impl App {
     }
 
     fn try_paste(&mut self) {
-        let Some(p) = &self.paste else {
+        let recording = self.flow.recording;
+        let Some(p) = &mut self.paste else {
             unsafe { KillTimer(self.main, TIMER_PASTE) };
             return;
         };
+        if recording {
+            // You're holding the talk keys again: Ctrl+V now would land as
+            // Ctrl+Win+V. Paste once you let go; the wait starts again then.
+            p.since = Instant::now();
+            return;
+        }
         // Wait until the talk keys are up so Ctrl+V isn't read as Ctrl+Win+V.
         let held = paste::keys_physically_down(&[0x11, 0x5B, 0x5C, 0x12]);
         if held && p.since.elapsed() < Duration::from_millis(KEY_RELEASE_WAIT_MS) {
             return;
         }
         unsafe { KillTimer(self.main, TIMER_PASTE) };
-        let PendingPaste { text, lang, .. } = self.paste.take().unwrap();
-        self.pill.hide();
+        let PendingPaste { text, lang, pt_share, take, .. } = self.paste.take().unwrap();
+        self.settle_pill();
         if self.settings.keep_history {
             history::append(&history::Entry {
                 t: history::now_ms(),
                 text: text.clone(),
                 lang,
-                app: self.target_app.clone(),
-                audio_ms: self.spoke_ms,
+                app: take.app,
+                audio_ms: take.spoke_ms,
+                lang_p: pt_share,
             });
         }
         if self.settings.insert == InsertMode::Type {
             paste::type_text(&text);
         } else {
             // A restore still pending from the last dictation: finish it first.
-            if let Some(r) = self.restore.take() {
-                paste::restore(self.main, &r.saved, r.seq);
-            }
+            self.do_restore();
             let saved = paste::save(self.main);
             match paste::set_text(self.main, &text) {
                 Some(seq) if paste::send_ctrl_v() => {
                     if let Some(saved) = saved {
-                        self.restore = Some(PendingRestore { saved, seq: Some(seq) });
-                        unsafe { SetTimer(self.main, TIMER_RESTORE, RESTORE_DELAY_MS, None) };
+                        let target = unsafe { GetForegroundWindow() };
+                        self.restore = Some(PendingRestore { saved, seq, target, since: Instant::now(), streak: 0 });
+                        unsafe { SetTimer(self.main, TIMER_RESTORE, RESTORE_POLL_MS, None) };
                     }
                 }
                 _ => {
@@ -685,8 +893,25 @@ impl App {
                 }
             }
         }
-        self.phase = Phase::Idle;
         self.update_tray(None);
+    }
+
+    /// TIMER_RESTORE: puts the clipboard back once the target app has had the paste.
+    fn restore_tick(&mut self) {
+        let Some(r) = &mut self.restore else {
+            unsafe { KillTimer(self.main, TIMER_RESTORE) };
+            return;
+        };
+        r.streak = if paste::responds(r.target) { r.streak + 1 } else { 0 };
+        let copied = paste::clipboard_seq() != r.seq;
+        match restore_step(r.since.elapsed().as_millis() as u64, r.streak, copied) {
+            RestoreStep::Wait => {}
+            RestoreStep::Restore => self.do_restore(),
+            RestoreStep::Abandon => {
+                unsafe { KillTimer(self.main, TIMER_RESTORE) };
+                self.restore = None;
+            }
+        }
     }
 
     /// The window changed settings: pick them up without a restart.
@@ -695,16 +920,24 @@ impl App {
         if new.engine != self.settings.engine {
             let _ = self.worker.send(WorkerMsg::SetEngine(new.engine));
         }
-        CHORD.with(|c| c.borrow_mut().set_mode(Mode::from_setting(new.talk_key)));
+        hotkey::set_mode(Mode::from_setting(new.talk_key));
         self.settings = new;
         self.update_tray(None);
     }
 
+    /// Puts the clipboard back now, unless something new was copied since.
     fn do_restore(&mut self) {
         unsafe { KillTimer(self.main, TIMER_RESTORE) };
         if let Some(r) = self.restore.take() {
-            paste::restore(self.main, &r.saved, r.seq);
+            paste::restore(self.main, &r.saved, Some(r.seq));
         }
+    }
+
+    /// The PC was locked, unlocked or woke up: key-ups may have gone to the
+    /// lock screen, so forget held keys and drop a recording in progress.
+    fn on_session_change(&mut self) {
+        hotkey::reset();
+        self.drop_recording();
     }
 }
 
@@ -717,37 +950,6 @@ thread_local! {
     static FIRST_RUN: RefCell<bool> = const { RefCell::new(false) };
 }
 
-unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let kb = unsafe { &*(lp as *const KBDLLHOOKSTRUCT) };
-        let injected = kb.flags & LLKHF_INJECTED != 0;
-        if !injected {
-            let down = wp as u32 == WM_KEYDOWN || wp as u32 == WM_SYSKEYDOWN;
-            let up = wp as u32 == WM_KEYUP || wp as u32 == WM_SYSKEYUP;
-            if down || up {
-                let v = CHORD.with(|c| c.borrow_mut().key(kb.vkCode, down));
-                if v.action.0 != Action::None {
-                    let code = match v.action.0 {
-                        Action::Start => 1,
-                        Action::Stop => 2,
-                        Action::Cancel => 3,
-                        Action::None => 0,
-                    };
-                    let main = MAIN_HWND.with(|m| *m.borrow());
-                    unsafe { PostMessageW(main as HWND, WM_HOTKEY_ACTION, code, 0) };
-                }
-                if let Some(win) = v.mask_win_up {
-                    paste::masked_win_up(win);
-                }
-                if v.swallow {
-                    return 1;
-                }
-            }
-        }
-    }
-    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wp, lp) }
-}
-
 const ID_LANG_AUTO: usize = 110;
 const ID_LANG_EN: usize = 111;
 const ID_LANG_PT: usize = 112;
@@ -756,13 +958,13 @@ const ID_INSERT_TYPE: usize = 121;
 const ID_OPEN_MODELS: usize = 130;
 const ID_QUIT: usize = 199;
 const ID_OPEN_WINDOW: usize = 140;
+const ID_RETRY: usize = 150;
 
 /// Brings the main window to the front, or starts it.
 pub fn open_window() {
     unsafe {
-        let title = wide(config::WINDOW_TITLE);
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
+        // Matched by process too, so an Explorer folder named "Sussurro" is never picked.
+        if let Some(hwnd) = crate::install::main_window() {
             ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
             return;
@@ -805,10 +1007,10 @@ fn foreground_app() -> String {
 }
 
 fn show_menu(main: HWND) {
-    let (settings, status) = APP.with(|a| {
+    let (settings, status, failed) = APP.with(|a| {
         let g = a.borrow();
         let app = g.as_ref().unwrap();
-        (app.settings.clone(), app.status_line())
+        (app.settings.clone(), app.status_line(), matches!(app.engine, Engine_::Failed(_)))
     });
     let chosen = unsafe {
         let menu = CreatePopupMenu();
@@ -824,6 +1026,10 @@ fn show_menu(main: HWND) {
         add(menu, MF_STRING | MF_GRAYED, 100, &status);
         let hold = format!("Hold {} to talk", settings.talk_key.label());
         add(menu, MF_STRING | MF_GRAYED, 101, &hold);
+        if failed {
+            let retry = if config::model_ready() { "Retry loading the model" } else { "Retry download" };
+            add(menu, MF_STRING, ID_RETRY, retry);
+        }
         add(menu, MF_SEPARATOR, 0, "");
         add(lang, MF_STRING | chk(settings.language == Language::Auto), ID_LANG_AUTO, "Auto (English or Português)");
         add(lang, MF_STRING | chk(settings.language == Language::English), ID_LANG_EN, "English");
@@ -859,8 +1065,13 @@ fn show_menu(main: HWND) {
                 let op = wide("open");
                 unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
             }
+            ID_RETRY => {
+                let _ = app.worker.send(WorkerMsg::Retry);
+            }
+            // Posted, not DestroyWindow here: WM_DESTROY needs APP, which this
+            // closure still holds, to remove the tray icon.
             ID_QUIT => unsafe {
-                DestroyWindow(main);
+                PostMessageW(main, WM_CLOSE, 0, 0);
             },
             _ => {}
         }
@@ -880,14 +1091,19 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     };
     match msg {
         WM_HOTKEY_ACTION => {
-            let action = match wp {
-                1 => Action::Start,
-                2 => Action::Stop,
-                3 => Action::Cancel,
-                _ => Action::None,
-            };
+            let action = hotkey::action_from_code(wp);
             with_app(&mut |app| app.on_hotkey(action));
             0
+        }
+        WM_WTSSESSION_CHANGE => {
+            with_app(&mut |app| app.on_session_change());
+            0
+        }
+        WM_POWERBROADCAST => {
+            if wp as u32 == PBT_APMRESUMEAUTOMATIC || wp as u32 == PBT_APMRESUMESUSPEND {
+                with_app(&mut |app| app.on_session_change());
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_WORKER => {
             with_app(&mut |app| {
@@ -910,12 +1126,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TIMER => {
             match wp {
                 TIMER_PASTE => with_app(&mut |app| app.try_paste()),
-                TIMER_RESTORE => with_app(&mut |app| app.do_restore()),
+                TIMER_RESTORE => with_app(&mut |app| app.restore_tick()),
                 TIMER_NOTICE => with_app(&mut |app| {
                     unsafe { KillTimer(app.main, TIMER_NOTICE) };
-                    if app.phase == Phase::Idle || app.phase == Phase::Pasting {
-                        app.pill.hide();
-                    }
+                    app.settle_pill();
+                }),
+                TIMER_MAX_RECORD => with_app(&mut |app| {
+                    unsafe { KillTimer(app.main, TIMER_MAX_RECORD) };
+                    // Safety cap: write what was said so far. Letting go of the keys later does nothing.
+                    app.on_hotkey(Action::Stop);
                 }),
                 _ => {}
             }
@@ -926,6 +1145,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 app.do_restore();
                 tray(app.main, NIM_DELETE, app.icon_idle, "", None);
             });
+            unsafe { windows_sys::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(hwnd) };
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -1000,7 +1220,6 @@ pub fn run() -> i32 {
 
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) } as HINSTANCE;
     let main = create_main_window(instance);
-    MAIN_HWND.with(|m| *m.borrow_mut() = main as usize);
     let pill = Pill::create(instance, true);
 
     let (ev_tx, ev_rx) = channel::<Event>();
@@ -1013,7 +1232,7 @@ pub fn run() -> i32 {
         unsafe { PostMessageW(main_usize as HWND, WM_WORKER, 0, 0) };
     });
     let settings = Settings::load();
-    CHORD.with(|c| c.borrow_mut().set_mode(Mode::from_setting(settings.talk_key)));
+    let talk = Mode::from_setting(settings.talk_key);
     let events_tx = ev_tx.clone();
     let worker = spawn_worker(main, ev_tx, settings.engine);
     let icon_idle = make_icon(false);
@@ -1033,7 +1252,8 @@ pub fn run() -> i32 {
         worker,
         events: ev_rx,
         settings,
-        phase: Phase::Idle,
+        flow: Flow::default(),
+        takes: VecDeque::new(),
         rec_started: Instant::now(),
         engine: Engine_::Loading,
         paste: None,
@@ -1044,20 +1264,25 @@ pub fn run() -> i32 {
         reload_msg,
         events_tx,
         target_app: String::new(),
-        spoke_ms: 0,
+        download_announced: false,
+        failure_announced: false,
     };
     tray(main, NIM_ADD, icon_idle, &app.status_line(), None);
     app.update_tray(None);
     APP.with(|a| *a.borrow_mut() = Some(app));
 
-    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0) };
+    // Locking the PC, Ctrl+Alt+Del and sleep can swallow key-ups: hear about them.
+    unsafe {
+        use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
+        WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
+    }
+    hotkey::spawn_hook_thread(main, WM_HOTKEY_ACTION, talk);
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        UnhookWindowsHookEx(hook);
     }
     0
 }
@@ -1125,4 +1350,63 @@ pub fn pump() {
 
 pub fn main_hwnd_for_tests(instance: HINSTANCE) -> HWND {
     create_main_window(instance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_never_leaves_the_mic_open() {
+        let mut f = Flow::default();
+        assert_eq!(f.phase(false), Phase::Idle);
+        assert!(f.start());
+        assert!(!f.start()); // already recording
+        assert!(f.stop(true));
+        assert_eq!(f.phase(false), Phase::Transcribing);
+        // Talking again while the first is still being written.
+        assert!(f.start());
+        assert_eq!(f.phase(true), Phase::Recording);
+        // The first answer (and its paste) arriving now doesn't end the recording...
+        f.answered();
+        assert_eq!(f.phase(true), Phase::Recording);
+        // ...so letting go still stops it.
+        assert!(f.stop(true));
+        assert_eq!(f.phase(false), Phase::Transcribing);
+        f.answered();
+        assert_eq!(f.phase(true), Phase::Pasting);
+        assert_eq!(f.phase(false), Phase::Idle);
+        assert!(!f.stop(true)); // not recording: nothing to stop
+        f.answered(); // a stray answer never goes below zero
+        assert_eq!(f.in_flight, 0);
+    }
+
+    #[test]
+    fn model_failure_unsticks_transcribing() {
+        let mut f = Flow::default();
+        f.start();
+        f.stop(true);
+        f.start();
+        f.stop(true);
+        f.model_failed();
+        assert_eq!(f.phase(false), Phase::Idle);
+        // Cancelled recordings are never handed over.
+        f.start();
+        f.stop(false);
+        assert_eq!(f.phase(false), Phase::Idle);
+    }
+
+    #[test]
+    fn clipboard_restore_timing() {
+        // Too early, even if the app answers.
+        assert_eq!(restore_step(300, 3, false), RestoreStep::Wait);
+        // After the minimum, once the app answered twice in a row.
+        assert_eq!(restore_step(RESTORE_MIN_MS, 1, false), RestoreStep::Wait);
+        assert_eq!(restore_step(RESTORE_MIN_MS, 2, false), RestoreStep::Restore);
+        // At the limit: restore if it answers now, otherwise leave the text there.
+        assert_eq!(restore_step(RESTORE_MAX_MS, 1, false), RestoreStep::Restore);
+        assert_eq!(restore_step(RESTORE_MAX_MS, 0, false), RestoreStep::Abandon);
+        // You copied something meanwhile: never overwrite it.
+        assert_eq!(restore_step(RESTORE_MIN_MS, 5, true), RestoreStep::Abandon);
+    }
 }

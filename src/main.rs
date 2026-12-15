@@ -26,6 +26,7 @@ mod stt;
 mod text;
 mod ui;
 mod update;
+mod vulkan;
 mod words;
 
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;

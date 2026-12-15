@@ -17,6 +17,14 @@ fn main() {
         return;
     }
 
+    // vulkan-1.dll comes with the graphics driver, and some PCs (VMs, servers,
+    // old drivers) don't have it. Load it on first use instead of at start, so
+    // the exe still runs there; src/vulkan.rs keeps whisper.cpp on the CPU then.
+    if env::var_os("CARGO_FEATURE_VULKAN").is_some() && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:vulkan-1.dll");
+        println!("cargo:rustc-link-lib=delayimp");
+    }
+
     let num = |key: &str| -> u16 {
         env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(0)
     };

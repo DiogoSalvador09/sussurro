@@ -14,6 +14,7 @@ use crate::config;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const REPO: &str = "DiogoSalvador09/sussurro";
@@ -34,7 +35,10 @@ const PART_EXE: &str = "sussurro.new.exe.part";
 const CHECK_EVERY_SECS: u64 = 30 * 60;
 const USER_AGENT: &str = "sussurro-updater";
 
-/// A newer release that you have not said "Later" to.
+/// "Later" hides the banner for this long.
+const REMIND_AFTER_SECS: u64 = 24 * 60 * 60;
+
+/// A newer release that you have not skipped or put off.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Available {
     /// "1.0.1" (no leading v).
@@ -65,8 +69,11 @@ struct State {
     page_url: String,
     exe_url: String,
     sha_url: String,
-    /// Version you said "Later" to.
+    /// Version you chose to skip: not offered again (a newer one still is).
     skipped: String,
+    /// Version you said "Later" to, hidden until `later_until` (Unix seconds).
+    later: String,
+    later_until: u64,
     /// Version the engine already showed a balloon for.
     notified: String,
     /// Short reason the last check failed (offline, rate limit, ...). Empty on success.
@@ -88,11 +95,20 @@ fn load() -> State {
 fn save(s: &State) {
     let _ = std::fs::create_dir_all(config::data_dir());
     if let Ok(text) = serde_json::to_string_pretty(s) {
-        let tmp = state_path().with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, state_path());
-        }
+        let _ = write_atomic(&state_path(), text.as_bytes());
     }
+}
+
+/// Writes `path` through a temp file next to it and a rename, so a reader sees
+/// the old contents or the new, never half. The temp name has this process's
+/// id, so the engine and the window never write the same temp file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 fn now_secs() -> u64 {
@@ -156,28 +172,53 @@ fn strip_v(tag: &str) -> String {
     t.strip_prefix('v').or_else(|| t.strip_prefix('V')).unwrap_or(t).to_string()
 }
 
-fn available_from(s: &State, current: &str) -> Option<Available> {
+fn available_from(s: &State, current: &str, now: u64) -> Option<Available> {
     if s.version.is_empty() || !is_newer(&s.version, current) {
         return None;
     }
     if !s.skipped.is_empty() && same_version(&s.version, &s.skipped) {
         return None;
     }
+    // "Later" lasts a day; a clock set backwards doesn't make it last longer.
+    if !s.later.is_empty()
+        && same_version(&s.version, &s.later)
+        && now < s.later_until
+        && s.later_until - now <= REMIND_AFTER_SECS
+    {
+        return None;
+    }
     Some(Available { version: s.version.clone(), notes: s.notes.clone(), page_url: s.page_url.clone() })
+}
+
+/// Forgets "Skip" and "Later": you asked for a check yourself, so show what it finds.
+fn clear_choices(s: &mut State) {
+    s.skipped.clear();
+    s.later.clear();
+    s.later_until = 0;
 }
 
 // ---------------------------------------------------------------- public --
 
-/// A newer release from the last check, unless you skipped that version.
+/// A newer release from the last check, unless you skipped that version or
+/// said "Later" to it in the last 24 hours.
 /// Reads update.json only; never touches the network.
 pub fn available() -> Option<Available> {
-    available_from(&load(), current())
+    available_from(&load(), current(), now_secs())
 }
 
-/// "Later": don't offer this version again (a newer one will still be offered).
+/// "Skip this version": don't offer it again (a newer one will still be offered,
+/// and checking by hand shows it again).
 pub fn skip(version: &str) {
     let mut s = load();
     s.skipped = strip_v(version);
+    save(&s);
+}
+
+/// "Later": hide this version for 24 hours, then offer it again.
+pub fn remind_later(version: &str) {
+    let mut s = load();
+    s.later = strip_v(version);
+    s.later_until = now_secs() + REMIND_AFTER_SECS;
     save(&s);
 }
 
@@ -195,20 +236,32 @@ pub fn check_if_older_than(secs: u64) {
     if s.checked_at != 0 && now >= s.checked_at && now - s.checked_at < secs {
         return;
     }
-    let _ = check_now();
+    let _ = check(false);
 }
 
-/// Blocking. Asks GitHub right now, ignoring the time limit.
+/// Blocking. Asks GitHub right now, ignoring the time limit. You asked for it,
+/// so a version you skipped or put off is shown again.
 /// Ok(None) = up to date (or no release published yet).
 pub fn check_now() -> Result<Option<Available>, String> {
-    check_detailed().0
+    check(true).0
 }
 
 /// [`check_now`] plus a one-line human description of what GitHub said, for the CLI.
 pub fn check_detailed() -> (Result<Option<Available>, String>, String) {
+    check(true)
+}
+
+/// Asks GitHub and records the answer. `by_hand` clears "Skip" and "Later".
+fn check(by_hand: bool) -> (Result<Option<Available>, String>, String) {
+    let fetched = fetch_latest();
+    // Read the file again after the network call: the window may have saved a
+    // "Later" or "Skip" while GitHub was answering, and that must not be lost.
     let mut s = load();
     s.checked_at = now_secs();
-    match fetch_latest() {
+    if by_hand {
+        clear_choices(&mut s);
+    }
+    match fetched {
         Ok(Some(r)) => {
             s.version = strip_v(&r.tag);
             s.notes = r.notes;
@@ -218,7 +271,7 @@ pub fn check_detailed() -> (Result<Option<Available>, String>, String) {
             s.last_error.clear();
             save(&s);
             let detail = format!("latest release on GitHub: {} (this is {})", s.version, current());
-            (Ok(available_from(&s, current())), detail)
+            (Ok(available_from(&s, current(), now_secs())), detail)
         }
         Ok(None) => {
             // 404: the repository has no published release yet.
@@ -399,6 +452,20 @@ fn fetch_text(url: &str) -> Result<String, String> {
 ///
 /// `progress` gets 0.0..=1.0 while downloading.
 pub fn apply(progress: impl Fn(f32)) -> Result<(), String> {
+    // One update at a time: a second click (or a second caller) would fight
+    // over the same download and exe.
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("an update is already in progress".into());
+    }
+    let _running = Running;
+
     let exe = std::env::current_exe().map_err(|e| format!("can't find Sussurro's own file: {e}"))?;
     if crate::install::is_dev_build(&exe) {
         return Err("this is a development build; updates only apply to the installed app".into());
@@ -408,7 +475,7 @@ pub fn apply(progress: impl Fn(f32)) -> Result<(), String> {
     // Use what the last check found; ask again if it is missing the download links.
     let mut s = load();
     if s.exe_url.is_empty() || s.sha_url.is_empty() || !is_newer(&s.version, current()) {
-        check_now()?;
+        check(false).0?;
         s = load();
     }
     if !is_newer(&s.version, current()) {
@@ -456,6 +523,8 @@ pub fn apply(progress: impl Fn(f32)) -> Result<(), String> {
         let _ = std::fs::remove_file(&part);
         return Err(format!("can't put the new version in place: {e}"));
     }
+    // Same path, new icon: make Explorer drop the one it cached.
+    crate::install::refresh_shell_icons(&exe);
 
     // Stop the engine (still the old version) and wait until it is gone, so
     // the new one doesn't find it running.
@@ -523,7 +592,7 @@ pub fn cleanup_old() {
 /// it hasn't shown a balloon for yet. Marks it as shown.
 pub fn take_new_notification() -> Option<String> {
     let mut s = load();
-    let a = available_from(&s, current())?;
+    let a = available_from(&s, current(), now_secs())?;
     if same_version(&s.notified, &a.version) {
         return None;
     }
@@ -571,17 +640,72 @@ mod tests {
 
     #[test]
     fn available_respects_skip() {
-        assert_eq!(available_from(&state(""), "1.0.0"), None);
-        assert_eq!(available_from(&state("1.0.0"), "1.0.0"), None);
-        let a = available_from(&state("1.0.1"), "1.0.0").unwrap();
+        let now = 1_000_000;
+        assert_eq!(available_from(&state(""), "1.0.0", now), None);
+        assert_eq!(available_from(&state("1.0.0"), "1.0.0", now), None);
+        let a = available_from(&state("1.0.1"), "1.0.0", now).unwrap();
         assert_eq!(a.version, "1.0.1");
         let mut s = state("1.0.1");
         s.skipped = "1.0.1".into();
-        assert_eq!(available_from(&s, "1.0.0"), None);
+        assert_eq!(available_from(&s, "1.0.0", now), None);
         // Skipping 1.0.1 doesn't hide 1.0.2.
         let mut s = state("1.0.2");
         s.skipped = "1.0.1".into();
-        assert!(available_from(&s, "1.0.0").is_some());
+        assert!(available_from(&s, "1.0.0", now).is_some());
+        // A check by hand shows a skipped version again.
+        let mut s = state("1.0.1");
+        s.skipped = "v1.0.1".into();
+        clear_choices(&mut s);
+        assert!(available_from(&s, "1.0.0", now).is_some());
+    }
+
+    #[test]
+    fn later_lasts_a_day() {
+        let now = 1_000_000;
+        let mut s = state("1.0.1");
+        s.later = "1.0.1".into();
+        s.later_until = now + REMIND_AFTER_SECS;
+        assert_eq!(available_from(&s, "1.0.0", now), None);
+        assert_eq!(available_from(&s, "1.0.0", now + REMIND_AFTER_SECS - 1), None);
+        assert!(available_from(&s, "1.0.0", now + REMIND_AFTER_SECS).is_some());
+        // Only for that version.
+        let mut t = s.clone();
+        t.version = "1.0.2".into();
+        assert!(available_from(&t, "1.0.0", now).is_some());
+        // A clock moved far back doesn't stretch it past a day.
+        assert!(available_from(&s, "1.0.0", now - REMIND_AFTER_SECS).is_some());
+        clear_choices(&mut s);
+        assert!(available_from(&s, "1.0.0", now).is_some());
+    }
+
+    #[test]
+    fn atomic_write_replaces() {
+        let dir = std::env::temp_dir().join(format!("sussurro-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("status.txt");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "v1.2.3" must name the version in Cargo.toml (the release workflow checks this too).
+    fn tag_matches_version(tag: &str, version: &str) -> bool {
+        tag.starts_with('v') && parse_version(tag).is_some() && strip_v(tag) == version
+    }
+
+    #[test]
+    fn release_tag_check() {
+        assert!(tag_matches_version("v1.0.2", "1.0.2"));
+        assert!(!tag_matches_version("v1.0.1", "1.0.2"));
+        assert!(!tag_matches_version("1.0.2", "1.0.2"));
+        assert!(!tag_matches_version("v1.0", "1.0.0"));
+        assert!(!tag_matches_version("vnext", "1.0.2"));
+        // CI sets SUSSURRO_RELEASE_TAG to the tag being released.
+        if let Ok(tag) = std::env::var("SUSSURRO_RELEASE_TAG") {
+            assert!(tag_matches_version(&tag, current()), "tag {tag} but Cargo.toml says {}", current());
+        }
     }
 
     #[test]

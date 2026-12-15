@@ -88,6 +88,7 @@ pub fn ensure_installed(args: &[String]) -> Option<i32> {
     }
     // The shortcut before handing over, so it's in the Start menu right away.
     let _ = create_shortcut(&target);
+    refresh_shell_icons(&target);
     match std::process::Command::new(&target).args(args).current_dir(target.parent()?).spawn() {
         Ok(_) => Some(0),
         Err(_) => None,
@@ -160,26 +161,42 @@ fn after_start_installed(exe: &Path) {
 /// Makes the Start menu shortcut point at `exe`. Uses PowerShell's WScript.Shell
 /// with no console window (windows-sys has no COM interface wrappers for IShellLinkW).
 pub fn create_shortcut(exe: &Path) -> Result<(), String> {
-    create_shortcut_at(&shortcut_path().ok_or("no Start menu folder")?, exe)
+    let r = create_shortcut_at(&shortcut_path().ok_or("no Start menu folder")?, exe);
+    refresh_shell_icons(exe);
+    r
+}
+
+/// Tells Explorer the exe and the Start menu shortcut changed. Its icon cache
+/// is keyed on the path, which an update or reinstall keeps, so without this
+/// the taskbar and Start keep showing the previous version's icon.
+pub fn refresh_shell_icons(exe: &Path) {
+    use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify};
+    let mut paths = vec![exe.to_path_buf()];
+    paths.extend(shortcut_path());
+    for p in paths {
+        let w: Vec<u16> = p.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW, w.as_ptr() as *const _, std::ptr::null()) };
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
 }
 
 fn create_shortcut_at(lnk: &Path, exe: &Path) -> Result<(), String> {
     if let Some(d) = lnk.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    // Single-quoted PowerShell strings: only ' needs escaping (as '').
-    let q = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
+    // The paths reach PowerShell as environment variables, never inside the
+    // script: PowerShell treats ' and the typographic quotes ’ ‘ ‚ ‛ alike as
+    // string quotes, and a folder name may hold any of them.
     let dir = exe.parent().unwrap_or(exe);
-    let script = format!(
-        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut({lnk}); \
-         $s.TargetPath = {exe}; $s.WorkingDirectory = {dir}; $s.IconLocation = {exe} + ',0'; \
-         $s.Description = 'Private, local push-to-talk dictation'; $s.Save()",
-        lnk = q(lnk),
-        exe = q(exe),
-        dir = q(dir),
-    );
+    let script = "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SUSSURRO_LNK); \
+         $s.TargetPath = $env:SUSSURRO_EXE; $s.WorkingDirectory = $env:SUSSURRO_DIR; \
+         $s.IconLocation = $env:SUSSURRO_EXE + ',0'; \
+         $s.Description = 'Private, local push-to-talk dictation'; $s.Save()";
     let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .env("SUSSURRO_LNK", lnk)
+        .env("SUSSURRO_EXE", exe)
+        .env("SUSSURRO_DIR", dir)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -320,6 +337,11 @@ fn sussurro_windows() -> Vec<(HWND, u32)> {
                 .unwrap_or(false)
         })
         .collect()
+}
+
+/// The open Sussurro window, if any (never an Explorer folder named "Sussurro").
+pub fn main_window() -> Option<HWND> {
+    sussurro_windows().into_iter().map(|(h, _)| h).next()
 }
 
 /// Asks the tray engine to quit and waits (up to `timeout`) for it to exit.
@@ -473,7 +495,8 @@ mod tests {
     #[test]
     fn shortcut_via_powershell() {
         let d = scratch("lnk");
-        let exe = d.join("it's here").join("sussurro.exe");
+        // Every quote PowerShell knows, straight and typographic.
+        let exe = d.join("it's Ana’s ‘one’ ‚x‛ here").join("sussurro.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"MZ").unwrap();
         let lnk = d.join("Sussurro.lnk");
