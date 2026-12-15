@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- New versions now show up within minutes: Sussurro checks every 30 minutes and each time you open the window, instead of once a day.
 - The Home page now scrolls when your recent dictations don't fit.
 - The microphone level in Settings now moves when you speak. It used to reset itself every frame and stayed empty.
 

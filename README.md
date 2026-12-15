@@ -147,7 +147,7 @@ Choose the talk key, microphone, language and the rest in **Settings**. Click th
 Everything happens on your PC. Sussurro only uses the network for two things:
 
 - **The speech model**, downloaded once from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) on first run.
-- **An update check**, once a day, against this repository's [GitHub Releases](https://github.com/DiogoSalvador09/sussurro/releases).
+- **An update check**, every 30 minutes while Sussurro runs and when you open its window, against this repository's [GitHub Releases](https://github.com/DiogoSalvador09/sussurro/releases).
 
 No audio, text, usage data or crash reports are ever sent. Your settings, history, dictionary, snippets and the model are stored in `%LOCALAPPDATA%\sussurro` and never leave your computer. History can be turned off in Settings.
 

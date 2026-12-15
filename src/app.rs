@@ -83,8 +83,8 @@ fn post(main: usize, events: &Sender<Event>, e: Event) {
 }
 
 /// How often the engine looks for an update (update::check_if_due itself only
-/// asks GitHub once a day; this just makes sure a PC left on gets checked).
-const UPDATE_LOOP: Duration = Duration::from_secs(6 * 60 * 60);
+/// asks GitHub at most every 30 minutes; this keeps a PC left on checking).
+const UPDATE_LOOP: Duration = Duration::from_secs(15 * 60);
 
 /// Starts the background update checker once per engine, after the model is ready.
 fn spawn_update_checker(main: usize, events: Sender<Event>) {

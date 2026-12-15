@@ -358,6 +358,11 @@ impl Hub {
             job: Default::default(),
         };
         h.poll(true);
+        // Opening the window looks for a new version (unless checked in the last 5 minutes);
+        // poll_update shows the banner as soon as the answer lands in update.json.
+        if h.shot.is_none() {
+            std::thread::spawn(|| update::check_if_older_than(5 * 60));
+        }
         h
     }
 
@@ -402,7 +407,7 @@ impl Hub {
 }
 
 impl Hub {
-    /// Picks up what the engine's daily check found (it writes update.json).
+    /// Picks up what the latest check found (it writes update.json).
     fn poll_update(&mut self) {
         if self.update_polled.elapsed() < Duration::from_secs(5) {
             return;
@@ -1192,7 +1197,7 @@ impl Hub {
             group(ui, &p, "About", |ui| {
                 let checking = self.job.lock().unwrap().running.is_some();
                 let mut check = false;
-                let line = format!("Version {}. Checks for a new version once a day; nothing is installed until you say so.", update::current());
+                let line = format!("Version {}. Checks for new versions while it runs; nothing is installed until you say so.", update::current());
                 setting_row(ui, &p, true, "Updates", &line, |ui| {
                     if checking {
                         ui.label(RichText::new("Checking…").font(body(13.0)).color(p.muted));

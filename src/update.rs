@@ -1,6 +1,6 @@
 //! Update check and self-update from GitHub Releases.
 //!
-//! The engine calls [`check_if_due`] in the background (at most once a day); it
+//! The engine calls [`check_if_due`] in the background (at most every 30 minutes); it
 //! asks GitHub for the latest release and remembers the answer in
 //! `%LOCALAPPDATA%\sussurro\update.json`. The window reads that file through
 //! [`available`] and, when you say yes, calls [`apply`], which downloads the new
@@ -30,7 +30,8 @@ pub const OLD_EXE: &str = "sussurro.old.exe";
 const PART_EXE: &str = "sussurro.new.exe.part";
 
 /// Automatic checks happen at most this often.
-const CHECK_EVERY_SECS: u64 = 24 * 60 * 60;
+/// How often the engine asks GitHub (GitHub allows 60 unauthenticated requests an hour).
+const CHECK_EVERY_SECS: u64 = 30 * 60;
 const USER_AGENT: &str = "sussurro-updater";
 
 /// A newer release that you have not said "Later" to.
@@ -180,18 +181,24 @@ pub fn skip(version: &str) {
     save(&s);
 }
 
-/// Blocking. Asks GitHub at most once every 24 h; every failure is silent.
+/// Blocking. Asks GitHub at most once every 30 minutes; every failure is silent.
 pub fn check_if_due() {
+    check_if_older_than(CHECK_EVERY_SECS);
+}
+
+/// Blocking. Asks GitHub unless the last check is younger than `secs`
+/// (the window uses a short limit, so opening it finds a new release at once).
+pub fn check_if_older_than(secs: u64) {
     let s = load();
     let now = now_secs();
     // A clock moved backwards also counts as due.
-    if s.checked_at != 0 && now >= s.checked_at && now - s.checked_at < CHECK_EVERY_SECS {
+    if s.checked_at != 0 && now >= s.checked_at && now - s.checked_at < secs {
         return;
     }
     let _ = check_now();
 }
 
-/// Blocking. Asks GitHub right now, ignoring the 24 h limit.
+/// Blocking. Asks GitHub right now, ignoring the time limit.
 /// Ok(None) = up to date (or no release published yet).
 pub fn check_now() -> Result<Option<Available>, String> {
     check_detailed().0
