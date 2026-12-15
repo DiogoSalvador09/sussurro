@@ -127,6 +127,8 @@ pub struct Settings {
     pub mic: Option<String>,
     pub engine: EnginePref,
     pub keep_history: bool,
+    /// The first-run screens in the window were finished or skipped.
+    pub welcomed: bool,
 }
 
 impl Default for Settings {
@@ -138,6 +140,7 @@ impl Default for Settings {
             mic: None,
             engine: EnginePref::Auto,
             keep_history: true,
+            welcomed: false,
         }
     }
 }
@@ -172,6 +175,8 @@ impl Settings {
                     ("engine", "cpu") => s.engine = EnginePref::CpuOnly,
                     ("history", "on") => s.keep_history = true,
                     ("history", "off") => s.keep_history = false,
+                    ("welcomed", "yes") => s.welcomed = true,
+                    ("welcomed", "no") => s.welcomed = false,
                     _ => {}
                 }
             }
@@ -200,10 +205,11 @@ impl Settings {
         };
         let mic = self.mic.clone().unwrap_or_default().replace(['\r', '\n'], " ");
         let history = if self.keep_history { "on" } else { "off" };
+        let welcomed = if self.welcomed { "yes" } else { "no" };
         let _ = std::fs::create_dir_all(data_dir());
         let _ = std::fs::write(
             settings_path(),
-            format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\n"),
+            format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\n"),
         );
     }
 
@@ -229,6 +235,9 @@ impl Settings {
         }
         if mine.keep_history != base.keep_history {
             out.keep_history = mine.keep_history;
+        }
+        if mine.welcomed != base.welcomed {
+            out.welcomed = mine.welcomed;
         }
         out
     }
@@ -336,6 +345,18 @@ mod tests {
         let out = Settings::merged(&base, &mine, disk);
         assert_eq!(out.language, Language::Portuguese);
         assert_eq!(out.talk_key, TalkKey::CapsLock);
+    }
+
+    #[test]
+    fn merge_keeps_welcomed() {
+        let base = Settings::default();
+        let mut mine = base.clone();
+        mine.welcomed = true;
+        let mut disk = base.clone();
+        disk.language = Language::English; // the tray changed the language meanwhile
+        let out = Settings::merged(&base, &mine, disk);
+        assert!(out.welcomed);
+        assert_eq!(out.language, Language::English);
     }
 
     #[test]

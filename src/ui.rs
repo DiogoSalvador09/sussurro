@@ -9,7 +9,7 @@ use crate::update::{self, Available};
 use crate::words::{Snippet, Word, Words};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout, Margin, RichText,
-    Sense, Stroke, TextEdit, Vec2, pos2, vec2,
+    Sense, Stroke, TextEdit, pos2, vec2,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,8 +41,8 @@ const LIGHT: Palette = Palette {
     rail: Color32::from_rgb(0xEC, 0xEC, 0xEB),
     card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     ink: Color32::from_rgb(0x11, 0x11, 0x11),
-    // On the rail (#ECECEB, the darkest light surface): muted 4.8:1, faint 4.5:1.
-    muted: Color32::from_rgb(0x67, 0x67, 0x67),
+    // On the rail (#ECECEB, the darkest light surface): muted 5.4:1, faint 4.5:1.
+    muted: Color32::from_rgb(0x5F, 0x5F, 0x5C),
     faint: Color32::from_rgb(0x6B, 0x6B, 0x6B),
     subtle: Color32::from_rgb(0xA6, 0xA6, 0xA6),
     line: Color32::from_rgb(0xE4, 0xE4, 0xE2),
@@ -57,8 +57,8 @@ const DARK: Palette = Palette {
     rail: Color32::from_rgb(0x0B, 0x0B, 0x0B),
     card: Color32::from_rgb(0x1A, 0x1A, 0x1A),
     ink: Color32::from_rgb(0xEC, 0xEC, 0xEC),
-    // On the card (#1A1A1A, the lightest dark surface): muted 5.3:1, faint 4.7:1.
-    muted: Color32::from_rgb(0x8E, 0x8E, 0x8E),
+    // On the card (#1A1A1A, the lightest dark surface): muted 7.0:1, faint 4.7:1.
+    muted: Color32::from_rgb(0xA3, 0xA3, 0xA3),
     faint: Color32::from_rgb(0x84, 0x84, 0x84),
     subtle: Color32::from_rgb(0x55, 0x55, 0x55),
     line: Color32::from_rgb(0x27, 0x27, 0x27),
@@ -86,6 +86,17 @@ fn windows_uses_light_theme() -> bool {
 }
 
 const SEMI: &str = "semi";
+const BOLD: &str = "bold";
+
+/// The selected sidebar row: a neutral grey that reads on Mica and on the solid rail.
+const SELECTED: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 36);
+/// The window's close button when hovered (the Windows 11 red).
+const CLOSE_RED: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
+/// Width of the sidebar and height of the strip with the window buttons.
+const RAIL_W: f32 = 220.0;
+const CAPTION_H: f32 = 40.0;
+/// How long the small movements take (page change, hover, numbers).
+const MOTION: f32 = 0.18;
 
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -94,18 +105,31 @@ fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(regular)));
         fonts.font_data.insert("segoe-semi".into(), Arc::new(FontData::from_owned(semi)));
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
+        let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
         let mut semi_stack = vec!["segoe-semi".to_string()];
-        semi_stack.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
-        fonts.families.insert(FontFamily::Name(SEMI.into()), semi_stack);
+        semi_stack.extend(base);
+        fonts.families.insert(FontFamily::Name(SEMI.into()), semi_stack.clone());
+        // Page titles: Segoe UI Bold, or semibold when it's missing.
+        let mut bold_stack = semi_stack;
+        if let Ok(b) = std::fs::read(dir.join("segoeuib.ttf")) {
+            fonts.font_data.insert("segoe-bold".into(), Arc::new(FontData::from_owned(b)));
+            bold_stack.insert(0, "segoe-bold".into());
+        }
+        fonts.families.insert(FontFamily::Name(BOLD.into()), bold_stack);
     } else {
         let p = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-        fonts.families.insert(FontFamily::Name(SEMI.into()), p);
+        fonts.families.insert(FontFamily::Name(SEMI.into()), p.clone());
+        fonts.families.insert(FontFamily::Name(BOLD.into()), p);
     }
     ctx.set_fonts(fonts);
 }
 
 fn semi(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMI.into()))
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(BOLD.into()))
 }
 
 fn body(size: f32) -> FontId {
@@ -150,6 +174,7 @@ fn style(ctx: &egui::Context, p: &Palette, dark: bool) {
         s.text_styles.insert(egui::TextStyle::Button, body(14.0));
         s.text_styles.insert(egui::TextStyle::Small, body(12.0));
         s.text_styles.insert(egui::TextStyle::Heading, semi(22.0));
+        s.animation_time = MOTION;
     });
 }
 
@@ -279,8 +304,15 @@ impl Page {
 
 struct Hub {
     page: Page,
+    /// When the page last changed (it fades and slides in from then).
+    page_at: Instant,
     p: Palette,
     dark: bool,
+    /// The window (for the rounded corners, dark frame and Mica backdrop), 0 when unknown.
+    hwnd: usize,
+    /// The sidebar shows the Windows Mica backdrop through it.
+    mica: bool,
+    maximized: bool,
     settings: Settings,
     /// The settings as last read from or written to disk; saving merges only
     /// the fields changed since, so changes made from the tray survive.
@@ -331,7 +363,29 @@ struct Hub {
     // Brand mark in the sidebar
     /// The sidebar logo and the display scale it was made for.
     logo: Option<(egui::TextureHandle, f32)>,
+    /// The big logo on the first welcome screen.
+    big_logo: Option<(egui::TextureHandle, f32)>,
     mic_level: f32,
+    // Home: the voice card listens to the microphone while you talk.
+    live: Option<BackgroundMeter>,
+    live_level: f32,
+    /// Recent levels, oldest first, one per bar.
+    wave: std::collections::VecDeque<f32>,
+    /// The bar heights on screen (0..1), easing towards their targets.
+    wave_shown: [f32; WAVE_N],
+    wave_at: Instant,
+    // First run
+    welcome: Option<u8>,
+    /// Lists the microphones (and meters the Windows default) on the microphone step.
+    welcome_list: Option<BackgroundMeter>,
+    welcome_meters: Vec<(String, BackgroundMeter)>,
+    /// How many dictations there were when "Try it once" opened.
+    welcome_base: usize,
+    /// A field to give keyboard focus to next frame (from an empty page's button).
+    focus_next: Option<egui::Id>,
+    /// Settings shows the update log ("What's new") instead of the settings.
+    whats_new: bool,
+    releases: Vec<Release>,
     // Updates
     update: Option<Available>,
     update_polled: Instant,
@@ -359,6 +413,8 @@ struct ListCache {
 }
 
 const SEARCH_ID: &str = "history-search";
+const WORD_FIELD: &str = "dict-word";
+const TRIGGER_FIELD: &str = "snippet-trigger";
 const PAGE_STEP: usize = 500;
 
 /// A background update task: checking GitHub, or downloading the new version.
@@ -377,23 +433,45 @@ struct Job {
 /// `--shots`: draws each page in a hidden window and saves pictures (for checking the design).
 struct Shot {
     dir: std::path::PathBuf,
-    queue: Vec<Page>,
+    queue: Vec<ShotItem>,
     frames: u32,
     requested: bool,
     image: Arc<std::sync::Mutex<Option<Arc<egui::ColorImage>>>>,
 }
 
+/// One picture: a page, or a first-run step, optionally while "listening".
+#[derive(Clone)]
+struct ShotItem {
+    name: String,
+    page: Page,
+    welcome: Option<u8>,
+    listening: bool,
+    whats_new: bool,
+}
+
+const WAVE_N: usize = 30;
+/// The voice card's bars at rest (from the design), in 64ths of the card's bar height.
+const WAVE_REST: [f32; 22] = [14.0, 30.0, 52.0, 38.0, 22.0, 60.0, 44.0, 28.0, 18.0, 34.0, 56.0, 40.0, 24.0, 12.0, 30.0, 48.0, 62.0, 36.0, 20.0, 42.0, 54.0, 26.0];
+
 impl Hub {
-    fn new(cc: &eframe::CreationContext<'_>) -> Hub {
+    fn new(cc: &eframe::CreationContext<'_>, want_mica: bool) -> Hub {
         install_fonts(&cc.egui_ctx);
         let dark = !windows_uses_light_theme();
         let p = if dark { DARK } else { LIGHT };
         style(&cc.egui_ctx, &p, dark);
         let settings = Settings::load();
+        let hwnd = chrome::own_window();
+        // Mica needs the DirectComposition surface, which only DX12 gives (see `run`).
+        let dx12 = cc.wgpu_render_state.as_ref().is_some_and(|r| r.adapter.get_info().backend == eframe::wgpu::Backend::Dx12);
+        let mica = chrome::style_window(hwnd, dark, want_mica && dx12);
         let mut h = Hub {
             page: Page::Home,
+            page_at: Instant::now() - Duration::from_secs(1),
             p,
             dark,
+            hwnd,
+            mica,
+            maximized: false,
             settings_base: settings.clone(),
             settings,
             settings_seen: config::settings_modified(),
@@ -430,13 +508,30 @@ impl Hub {
             bars: [0.0; 5],
             shot: None,
             logo: None,
+            big_logo: None,
             mic_level: 0.0,
+            live: None,
+            live_level: 0.0,
+            wave: std::collections::VecDeque::from(vec![0.0; WAVE_N]),
+            wave_shown: rest_wave(),
+            wave_at: Instant::now(),
+            welcome: None,
+            welcome_list: None,
+            welcome_meters: Vec::new(),
+            welcome_base: 0,
+            focus_next: None,
+            whats_new: false,
+            releases: parse_changelog(CHANGELOG),
             update: None,
             update_polled: Instant::now() - Duration::from_secs(60),
             update_error: None,
             job: Default::default(),
         };
         h.poll(&cc.egui_ctx, true);
+        // First run: nothing dictated yet and the welcome never finished.
+        if h.history.is_empty() && !h.settings.welcomed {
+            h.welcome = Some(0);
+        }
         // Opening the window looks for a new version (unless checked in the last 5 minutes);
         // poll_update shows the banner as soon as the answer lands in update.json.
         if h.shot.is_none() {
@@ -490,6 +585,7 @@ impl Hub {
             self.dark = dark;
             self.p = if dark { DARK } else { LIGHT };
             style(ctx, &self.p, dark);
+            chrome::set_dark(self.hwnd, dark);
         }
     }
 
@@ -522,13 +618,36 @@ impl Hub {
     /// Saves what changed here on top of what's on disk now (the tray may have
     /// changed another setting since this window read the file).
     fn save_settings(&mut self) {
+        self.save_settings_quietly();
+        self.flash("Saved");
+    }
+
+    fn save_settings_quietly(&mut self) {
         let merged = Settings::merged(&self.settings_base, &self.settings, Settings::load());
         merged.save();
         self.settings_seen = config::settings_modified();
         self.settings = merged.clone();
         self.settings_base = merged;
         config::notify_engine();
-        self.flash("Saved");
+    }
+
+    /// Opens a page: its content fades and slides in.
+    fn go(&mut self, page: Page) {
+        self.whats_new = false;
+        if page != self.page {
+            self.page = page;
+            self.page_at = if self.shot.is_some() { Instant::now() - Duration::from_secs(1) } else { Instant::now() };
+        }
+        self.confirm_clear = false;
+    }
+
+    /// The talk key as the keys to draw: "Left Ctrl" and "Win", or one key.
+    fn talk_keys(&self) -> &'static [&'static str] {
+        match self.settings.talk_key {
+            TalkKey::CtrlWin => &["Left Ctrl", "Win"],
+            TalkKey::RightCtrl => &["Right Ctrl"],
+            TalkKey::CapsLock => &["Caps Lock"],
+        }
     }
 
     fn flash(&mut self, s: &str) {
@@ -718,36 +837,208 @@ impl Palette {
     }
 }
 
-/// Small line icons for the sidebar, drawn at 16 px around `c`.
+/// The sidebar's line icons (the design's 24-unit drawings), 18 px around `c`.
 fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.6, color);
-    let r = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(c + vec2(x0, y0), c + vec2(x1, y1));
-    match page {
-        Page::Home => {
-            painter.line(vec![c + vec2(-7.0, -0.5), c + vec2(0.0, -7.0), c + vec2(7.0, -0.5)], st);
-            painter.rect_stroke(r(-5.0, -2.5, 5.0, 7.0), CornerRadius::same(2), st, egui::StrokeKind::Middle);
+    let k = 18.0 / 24.0;
+    let at = |x: f32, y: f32| c + vec2((x - 12.0) * k, (y - 12.0) * k);
+    let st = Stroke::new(1.35, color);
+    let poly = |pts: &[(f32, f32)], closed: bool| {
+        let pts: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| at(x, y)).collect();
+        if closed {
+            painter.add(egui::Shape::closed_line(pts, st));
+        } else {
+            painter.add(egui::Shape::line(pts, st));
         }
+    };
+    match page {
+        Page::Home => poly(&[(3.0, 10.5), (12.0, 3.0), (21.0, 10.5), (21.0, 20.0), (20.0, 21.0), (15.0, 21.0), (15.0, 15.0), (9.0, 15.0), (9.0, 21.0), (4.0, 21.0), (3.0, 20.0)], true),
         Page::History => {
-            painter.circle_stroke(c, 7.0, st);
-            painter.line(vec![c + vec2(0.0, -4.0), c, c + vec2(3.0, 2.0)], st);
+            painter.circle_stroke(at(12.0, 12.0), 9.0 * k, st);
+            poly(&[(12.0, 7.0), (12.0, 12.0), (15.0, 14.0)], false);
         }
         Page::Dictionary => {
-            painter.rect_stroke(r(-6.0, -7.0, 6.0, 7.0), CornerRadius::same(2), st, egui::StrokeKind::Middle);
-            painter.line_segment([c + vec2(-2.5, -7.0), c + vec2(-2.5, 7.0)], st);
-            painter.line_segment([c + vec2(0.5, -3.0), c + vec2(3.5, -3.0)], st);
+            poly(&[(5.0, 20.0), (5.0, 5.0), (5.6, 3.6), (7.0, 3.0), (19.0, 3.0), (19.0, 18.0), (7.0, 18.0), (5.6, 18.6), (5.0, 20.0)], false);
+            poly(&[(5.0, 20.0), (5.6, 20.7), (7.0, 21.0), (19.0, 21.0), (19.0, 18.0)], false);
         }
         Page::Snippets => {
-            painter.rect_stroke(r(-7.0, -6.0, 7.0, 6.0), CornerRadius::same(3), st, egui::StrokeKind::Middle);
-            painter.line_segment([c + vec2(-3.5, -1.5), c + vec2(3.5, -1.5)], st);
-            painter.line_segment([c + vec2(-3.5, 2.0), c + vec2(1.0, 2.0)], st);
+            painter.rect_stroke(egui::Rect::from_min_max(at(4.0, 4.0), at(20.0, 20.0)), CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            poly(&[(8.0, 9.0), (16.0, 9.0)], false);
+            poly(&[(8.0, 13.0), (16.0, 13.0)], false);
+            poly(&[(8.0, 17.0), (13.0, 17.0)], false);
         }
         Page::Settings => {
-            painter.line_segment([c + vec2(-7.0, -3.5), c + vec2(7.0, -3.5)], st);
-            painter.line_segment([c + vec2(-7.0, 3.5), c + vec2(7.0, 3.5)], st);
-            painter.circle_filled(c + vec2(-2.5, -3.5), 2.6, color);
-            painter.circle_filled(c + vec2(3.0, 3.5), 2.6, color);
+            poly(&[(4.0, 7.0), (13.0, 7.0)], false);
+            poly(&[(17.0, 7.0), (20.0, 7.0)], false);
+            poly(&[(4.0, 17.0), (7.0, 17.0)], false);
+            poly(&[(11.0, 17.0), (20.0, 17.0)], false);
+            painter.circle_stroke(at(15.0, 7.0), 2.0 * k, st);
+            painter.circle_stroke(at(9.0, 17.0), 2.0 * k, st);
         }
     }
+}
+
+/// How far a hover fill has faded in (0..1) for the control with this id.
+fn hover_fade(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f32 {
+    ui.ctx().animate_bool_with_time_and_easing(id.with("hover"), hovered, 0.15, egui::emath::easing::cubic_out)
+}
+
+/// Ease-out over [`MOTION`] seconds since `at` (1 when done).
+fn settle(at: Instant) -> f32 {
+    let t = (at.elapsed().as_secs_f32() / MOTION).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// One key drawn as a keycap (thicker bottom edge). Returns its width.
+fn keycap(painter: &egui::Painter, p: &Palette, label: &str, left_center: egui::Pos2) -> f32 {
+    let g = painter.layout_no_wrap(label.to_string(), semi(13.0), p.ink);
+    let size = vec2(g.size().x + 18.0 + 2.0, g.size().y + 8.0 + 4.0);
+    let rect = egui::Rect::from_min_size(pos2(left_center.x, left_center.y - size.y / 2.0), size);
+    painter.rect_filled(rect, CornerRadius::same(7), p.line);
+    let face = egui::Rect::from_min_max(rect.min + vec2(1.0, 1.0), rect.max - vec2(1.0, 3.0));
+    painter.rect_filled(face, CornerRadius::same(6), p.card);
+    painter.galley(pos2(face.center().x - g.size().x / 2.0, face.center().y - g.size().y / 2.0), g, p.ink);
+    size.x
+}
+
+/// "Hold [Left Ctrl] [Win] talk, let go": text and keycaps on one line, left-aligned
+/// at `left_center`. Returns the width it took (`measure_only` draws nothing).
+fn key_sentence(painter: &egui::Painter, p: &Palette, before: &str, keys: &[&str], after: &str, left_center: egui::Pos2, measure_only: bool) -> f32 {
+    let font = body(14.0);
+    let gap = 6.0;
+    let mut x = left_center.x;
+    let draw = |text: &str, x: f32| -> f32 {
+        let g = painter.layout_no_wrap(text.to_string(), font.clone(), p.muted);
+        let w = g.size().x;
+        if !measure_only {
+            painter.galley(pos2(x, left_center.y - g.size().y / 2.0), g, p.muted);
+        }
+        w
+    };
+    if !before.is_empty() {
+        x += draw(before, x) + gap;
+    }
+    for k in keys {
+        if measure_only {
+            x += painter.layout_no_wrap(k.to_string(), semi(13.0), p.ink).size().x + 20.0 + gap;
+        } else {
+            x += keycap(painter, p, k, pos2(x, left_center.y)) + gap;
+        }
+    }
+    if !after.is_empty() {
+        x += draw(after, x);
+    } else {
+        x -= gap;
+    }
+    x - left_center.x
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Caption {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// The window buttons at the top right (46 x 40, like Windows 11). Returns the one clicked.
+fn caption_buttons(ui: &mut egui::Ui, p: &Palette, right_top: egui::Pos2, maximized: bool) -> Option<Caption> {
+    let mut clicked = None;
+    for (i, which) in [Caption::Minimize, Caption::Maximize, Caption::Close].into_iter().enumerate() {
+        let rect = egui::Rect::from_min_size(pos2(right_top.x - 46.0 * (3 - i) as f32, right_top.y), vec2(46.0, CAPTION_H));
+        let id = egui::Id::NULL.with(("caption", i));
+        let resp = ui.interact(rect, id, Sense::click());
+        let t = hover_fade(ui, id, resp.hovered());
+        let close = which == Caption::Close;
+        let (fill, glyph) = if close {
+            (CLOSE_RED.gamma_multiply(t), lerp_color(p.ink, Color32::WHITE, t))
+        } else {
+            (p.ink.gamma_multiply(0.09 * t), p.ink)
+        };
+        let fill = if resp.is_pointer_button_down_on() && !close { p.ink.gamma_multiply(0.14) } else { fill };
+        // The top right corner follows the window's rounding.
+        let radius = if close && !maximized { CornerRadius { ne: 8, ..CornerRadius::ZERO } } else { CornerRadius::ZERO };
+        ui.painter().rect_filled(rect, radius, fill);
+        let c = rect.center();
+        let st = Stroke::new(1.0, glyph);
+        match which {
+            Caption::Minimize => {
+                ui.painter().line_segment([c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)], st);
+            }
+            Caption::Maximize if maximized => {
+                ui.painter().rect_stroke(egui::Rect::from_min_size(c + vec2(-5.0, -3.0), vec2(8.0, 8.0)), CornerRadius::same(1), st, egui::StrokeKind::Middle);
+                ui.painter().line(vec![c + vec2(-3.0, -3.0), c + vec2(-3.0, -5.0), c + vec2(5.0, -5.0), c + vec2(5.0, 3.0), c + vec2(3.0, 3.0)], st);
+            }
+            Caption::Maximize => {
+                ui.painter().rect_stroke(egui::Rect::from_center_size(c, vec2(10.0, 10.0)), CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            }
+            Caption::Close => {
+                ui.painter().line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], st);
+                ui.painter().line_segment([c + vec2(5.0, -5.0), c + vec2(-5.0, 5.0)], st);
+            }
+        }
+        let tip = match which {
+            Caption::Minimize => "Minimise",
+            Caption::Maximize if maximized => "Restore",
+            Caption::Maximize => "Maximise",
+            Caption::Close => "Close",
+        };
+        if resp.on_hover_text(tip).clicked() {
+            clicked = Some(which);
+        }
+    }
+    clicked
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()), m(a.a(), b.a()))
+}
+
+/// The bars of the voice card: `heights` are 0..1, drawn 4 px wide, 4 px apart,
+/// centred on `rect`'s height, ending at its right edge. The last three can be red.
+fn wave_bars(painter: &egui::Painter, p: &Palette, rect: egui::Rect, heights: &[f32], red_tail: bool) {
+    let n = heights.len();
+    for (i, h) in heights.iter().enumerate() {
+        let x = rect.right() - (n - i) as f32 * 8.0 + 4.0;
+        let bh = (h.clamp(0.0, 1.0) * rect.height()).max(4.0);
+        let color = if red_tail && i + 3 >= n { p.live } else { p.ink };
+        painter.rect_filled(egui::Rect::from_min_size(pos2(x, rect.center().y - bh / 2.0), vec2(4.0, bh)), CornerRadius::same(2), color);
+    }
+}
+
+fn rest_wave() -> [f32; WAVE_N] {
+    std::array::from_fn(|i| WAVE_REST[i % WAVE_REST.len()] / 64.0)
+}
+
+/// An empty page: a small drawing, a title, a line and one button that does something.
+fn empty_state(ui: &mut egui::Ui, p: &Palette, draw: impl FnOnce(&egui::Painter, egui::Pos2), draw_h: f32, title: &str, line: &str, button: &str) -> bool {
+    let w = ui.available_width();
+    ui.add_space(36.0);
+    let (art, _) = ui.allocate_exact_size(vec2(w, draw_h), Sense::hover());
+    draw(ui.painter(), art.center());
+    ui.add_space(14.0);
+    let centred = |ui: &mut egui::Ui, text: &str, font: FontId, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, (w - 80.0).clamp(200.0, 420.0));
+        job.halign = Align::Center;
+        let g = ui.painter().layout_job(job);
+        let (rect, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
+        ui.painter().galley(pos2(rect.center().x, rect.top()), g, color);
+    };
+    centred(ui, title, semi(20.0), p.ink);
+    ui.add_space(6.0);
+    centred(ui, line, body(14.0), p.muted);
+    ui.add_space(16.0);
+    let g = ui.painter().layout_no_wrap(button.to_string(), semi(13.0), p.ink);
+    let size = g.size() + vec2(28.0, 16.0);
+    let (row, _) = ui.allocate_exact_size(vec2(w, size.y), Sense::hover());
+    let rect = egui::Rect::from_center_size(row.center(), size);
+    let id = egui::Id::NULL.with(("empty-button", button));
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let t = hover_fade(ui, id, resp.hovered());
+    ui.painter().rect(rect, CornerRadius::same(9), p.hover.gamma_multiply(t), Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, p.ink);
+    focus_ring(ui, &resp, rect, 11, p.ink);
+    ui.add_space(24.0);
+    resp.clicked()
 }
 
 /// The engine wrote something other than its known states: that's its error message
@@ -830,10 +1121,11 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T,
         let id = ui.scope_id().with(("seg", l));
         let resp = ui.interact(r, id, Sense::click());
         let on = *value == *v;
+        let t = hover_fade(ui, id, resp.hovered() && !on);
         if on {
             painter.rect_filled(r, CornerRadius::same(6), p.ink);
-        } else if resp.hovered() {
-            painter.rect_filled(r, CornerRadius::same(6), p.hover);
+        } else if t > 0.0 {
+            painter.rect_filled(r, CornerRadius::same(6), p.hover.gamma_multiply(t));
         }
         let color = if on { p.bg } else { p.ink };
         painter.text(r.center(), egui::Align2::CENTER_CENTER, *l, font.clone(), color);
@@ -858,12 +1150,12 @@ fn switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> bool {
     if resp.clicked() {
         *on = !*on;
     }
-    let t = ui.ctx().animate_bool(resp.id, *on);
+    // The knob slides and the track colour follows it.
+    let t = ui.ctx().animate_bool_with_time_and_easing(resp.id, *on, MOTION, egui::emath::easing::cubic_out);
     let painter = ui.painter_at(rect.expand(1.0));
-    let track = if *on { p.ink } else { p.line };
-    painter.rect_filled(rect, CornerRadius::same(11), track);
+    painter.rect_filled(rect, CornerRadius::same(11), lerp_color(p.line, p.ink, t));
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    painter.circle_filled(pos2(x, rect.center().y), 8.0, if *on { p.bg } else { Color32::WHITE });
+    painter.circle_filled(pos2(x, rect.center().y), 8.0, lerp_color(Color32::WHITE, p.bg, t));
     focus_ring(ui, &resp, rect, 13, p.ink);
     resp.clicked()
 }
@@ -890,8 +1182,9 @@ fn text_button_ex(ui: &mut egui::Ui, p: &Palette, label: &str, color: Color32, s
         return resp;
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
+    let t = hover_fade(ui, resp.id, resp.hovered());
+    if t > 0.0 {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover.gamma_multiply(t));
     }
     ui.painter().galley(rect.min + vec2(7.0, 4.0), galley, color);
     if resp.has_focus() {
@@ -917,7 +1210,8 @@ fn link(ui: &mut egui::Ui, label: &str, color: Color32, size: f32) -> egui::Resp
 fn primary(ui: &mut egui::Ui, p: &Palette, label: &str, enabled: bool) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_string(), semi(13.5), p.bg);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
-    let fill = if !enabled { p.subtle } else if resp.hovered() { p.ink.gamma_multiply(0.85) } else { p.ink };
+    let t = hover_fade(ui, resp.id, enabled && resp.hovered());
+    let fill = if !enabled { p.subtle } else { lerp_color(p.ink, p.ink.gamma_multiply(0.85), t) };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.bg);
     focus_ring(ui, &resp, rect, 10, p.ink);
@@ -928,9 +1222,10 @@ fn primary(ui: &mut egui::Ui, p: &Palette, label: &str, enabled: bool) -> bool {
     }
 }
 
-fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32, id: &str) -> egui::Response {
     ui.add(
         TextEdit::singleline(text)
+            .id(egui::Id::NULL.with(id))
             .hint_text(hint)
             .desired_width(width)
             .margin(Margin::symmetric(12, 9))
@@ -950,10 +1245,14 @@ fn solid(ui: &mut egui::Ui, label: &str, fill: Color32, ink: Color32) -> bool {
 }
 
 fn page_title(ui: &mut egui::Ui, p: &Palette, title: &str, line: &str) {
-    ui.label(RichText::new(title).font(semi(26.0)).color(p.ink));
-    ui.add_space(2.0);
-    ui.label(RichText::new(line).font(body(14.0)).color(p.muted));
-    ui.add_space(24.0);
+    ui.label(RichText::new(title).font(bold(28.0)).color(p.ink));
+    if !line.is_empty() {
+        ui.add_space(0.0);
+        ui.add(egui::Label::new(RichText::new(line).font(body(14.0)).color(p.muted)).wrap());
+        ui.add_space(20.0);
+    } else {
+        ui.add_space(8.0);
+    }
 }
 
 fn hairline(ui: &mut egui::Ui, p: &Palette) {
@@ -967,7 +1266,7 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, margin: Margin, add: impl FnOnce(&mut
     Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(14))
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1061,82 +1360,94 @@ impl Hub {
 
     fn home(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
-        let last = self.history.last().cloned();
-        match last {
-            None => {
-                page_title(ui, &p, "Nothing dictated yet", &self.talk_hint());
-                self.engine_error(ui);
-                ui.label(RichText::new("What you say will show up here, with how many words you've spoken and how much typing it saved you.").font(body(14.0)).color(p.muted));
-            }
-            Some(e) => {
-                ui.scope(|ui| {
-                self.engine_error(ui);
-                let copy = card(ui, &p, Margin { left: 24, right: 18, top: 20, bottom: 16 }, |ui| {
-                    ui.label(RichText::new("Last thing you said").font(body(13.0)).color(p.muted));
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(&e.text).font(body(23.0)).color(p.ink)).wrap());
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let meta = format!("{} · {} · {}", if e.app.is_empty() { "Unknown app" } else { &e.app }, clock(e.t), if e.lang == "pt" { "Português" } else { "English" });
-                        ui.label(RichText::new(meta).font(body(13.0)).color(p.muted));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| text_button(ui, &p, "Copy", p.ink)).inner
-                    })
-                    .inner
-                });
-                if copy {
-                    ui.ctx().copy_text(e.text.clone());
-                    self.flash("Copied");
-                }
-                ui.add_space(14.0);
+        page_title(ui, &p, "Home", "");
+        self.engine_error(ui);
+        self.voice_card(ui);
+        ui.add_space(16.0);
 
-                let s = self.stats;
-                let gap = 14.0;
-                let w = (ui.available_width() - gap * 2.0) / 3.0;
-                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
-                for (i, (n, label)) in [(s.today, "words today"), (s.week, "words this week"), (s.total, "words in total")].into_iter().enumerate() {
-                    let rect = egui::Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)), |ui| {
-                        card(ui, &p, Margin { left: 20, right: 16, top: 16, bottom: 16 }, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(RichText::new(thousands(n)).font(semi(30.0)).color(p.ink));
-                            ui.label(RichText::new(label).font(body(13.0)).color(p.muted));
-                        });
-                    });
-                }
-                ui.add_space(14.0);
-                if s.wpm > 0.0 {
-                    let line = format!(
-                        "You speak at about {:.0} words a minute. Compared with typing at {:.0}, that's {} saved.",
-                        s.wpm,
-                        history::TYPING_WPM,
-                        minutes_text(s.minutes_saved)
-                    );
-                    ui.label(RichText::new(line).font(body(14.0)).color(p.muted));
-                }
-                ui.add_space(28.0);
-                ui.label(RichText::new("Recent").font(semi(13.0)).color(p.muted));
-                ui.add_space(2.0);
-                let recent: Vec<Entry> = self.history.iter().rev().skip(1).take(5).cloned().collect();
-                if recent.is_empty() {
-                    ui.label(RichText::new("Your earlier dictations will appear here.").font(body(13.0)).color(p.muted));
-                }
-                if !recent.is_empty() {
-                    card(ui, &p, Margin::symmetric(18, 0), |ui| {
-                        for (i, e) in recent.iter().enumerate() {
-                            self.history_row(ui, e, false, i == 0);
-                        }
-                    });
-                }
-                ui.add_space(12.0);
-                });
+        // Three numbers; each counts up from its old value when it changes.
+        let s = self.stats;
+        let gap = 12.0;
+        let w = (ui.available_width() - gap * 2.0) / 3.0;
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 86.0), Sense::hover());
+        for (i, (n, label)) in [(s.today as f32, "words today"), (s.week as f32, "this week"), (s.wpm.round() as f32, "words a minute")].into_iter().enumerate() {
+            let rect = egui::Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
+            let shown = ui.ctx().animate_value_with_time(egui::Id::NULL.with(("stat", i)), n, 0.2);
+            ui.painter().rect(rect, CornerRadius::same(14), p.card, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+            let num = ui.painter().layout_no_wrap(thousands(shown.round().max(0.0) as usize), semi(30.0), p.ink);
+            let lab = ui.painter().layout_no_wrap(label.to_string(), body(13.0), p.muted);
+            let top = rect.top() + (rect.height() - num.size().y - 2.0 - lab.size().y) / 2.0;
+            ui.painter().galley(pos2(rect.left() + 16.0, top), num.clone(), p.ink);
+            ui.painter().galley(pos2(rect.left() + 16.0, top + num.size().y + 2.0), lab, p.muted);
+        }
+        ui.add_space(12.0);
+        if s.total > 0 {
+            let mut line = format!("{} words in total.", thousands(s.total));
+            if s.wpm > 0.0 {
+                line += &format!(" Compared with typing at {:.0} words a minute, that's {} saved.", history::TYPING_WPM, minutes_text(s.minutes_saved));
             }
+            ui.add(egui::Label::new(RichText::new(line).font(body(14.0)).color(p.muted)).wrap());
+        }
+        ui.add_space(14.0);
+        ui.label(RichText::new("Recent").font(semi(13.0)).color(p.muted));
+        ui.add_space(0.0);
+        // The newest first: click a row (or its Copy) to copy what you said.
+        let recent: Vec<Entry> = self.history.iter().rev().take(5).cloned().collect();
+        if recent.is_empty() {
+            ui.label(RichText::new("What you dictate will show up here. Click a line to copy it.").font(body(13.5)).color(p.muted));
+        } else {
+            card(ui, &p, Margin::symmetric(16, 0), |ui| {
+                for (i, e) in recent.iter().enumerate() {
+                    self.history_row(ui, e, false, i == 0);
+                }
+            });
+        }
+        ui.add_space(12.0);
+    }
+
+    /// The card at the top of Home: the talk key as keycaps and a row of bars that
+    /// move with your voice while you hold the key, and rest in a calm shape otherwise.
+    fn voice_card(&mut self, ui: &mut egui::Ui) {
+        let p = self.p;
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 150.0), Sense::hover());
+        let painter = ui.painter_at(rect.expand(1.0));
+        painter.rect(rect, CornerRadius::same(16), p.card, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        let listening = self.phase == "listening";
+        let (title, before, keys, after): (&str, &str, &[&str], &str) = if !self.engine_running {
+            ("Sussurro is off", "Open Sussurro from the Start menu to dictate.", &[], "")
+        } else if listening {
+            ("Listening", "Let go of", self.talk_keys(), "when you're done")
+        } else if self.phase == "working" {
+            ("Writing it down", "It goes where your cursor is.", &[], "")
+        } else if self.status.starts_with("downloading") || self.status.starts_with("loading") || self.status.is_empty() {
+            ("Getting ready", "The speech model is loading. It takes a moment the first time.", &[], "")
+        } else {
+            ("Ready when you are", "Hold", self.talk_keys(), "talk, let go")
+        };
+        let tg = painter.layout_no_wrap(title.to_string(), semi(26.0), p.ink);
+        let line_h = 30.0;
+        let block = tg.size().y + 10.0 + line_h;
+        let left = rect.left() + 22.0;
+        let top = rect.center().y - block / 2.0;
+        let text_w = tg.size().x.max(key_sentence(&painter, &p, before, keys, after, pos2(left, 0.0), true));
+        painter.galley(pos2(left, top), tg, p.ink);
+        key_sentence(&painter, &p, before, keys, after, pos2(left, top + block - line_h / 2.0), false);
+        // As many bars as fit next to the text (all 30 at the usual width).
+        let room = rect.right() - 22.0 - (left + text_w + 24.0);
+        let n = ((room + 4.0) / 8.0).floor().clamp(0.0, WAVE_N as f32) as usize;
+        if n >= 8 {
+            let bars = egui::Rect::from_min_max(pos2(rect.right() - 22.0 - n as f32 * 8.0, rect.center().y - 28.0), pos2(rect.right() - 22.0, rect.center().y + 28.0));
+            wave_bars(&painter, &p, bars, &self.wave_shown[WAVE_N - n..], listening);
         }
     }
 
-    /// One dictation. Click (or Enter on) the row to copy it; Copy and Delete
-    /// show while the pointer is over the row or one of them has keyboard focus.
+    /// One dictation. Click (or Enter on) the row to copy it. The app it went to sits
+    /// on the right; Copy (and Delete) take its place while the pointer is over the
+    /// row or one of them has keyboard focus.
     fn history_row(&mut self, ui: &mut egui::Ui, e: &Entry, deletable: bool, first: bool) {
         let p = self.p;
+        ui.spacing_mut().item_spacing.y = 0.0;
         if !first {
             hairline(ui, &p);
         }
@@ -1145,34 +1456,42 @@ impl Hub {
         let mut copy = false;
         let mut delete = false;
         let mut focus = false;
+        let right_w = if deletable { 124.0 } else { 70.0 };
         let resp = ui
             .scope_builder(egui::UiBuilder::new().id_salt(row_id).sense(Sense::click()), |ui| {
                 ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
                     ui.vertical(|ui| {
-                        ui.set_width(48.0);
-                        ui.add_space(14.0);
-                        ui.add(egui::Label::new(RichText::new(clock(e.t)).font(body(13.0)).color(p.faint)).selectable(false));
+                        ui.set_width(38.0);
+                        ui.add_space(13.0);
+                        ui.add(egui::Label::new(RichText::new(clock(e.t)).font(body(13.0)).color(p.muted)).selectable(false));
                     });
-                    let w = (ui.available_width() - 118.0).max(120.0);
+                    let w = (ui.available_width() - right_w - 16.0).max(120.0);
                     ui.vertical(|ui| {
                         ui.set_width(w);
                         ui.add_space(12.0);
-                        ui.add(egui::Label::new(RichText::new(&e.text).font(body(14.5)).color(p.ink)).wrap().selectable(false));
-                        if !e.app.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(&e.app).font(body(12.0)).color(p.muted)).selectable(false));
-                        }
+                        ui.add(egui::Label::new(RichText::new(&e.text).font(body(14.0)).color(p.ink)).wrap().selectable(false));
                         ui.add_space(12.0);
                     });
                     ui.vertical(|ui| {
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            let c = text_button_ex(ui, &p, "Copy", p.ink, 13.0, show);
-                            focus |= c.has_focus();
-                            copy |= c.clicked();
+                        ui.set_width(right_w);
+                        ui.add_space(if show { 9.0 } else { 14.0 });
+                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
                             if deletable {
                                 let d = text_button_ex(ui, &p, "Delete", p.muted, 13.0, show);
                                 focus |= d.has_focus();
                                 delete |= d.clicked();
+                            }
+                            let c = text_button_ex(ui, &p, "Copy", p.ink, 13.0, show);
+                            focus |= c.has_focus();
+                            copy |= c.clicked();
+                            if !show && !e.app.is_empty() {
+                                // Under the (invisible) buttons' place: the app's name, right-aligned.
+                                let g = ui.painter().layout_no_wrap(e.app.clone(), body(12.0), p.muted);
+                                let rect = ui.max_rect();
+                                let x = (rect.right() - g.size().x).max(rect.left());
+                                ui.painter().with_clip_rect(rect).galley(pos2(x, rect.top() + 1.0), g, p.muted);
                             }
                         });
                     });
@@ -1207,6 +1526,21 @@ impl Hub {
             format!("{} dictations, kept on this PC only.", thousands(n))
         };
         page_title(ui, &p, "History", &line);
+        if n == 0 {
+            let keys = self.talk_keys();
+            let draw = |painter: &egui::Painter, c: egui::Pos2| {
+                let w = key_sentence(painter, &p, "", keys, "", pos2(0.0, 0.0), true);
+                key_sentence(painter, &p, "", keys, "", pos2(c.x - w / 2.0, c.y), false);
+            };
+            let line = if keys.len() > 1 { "Hold the keys anywhere and talk." } else { "Hold the key anywhere and talk." };
+            let line = format!("{line} Everything you dictate shows up here, on this PC only.");
+            if empty_state(ui, &p, draw, 32.0, "Nothing said yet", &line, "Try it now") {
+                // Home shows the key and moves with your voice; the toast says what to do.
+                self.go(Page::Home);
+                self.flash(&self.talk_hint());
+            }
+            return;
+        }
         if self.confirm_clear && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.confirm_clear = false;
         }
@@ -1307,8 +1641,8 @@ impl Hub {
             ui.horizontal(|ui| {
                 let button_w = ui.painter().layout_no_wrap("Add word".into(), semi(13.5), p.bg).size().x + 28.0;
                 let w = ((ui.available_width() - button_w - ui.spacing().item_spacing.x * 2.0) / 2.0).max(100.0);
-                let r1 = field(ui, &mut self.new_word, "Word or phrase, e.g. Kubernetes", w);
-                let r2 = field(ui, &mut self.new_replacement, "Write instead (optional)", w);
+                let r1 = field(ui, &mut self.new_word, "Word or phrase, e.g. Kubernetes", w, WORD_FIELD);
+                let r2 = field(ui, &mut self.new_replacement, "Write instead (optional)", w, "dict-replacement");
                 let enter = (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if primary(ui, &p, "Add word", !self.new_word.trim().is_empty()) || (enter && !self.new_word.trim().is_empty()) {
                     add = true;
@@ -1326,7 +1660,25 @@ impl Hub {
         }
         ui.add_space(16.0);
         if self.words.words.is_empty() {
-            ui.label(RichText::new("No words yet. Add the names Whisper keeps getting wrong.").color(p.muted));
+            let draw = |painter: &egui::Painter, c: egui::Pos2| {
+                let wrong = painter.layout_no_wrap("kubernetes".into(), body(15.0), p.muted);
+                let right = painter.layout_no_wrap("Kubernetes".into(), semi(15.0), p.ink);
+                let total = wrong.size().x + 10.0 + 22.0 + 10.0 + right.size().x;
+                let mut x = c.x - total / 2.0;
+                let y = c.y - wrong.size().y / 2.0;
+                let ww = wrong.size().x;
+                painter.galley(pos2(x, y), wrong, p.muted);
+                painter.line_segment([pos2(x, c.y + 1.0), pos2(x + ww, c.y + 1.0)], Stroke::new(1.0, p.muted));
+                x += ww + 10.0;
+                let st = Stroke::new(1.5, p.muted);
+                painter.line_segment([pos2(x, c.y), pos2(x + 20.0, c.y)], st);
+                painter.line(vec![pos2(x + 16.0, c.y - 4.0), pos2(x + 20.0, c.y), pos2(x + 16.0, c.y + 4.0)], st);
+                x += 32.0;
+                painter.galley(pos2(x, c.y - right.size().y / 2.0), right, p.ink);
+            };
+            if empty_state(ui, &p, draw, 24.0, "Teach it a word", "Names, brands or slang it gets wrong. Add the word once and it is spelled right from then on.", "Add a word") {
+                self.focus_next = Some(egui::Id::NULL.with(WORD_FIELD));
+            }
         }
         let mut remove = None;
         ui.scope(|ui| {
@@ -1395,7 +1747,7 @@ impl Hub {
             let trigger_w = if wide { 240.0 } else { ((avail - gap) * 0.4).max(110.0) };
             let snippet_w = if wide { avail - trigger_w - button_w - gap * 2.0 } else { avail - trigger_w - gap };
             ui.horizontal_top(|ui| {
-                field(ui, &mut self.new_trigger, "When I say…  e.g. o meu email", trigger_w);
+                field(ui, &mut self.new_trigger, "When I say…  e.g. o meu email", trigger_w, TRIGGER_FIELD);
                 ui.add(
                     TextEdit::multiline(&mut self.new_snippet)
                         .hint_text("…type this")
@@ -1424,7 +1776,23 @@ impl Hub {
         }
         ui.add_space(16.0);
         if self.words.snippets.is_empty() {
-            ui.label(RichText::new("No snippets yet.").color(p.muted));
+            let draw = |painter: &egui::Painter, c: egui::Pos2| {
+                let said = painter.layout_no_wrap("\u{201C}sign off\u{201D}".into(), body(15.0), p.muted);
+                let typed = painter.layout_no_wrap("Best regards,".into(), semi(15.0), p.ink);
+                let total = said.size().x + 42.0 + typed.size().x;
+                let mut x = c.x - total / 2.0;
+                let sw = said.size().x;
+                painter.galley(pos2(x, c.y - said.size().y / 2.0), said, p.muted);
+                x += sw + 10.0;
+                let st = Stroke::new(1.5, p.muted);
+                painter.line_segment([pos2(x, c.y), pos2(x + 20.0, c.y)], st);
+                painter.line(vec![pos2(x + 16.0, c.y - 4.0), pos2(x + 20.0, c.y), pos2(x + 16.0, c.y + 4.0)], st);
+                x += 32.0;
+                painter.galley(pos2(x, c.y - typed.size().y / 2.0), typed, p.ink);
+            };
+            if empty_state(ui, &p, draw, 24.0, "Say less, type more", "Pick a short phrase to say and the text it should type: an address, a sign-off, a link.", "Add a snippet") {
+                self.focus_next = Some(egui::Id::NULL.with(TRIGGER_FIELD));
+            }
         }
         let mut remove = None;
         ui.scope(|ui| {
@@ -1604,6 +1972,7 @@ impl Hub {
             group(ui, &p, "About", |ui| {
                 let running = self.job_running();
                 let mut check = false;
+                let mut log = false;
                 let line = format!("Version {}. Checks for new versions while it runs; nothing is installed until you say so.", update::current());
                 setting_row(ui, &p, true, "Updates", &line, |ui| {
                     if let Some(job) = running {
@@ -1612,9 +1981,14 @@ impl Hub {
                     } else {
                         check = text_button(ui, &p, "Check now", p.ink);
                     }
+                    log = text_button(ui, &p, "What's new", p.ink);
                 });
                 if check {
                     self.check_for_updates();
+                }
+                if log {
+                    self.whats_new = true;
+                    self.page_at = Instant::now();
                 }
                 let mut site = false;
                 setting_row(ui, &p, false, "Source code", "Free and open source under the MIT license.", |ui| {
@@ -1629,6 +2003,198 @@ impl Hub {
                 self.save_settings();
             }
         });
+    }
+}
+
+impl Hub {
+    /// The update log: every version from CHANGELOG.md, newest first, with a newer
+    /// release (when the update check found one) on top. Esc or Back returns to Settings.
+    fn whats_new_page(&mut self, ui: &mut egui::Ui) {
+        let p = self.p;
+        if link(ui, "\u{2190} Settings", p.muted, 13.0).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.whats_new = false;
+            self.page_at = Instant::now();
+        }
+        ui.add_space(6.0);
+        page_title(ui, &p, "What's new", "What changed in each version of Sussurro.");
+        let tag = |ui: &mut egui::Ui, text: &str, filled: bool| {
+            let g = ui.painter().layout_no_wrap(text.to_string(), semi(11.5), if filled { p.bg } else { p.ink });
+            let (rect, _) = ui.allocate_exact_size(g.size() + vec2(16.0, 6.0), Sense::hover());
+            if filled {
+                ui.painter().rect_filled(rect, CornerRadius::same(10), p.ink);
+            } else {
+                ui.painter().rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+            }
+            ui.painter().galley(rect.center() - g.size() / 2.0, g, if filled { p.bg } else { p.ink });
+        };
+        let bullet = |ui: &mut egui::Ui, text: &str| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_sized(vec2(16.0, 18.0), egui::Label::new(RichText::new("\u{2022}").font(body(14.0)).color(p.muted)));
+                ui.add(egui::Label::new(RichText::new(text).font(body(14.0)).color(p.ink)).wrap());
+            });
+        };
+        if let Some(a) = self.update.clone() {
+            let running = self.job_running();
+            let progress = self.job.lock().unwrap().progress;
+            let mut go = false;
+            card(ui, &p, Margin::same(20), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Version {}", a.version)).font(semi(16.0)).color(p.ink));
+                    tag(ui, "Available", true);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| match running {
+                        Some("updating") => {
+                            ui.label(RichText::new(format!("Downloading… {:.0}%", progress * 100.0)).font(body(13.0)).color(p.muted));
+                        }
+                        Some(_) => {
+                            ui.label(RichText::new("Checking…").font(body(13.0)).color(p.muted));
+                        }
+                        None => go = primary(ui, &p, "Update now", true),
+                    });
+                });
+                ui.add_space(8.0);
+                for line in a.notes.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                    match line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+                        Some(b) => bullet(ui, &b.replace('`', "")),
+                        None => {
+                            ui.add(egui::Label::new(RichText::new(line.replace('`', "")).font(body(14.0)).color(p.muted)).wrap());
+                        }
+                    }
+                }
+                if let Some(e) = &self.update_error {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(format!("The last try didn't install: {e}")).font(body(13.0)).color(p.live)).wrap());
+                }
+            });
+            if go {
+                self.start_update();
+            }
+            ui.add_space(14.0);
+        }
+        let current = update::current();
+        for rel in &self.releases {
+            card(ui, &p, Margin { left: 20, right: 20, top: 18, bottom: 14 }, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Version {}", rel.version)).font(semi(16.0)).color(p.ink));
+                    if !rel.date.is_empty() {
+                        ui.label(RichText::new(&rel.date).font(body(13.0)).color(p.muted));
+                    }
+                    if rel.version == current {
+                        tag(ui, "Installed", false);
+                    }
+                });
+                for line in &rel.intro {
+                    ui.add(egui::Label::new(RichText::new(line).font(body(14.0)).color(p.muted)).wrap());
+                }
+                for (kind, items) in &rel.sections {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(kind).font(semi(12.0)).color(p.muted));
+                    ui.add_space(2.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for b in items {
+                        bullet(ui, b);
+                    }
+                }
+            });
+            ui.add_space(14.0);
+        }
+    }
+}
+
+/// The changelog, built into the program.
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
+
+/// One version in CHANGELOG.md.
+#[derive(Debug, Clone, PartialEq)]
+struct Release {
+    version: String,
+    date: String,
+    /// Plain lines under the version heading, before its first section.
+    intro: Vec<String>,
+    /// ("Added" | "Changed" | "Fixed" | …, bullets).
+    sections: Vec<(String, Vec<String>)>,
+}
+
+/// Reads a Keep a Changelog file: `## [x.y.z] - date` headings, `### Added` style
+/// sections and `- ` bullets (indented lines continue a bullet). Skips [Unreleased],
+/// empty versions and the link definitions at the bottom. Backticks are dropped.
+fn parse_changelog(text: &str) -> Vec<Release> {
+    let mut out: Vec<Release> = Vec::new();
+    let mut skipping = true;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        if let Some(head) = trimmed.strip_prefix("## ") {
+            let head = head.trim();
+            let (name, date) = match head.split_once(" - ") {
+                Some((n, d)) => (n.trim(), d.trim()),
+                None => (head, ""),
+            };
+            let version = name.trim_start_matches('[').trim_end_matches(']').trim().to_string();
+            skipping = version.eq_ignore_ascii_case("unreleased") || version.is_empty();
+            if !skipping {
+                out.push(Release { version, date: date.to_string(), intro: Vec::new(), sections: Vec::new() });
+            }
+            continue;
+        }
+        if skipping || trimmed.is_empty() {
+            continue;
+        }
+        // Link definitions: "[1.0.2]: https://…".
+        if trimmed.starts_with('[') && trimmed.contains("]: ") {
+            continue;
+        }
+        let Some(rel) = out.last_mut() else { continue };
+        let clean = trimmed.replace('`', "");
+        if let Some(kind) = trimmed.strip_prefix("### ") {
+            rel.sections.push((kind.trim().to_string(), Vec::new()));
+        } else if let Some(b) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let b = b.trim().replace('`', "");
+            match rel.sections.last_mut() {
+                Some((_, items)) => items.push(b),
+                None => rel.intro.push(b),
+            }
+        } else if line.starts_with(char::is_whitespace) && rel.sections.last().is_some_and(|(_, i)| !i.is_empty()) {
+            // A bullet that goes on over more lines.
+            if let Some(last) = rel.sections.last_mut().and_then(|(_, i)| i.last_mut()) {
+                last.push(' ');
+                last.push_str(&clean);
+            }
+        } else if trimmed.starts_with('#') {
+            continue;
+        } else {
+            rel.intro.push(clean);
+        }
+    }
+    out.retain(|r| !r.intro.is_empty() || r.sections.iter().any(|(_, i)| !i.is_empty()));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changelog_parses() {
+        let text = "# Changelog\n\nIntro text.\n\n## [Unreleased]\n\n### Added\n\n- Not yet\n\n## [1.1.0] - 2026-12-20\n\n### Added\n\n- A `new` thing\n  that wraps\n- Another\n\n### Fixed\n\n- A bug\n\n## [1.0.0] - 2026-12-15\n\nFirst public release.\n\n### Added\n\n- Everything\n\n[Unreleased]: https://example.com/compare\n[1.0.0]: https://example.com/tag\n";
+        let r = parse_changelog(text);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].version, "1.1.0");
+        assert_eq!(r[0].date, "2026-12-20");
+        assert_eq!(r[0].sections.len(), 2);
+        assert_eq!(r[0].sections[0], ("Added".to_string(), vec!["A new thing that wraps".to_string(), "Another".to_string()]));
+        assert_eq!(r[0].sections[1].1, vec!["A bug".to_string()]);
+        assert_eq!(r[1].version, "1.0.0");
+        assert_eq!(r[1].intro, vec!["First public release.".to_string()]);
+        assert!(r.iter().all(|x| x.sections.iter().flat_map(|s| &s.1).all(|b| !b.contains("https://"))));
+    }
+
+    #[test]
+    fn real_changelog_parses() {
+        let r = parse_changelog(CHANGELOG);
+        assert!(r.len() >= 3);
+        assert!(r.iter().all(|x| !x.version.eq_ignore_ascii_case("unreleased")));
+        assert!(r.iter().any(|x| x.version == "1.0.0"));
     }
 }
 
@@ -1651,11 +2217,20 @@ impl Hub {
         let Some(shot) = self.shot.as_mut() else { return };
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
         ctx.request_repaint();
-        let Some(&page) = shot.queue.first() else {
+        let Some(item) = shot.queue.first().cloned() else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         };
-        self.page = page;
+        if shot.frames == 0 {
+            self.page = item.page;
+            self.page_at = Instant::now() - Duration::from_secs(1);
+            self.welcome = item.welcome;
+            self.whats_new = item.whats_new;
+            if item.welcome == Some(2) {
+                self.welcome_base = self.history.len();
+            }
+        }
+        let shot = self.shot.as_mut().unwrap();
         shot.frames += 1;
         if shot.frames == 12 && !shot.requested {
             shot.requested = true;
@@ -1667,7 +2242,7 @@ impl Hub {
         let got = shot.image.lock().unwrap().take();
         if let Some(img) = got {
             let theme = if self.dark { "dark" } else { "light" };
-            let path = shot.dir.join(format!("{}-{}.png", page.label().to_lowercase(), theme));
+            let path = shot.dir.join(format!("{}-{}.png", item.name, theme));
             let [w, h] = img.resolution();
             let mut rgba = Vec::with_capacity(w * h * 4);
             for c in img.pixels() {
@@ -1686,34 +2261,425 @@ impl Hub {
             shot.requested = false;
         }
     }
+
+    /// The picture being taken shows Home while you talk.
+    fn shot_listening(&self) -> bool {
+        self.shot.as_ref().and_then(|s| s.queue.first()).is_some_and(|i| i.listening)
+    }
+
+    /// Feeds the voice card: one new bar every 60 ms from the live level while
+    /// listening; otherwise the bars ease back to their resting shape. Returns
+    /// whether they're still moving.
+    fn tick_wave(&mut self) -> bool {
+        let listening = self.phase == "listening";
+        if self.shot_listening() {
+            for (i, v) in self.wave.iter_mut().enumerate() {
+                *v = 0.2 + 0.7 * ((i as f32 * 1.7).sin() * (i as f32 * 0.37).cos()).abs();
+            }
+        } else if listening {
+            if self.wave_at.elapsed() >= Duration::from_millis(60) {
+                self.wave_at = Instant::now();
+                self.wave.pop_front();
+                self.wave.push_back(self.live_level);
+            }
+        } else if self.wave.iter().any(|v| *v != 0.0) {
+            self.wave.iter_mut().for_each(|v| *v = 0.0);
+        }
+        let rest = rest_wave();
+        let snap = self.shot.is_some();
+        let mut moving = false;
+        for i in 0..WAVE_N {
+            let goal = if listening { 0.07 + 0.93 * self.wave[i] } else { rest[i] };
+            let d = goal - self.wave_shown[i];
+            if snap || d.abs() < 0.003 {
+                self.wave_shown[i] = goal;
+            } else {
+                self.wave_shown[i] += d * 0.35;
+                moving = true;
+            }
+        }
+        moving
+    }
+
+    /// The microphone step of the first run: a meter on every microphone, so the
+    /// one that hears you shows it. Closed on every other screen.
+    fn tick_welcome_meters(&mut self) {
+        if self.welcome != Some(1) || self.shot.is_some() {
+            self.welcome_list = None;
+            self.welcome_meters.clear();
+            return;
+        }
+        let list = self.welcome_list.get_or_insert_with(|| BackgroundMeter::spawn(None));
+        if let Some(names) = list.info().names {
+            for n in names.into_iter().take(5) {
+                if !self.welcome_meters.iter().any(|(m, _)| *m == n) {
+                    let meter = BackgroundMeter::spawn_level_only(Some(n.clone()));
+                    self.welcome_meters.push((n, meter));
+                }
+            }
+        }
+    }
+
+    fn finish_welcome(&mut self) {
+        self.settings.welcomed = true;
+        self.save_settings_quietly();
+        self.welcome = None;
+        self.welcome_list = None;
+        self.welcome_meters.clear();
+        self.page = Page::Home;
+        self.page_at = Instant::now();
+    }
+
+    /// The three first-run screens, in the middle of the window.
+    fn welcome_screen(&mut self, ui: &mut egui::Ui, step: u8, full: egui::Rect) {
+        let p = self.p;
+        let size = vec2((full.width() - 80.0).min(520.0), (full.height() - CAPTION_H * 2.0).clamp(300.0, 440.0));
+        let panel = egui::Rect::from_center_size(full.center(), size);
+        let k = settle(self.page_at);
+        if k < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        let footer_h = 44.0;
+        let body_rect = egui::Rect::from_min_max(panel.min + vec2(0.0, 8.0 * (1.0 - k)), pos2(panel.right(), panel.bottom() - footer_h - 12.0));
+        let mut next = false;
+        let mut skip = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)), |ui| {
+            ui.multiply_opacity(k);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            match step {
+                0 => {
+                    let ppp = ui.ctx().pixels_per_point();
+                    if self.big_logo.as_ref().map(|l| l.1) != Some(ppp) {
+                        self.big_logo = load_logo(ui.ctx(), (64.0 * ppp).round() as usize).map(|t| (t, ppp));
+                    }
+                    if let Some((logo, _)) = &self.big_logo {
+                        ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(64.0, 64.0)));
+                    }
+                    ui.add_space(22.0);
+                    ui.label(RichText::new("Talk anywhere.\nIt types for you.").font(bold(32.0)).color(p.ink).line_height(Some(36.0)));
+                    ui.add_space(16.0);
+                    let keys = if self.talk_keys().len() > 1 { "Hold two keys" } else { "Hold one key" };
+                    let line = format!("{keys}, say what you want to write, let go. Everything stays on this PC.");
+                    ui.add(egui::Label::new(RichText::new(line).font(body(15.0)).color(p.muted)).wrap());
+                }
+                1 => {
+                    ui.label(RichText::new("Which microphone?").font(bold(26.0)).color(p.ink));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Say something: the bars move on the one that hears you.").font(body(14.0)).color(p.muted));
+                    ui.add_space(18.0);
+                    self.welcome_mics(ui);
+                }
+                _ => {
+                    ui.label(RichText::new("Try it once").font(bold(26.0)).color(p.ink));
+                    ui.add_space(14.0);
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                    key_sentence(ui.painter(), &p, "Hold", self.talk_keys(), "and say anything.", pos2(row.left(), row.center().y), false);
+                    ui.add_space(16.0);
+                    let said = (self.history.len() > self.welcome_base).then(|| self.history.last().map(|e| e.text.clone())).flatten();
+                    card(ui, &p, Margin::same(14), |ui| {
+                        ui.set_min_height(44.0);
+                        match &said {
+                            Some(t) => ui.add(egui::Label::new(RichText::new(t).font(body(16.0)).color(p.ink)).wrap()),
+                            None => ui.label(RichText::new("Your words will show up here.").font(body(16.0)).color(p.muted)),
+                        };
+                    });
+                    ui.add_space(14.0);
+                    let (line, color) = if said.is_some() {
+                        ("It works. You are set up.".to_string(), p.ink)
+                    } else if !self.engine_running {
+                        ("Sussurro isn't running. Open it from the Start menu, then try again.".to_string(), p.muted)
+                    } else if !self.settings.keep_history {
+                        ("History is off, so your words won't show here. They still go where your cursor is.".to_string(), p.muted)
+                    } else {
+                        (String::new(), p.muted)
+                    };
+                    if !line.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(line).font(body(14.0)).color(color)).wrap());
+                    }
+                }
+            }
+        });
+        // Footer: where you are, Skip, and the next step.
+        let foot = egui::Rect::from_min_max(pos2(panel.left(), panel.bottom() - footer_h), panel.max);
+        let mut x = foot.left();
+        for i in 0..3u8 {
+            let w = ui.ctx().animate_value_with_time(egui::Id::NULL.with(("welcome-dot", i)), if i == step { 18.0 } else { 6.0 }, MOTION);
+            let r = egui::Rect::from_min_size(pos2(x, foot.center().y - 3.0), vec2(w, 6.0));
+            ui.painter().rect_filled(r, CornerRadius::same(3), if i == step { p.ink } else { p.line });
+            x += w + 6.0;
+        }
+        let label = ["Get started", "Next", "Done"][step.min(2) as usize];
+        let g = ui.painter().layout_no_wrap(label.to_string(), semi(14.0), p.pill_ink);
+        let b = egui::Rect::from_min_size(pos2(foot.right() - g.size().x - 40.0, foot.center().y - 20.0), vec2(g.size().x + 40.0, 40.0));
+        let resp = ui.interact(b, egui::Id::NULL.with("welcome-next"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let t = hover_fade(ui, resp.id, resp.hovered());
+        ui.painter().rect_filled(b, CornerRadius::same(10), lerp_color(p.pill, p.pill.gamma_multiply(0.85), t));
+        ui.painter().galley(b.center() - g.size() / 2.0, g, p.pill_ink);
+        focus_ring(ui, &resp, b, 12, p.ink);
+        next |= resp.clicked();
+        if step < 2 {
+            let s = ui.painter().layout_no_wrap("Skip".into(), body(14.0), p.muted);
+            let r = egui::Rect::from_min_size(pos2(b.left() - 16.0 - s.size().x - 16.0, foot.center().y - 16.0), vec2(s.size().x + 16.0, 32.0));
+            let resp = ui.interact(r, egui::Id::NULL.with("welcome-skip"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let t = hover_fade(ui, resp.id, resp.hovered());
+            ui.painter().rect_filled(r, CornerRadius::same(8), p.hover.gamma_multiply(t));
+            ui.painter().galley(r.center() - s.size() / 2.0, s, p.muted);
+            focus_ring(ui, &resp, r, 10, p.ink);
+            skip |= resp.clicked();
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.ctx().memory(|m| m.focused().is_some()) {
+            next = true;
+        }
+        if skip || (next && step >= 2) {
+            self.finish_welcome();
+        } else if next {
+            self.welcome = Some(step + 1);
+            self.page_at = Instant::now();
+            if step + 1 == 2 {
+                self.welcome_base = self.history.len();
+            }
+        }
+    }
+
+    /// The microphone list on the first run: click one to use it.
+    fn welcome_mics(&mut self, ui: &mut egui::Ui) {
+        let p = self.p;
+        let fake = self.shot.is_some();
+        let mut rows: Vec<(Option<String>, f32)> = if fake {
+            vec![(Some("Headset microphone".into()), 0.7), (Some("Webcam microphone".into()), 0.05)]
+        } else {
+            self.welcome_meters.iter().map(|(n, m)| (Some(n.clone()), m.level())).collect()
+        };
+        let default_level = if fake { 0.0 } else { self.welcome_list.as_ref().map(BackgroundMeter::level).unwrap_or(0.0) };
+        rows.push((None, default_level));
+        let mut pick = None;
+        for (name, level) in &rows {
+            let on = self.settings.mic == *name;
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let t = hover_fade(ui, resp.id, resp.hovered() && !on);
+            let fill = lerp_color(p.card, p.hover, t * 0.6);
+            ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, if on { p.ink } else { p.line }), egui::StrokeKind::Inside);
+            mic_icon(ui.painter(), pos2(rect.left() + 14.0 + 8.0, rect.center().y), if on { p.ink } else { p.muted });
+            let label = name.clone().unwrap_or_else(|| "Windows default".into());
+            let bars_w = 8.0 * 5.0;
+            let g = ui.painter().layout(label, body(14.0), p.ink, rect.width() - 14.0 - 16.0 - 12.0 - bars_w - 28.0);
+            let g = if g.rows.len() > 1 { ui.painter().layout_no_wrap(truncate_chars(&g.text().replace('\n', " "), 48), body(14.0), p.ink) } else { g };
+            ui.painter().galley(pos2(rect.left() + 42.0, rect.center().y - g.size().y / 2.0), g, p.ink);
+            // Eight small bars that follow this microphone's level.
+            const SHAPE: [f32; 8] = [4.0, 8.0, 12.0, 9.0, 6.0, 11.0, 7.0, 5.0];
+            let lit = level.clamp(0.0, 1.0);
+            for (i, h) in SHAPE.iter().enumerate() {
+                let bh = (h * lit.powf(0.7) * 1.3).max(3.0).min(14.0);
+                let x = rect.right() - 14.0 - (8 - i) as f32 * 5.0;
+                let r = egui::Rect::from_min_size(pos2(x, rect.center().y - bh / 2.0), vec2(3.0, bh));
+                ui.painter().rect_filled(r, CornerRadius::same(1), if lit > 0.04 { p.ink } else { p.line });
+            }
+            focus_ring(ui, &resp, rect, 12, p.ink);
+            if resp.clicked() && !on {
+                pick = Some(name.clone());
+            }
+            ui.add_space(8.0);
+        }
+        if rows.len() == 1 && !fake && self.welcome_list.as_ref().is_some_and(|m| m.info().names.is_none()) {
+            ui.label(RichText::new("Looking for microphones…").font(body(13.0)).color(p.muted));
+        }
+        if let Some(m) = pick {
+            self.settings.mic = m;
+            self.save_settings_quietly();
+        }
+    }
+
+    /// The sidebar: logo (drag it to move the window), the status pill, the pages.
+    fn sidebar(&mut self, ui: &mut egui::Ui, pill_phase: &str, t: f32) {
+        let p = self.p;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click_and_drag());
+        self.drag_window(ui, &resp);
+        let ppp = ui.ctx().pixels_per_point();
+        if self.logo.as_ref().map(|l| l.1) != Some(ppp) {
+            self.logo = load_logo(ui.ctx(), (26.0 * ppp).round() as usize).map(|t| (t, ppp));
+        }
+        if let Some((logo, _)) = &self.logo {
+            let r = egui::Rect::from_min_size(pos2(row.left() + 6.0, row.center().y - 13.0), vec2(26.0, 26.0));
+            egui::Image::new(logo).paint_at(ui, r);
+        }
+        let g = ui.painter().layout_no_wrap("Sussurro".into(), semi(16.0), p.ink);
+        ui.painter().galley(pos2(row.left() + 6.0 + 26.0 + 10.0, row.center().y - g.size().y / 2.0), g, p.ink);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            pill(ui, &p, pill_phase, &self.status, &self.bars, t);
+        });
+        ui.add_space(8.0);
+        for page in Page::ALL {
+            let on = self.page == page;
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let h = hover_fade(ui, resp.id, resp.hovered() && !on);
+            let fill = if on { SELECTED } else { SELECTED.gamma_multiply(0.65 * h) };
+            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+            if on {
+                // The Windows 11 marker: a short rounded bar at the left edge.
+                let m = egui::Rect::from_min_size(pos2(rect.left(), rect.center().y - 8.0), vec2(3.0, 16.0));
+                ui.painter().rect_filled(m, CornerRadius::same(2), p.ink);
+            }
+            if resp.has_focus() {
+                ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, p.ink), egui::StrokeKind::Middle);
+            }
+            let color = if on { p.ink } else { p.muted };
+            nav_icon(ui.painter(), page, pos2(rect.left() + 12.0 + 9.0, rect.center().y), color);
+            let galley = ui.painter().layout_no_wrap(page.label().to_string(), if on { semi(14.0) } else { body(14.0) }, color);
+            ui.painter().galley(pos2(rect.left() + 12.0 + 18.0 + 12.0, rect.center().y - galley.size().y / 2.0), galley, color);
+            if resp.clicked() {
+                self.go(page);
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Version {}", update::current())).font(body(12.0)).color(p.muted));
+            });
+            if !self.engine_running {
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new("The engine isn't running. Open Sussurro from the Start menu.").font(body(12.5)).color(p.muted)).wrap());
+                });
+            }
+        });
+    }
+
+    /// Dragging a title area moves the window; double-clicking it maximises or restores.
+    fn drag_window(&self, ui: &egui::Ui, resp: &egui::Response) {
+        if resp.double_clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!self.maximized));
+        } else if resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    /// With no Windows frame, the window resizes from a thin band along its edges
+    /// (wider at the corners): the cursor changes there and pressing starts the resize.
+    fn resize_edges(&self, ctx: &egui::Context) {
+        use egui::viewport::ResizeDirection as D;
+        if self.maximized || self.shot.is_some() {
+            return;
+        }
+        let r = ctx.content_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        let (edge, corner) = (5.0, 14.0);
+        let near = |d: f32, w: f32| d >= 0.0 && d < w;
+        let (l, rt, t, b) = (pos.x - r.left(), r.right() - pos.x, pos.y - r.top(), r.bottom() - pos.y);
+        let dir = if (near(l, corner) && near(t, edge)) || (near(l, edge) && near(t, corner)) {
+            D::NorthWest
+        } else if (near(rt, corner) && near(t, edge)) || (near(rt, edge) && near(t, corner)) {
+            D::NorthEast
+        } else if (near(l, corner) && near(b, edge)) || (near(l, edge) && near(b, corner)) {
+            D::SouthWest
+        } else if (near(rt, corner) && near(b, edge)) || (near(rt, edge) && near(b, corner)) {
+            D::SouthEast
+        } else if near(l, edge) {
+            D::West
+        } else if near(rt, edge) {
+            D::East
+        } else if near(t, edge) {
+            D::North
+        } else if near(b, edge) {
+            D::South
+        } else {
+            return;
+        };
+        ctx.set_cursor_icon(match dir {
+            D::North => egui::CursorIcon::ResizeNorth,
+            D::South => egui::CursorIcon::ResizeSouth,
+            D::East => egui::CursorIcon::ResizeEast,
+            D::West => egui::CursorIcon::ResizeWest,
+            D::NorthEast => egui::CursorIcon::ResizeNorthEast,
+            D::SouthEast => egui::CursorIcon::ResizeSouthEast,
+            D::NorthWest => egui::CursorIcon::ResizeNorthWest,
+            D::SouthWest => egui::CursorIcon::ResizeSouthWest,
+        });
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+        }
+    }
+}
+
+/// A microphone, 16 px, around `c` (the design's 24-unit drawing).
+fn mic_icon(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let k = 16.0 / 24.0;
+    let at = |x: f32, y: f32| c + vec2((x - 12.0) * k, (y - 12.0) * k);
+    let st = Stroke::new(1.3, color);
+    painter.rect_stroke(egui::Rect::from_min_max(at(9.0, 3.0), at(15.0, 14.0)), CornerRadius::same(2), st, egui::StrokeKind::Middle);
+    let arc: Vec<egui::Pos2> = (0..=12).map(|i| {
+        let a = std::f32::consts::PI * i as f32 / 12.0;
+        at(12.0 - 7.0 * a.cos(), 11.0 + 7.0 * a.sin())
+    }).collect();
+    painter.add(egui::Shape::line(arc, st));
+    painter.line_segment([at(12.0, 18.0), at(12.0, 21.0)], st);
+}
+
+fn truncate_chars(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
+    }
 }
 
 impl eframe::App for Hub {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // With Mica the window starts see-through; everything but the sidebar paints over it.
+        if self.mica { [0.0; 4] } else { self.p.bg.to_normalized_gamma_f32() }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drive_shots(&ctx);
-        let (focused, minimized) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().minimized.unwrap_or(false)));
+        let (focused, minimized, maximized) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().minimized.unwrap_or(false), i.viewport().maximized.unwrap_or(false)));
         // Back in the window: the startup switch may have been changed in Task Manager.
         if focused && !self.focused {
             self.autostart = config::autostart_enabled();
         }
         self.focused = focused;
+        self.maximized = maximized;
         self.background = self.shot.is_none() && (minimized || !focused);
         self.poll(&ctx, false);
+        if self.shot_listening() {
+            self.phase = "listening".into();
+        }
         self.poll_update();
         self.settle_job(&ctx);
-        self.shortcuts(&ctx);
-        if self.page != Page::Settings && self.meter.is_some() {
+        if self.welcome.is_none() {
+            self.shortcuts(&ctx);
+        }
+        if let Some(id) = self.focus_next.take() {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if (self.page != Page::Settings || self.welcome.is_some() || self.whats_new) && self.meter.is_some() {
             self.meter = None;
             self.meter_for = None;
         }
+        // The voice card listens only while you talk, with Home open and the window not minimized.
+        let want_live = self.shot.is_none() && self.welcome.is_none() && self.page == Page::Home && self.phase == "listening" && !minimized;
+        if want_live && self.live.is_none() {
+            self.live = Some(BackgroundMeter::spawn_level_only(self.settings.mic.clone()));
+        } else if !want_live && self.live.is_some() {
+            self.live = None;
+        }
+        self.tick_welcome_meters();
         let t = self.started.elapsed().as_secs_f32();
         // Mic level for the Settings meter: jumps up at once, falls back gently.
         let raw = self.meter.as_ref().map(BackgroundMeter::level).unwrap_or(0.0);
         self.mic_level = if raw > self.mic_level { raw } else { self.mic_level * 0.88 + raw * 0.12 };
-        // Bars: the mic level on Settings, a gentle wobble while you talk anywhere else.
+        let live_raw = self.live.as_ref().map(BackgroundMeter::level).unwrap_or(0.0);
+        self.live_level = if live_raw > self.live_level { live_raw } else { self.live_level * 0.8 + live_raw * 0.2 };
+        let wave_moving = self.tick_wave();
+        // Pill bars: your voice while you talk (the real level when Home is listening), the
+        // mic level on Settings.
         let target = if self.phase == "listening" {
-            0.55 + 0.35 * (t * 7.3).sin().abs()
+            if self.live.is_some() { 0.2 + 0.8 * self.live_level } else { 0.55 + 0.35 * (t * 7.3).sin().abs() }
         } else if self.page == Page::Settings {
             self.mic_level
         } else {
@@ -1728,73 +2694,70 @@ impl eframe::App for Hub {
         let p = self.p;
         let pill_phase = if self.page == Page::Settings && self.phase == "idle" && target > 0.3 { "listening".to_string() } else { self.phase.clone() };
 
-        egui::Panel::left("nav").exact_size(210.0).resizable(false).frame(Frame::new().fill(p.rail).inner_margin(Margin { left: 20, right: 16, top: 24, bottom: 20 })).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let ppp = ui.ctx().pixels_per_point();
-                if self.logo.as_ref().map(|l| l.1) != Some(ppp) {
-                    self.logo = load_logo(ui.ctx(), (28.0 * ppp).round() as usize).map(|t| (t, ppp));
-                }
-                if let Some((logo, _)) = &self.logo {
-                    ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(28.0, 28.0)));
-                }
-                ui.label(RichText::new("Sussurro").font(semi(19.0)).color(p.ink));
-            });
-            ui.add_space(18.0);
-            pill(ui, &p, &pill_phase, &self.status, &self.bars, t);
-            ui.add_space(30.0);
-            for page in Page::ALL {
-                let on = self.page == page;
-                let galley = ui.painter().layout_no_wrap(page.label().to_string(), if on { semi(14.5) } else { body(14.5) }, if on { p.ink } else { p.muted });
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if on {
-                    ui.painter().rect_filled(rect, CornerRadius::same(8), p.bg);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::same(8), p.hover);
-                }
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(rect.shrink(1.0), CornerRadius::same(8), Stroke::new(1.5, p.ink), egui::StrokeKind::Middle);
-                }
-                nav_icon(ui.painter(), page, pos2(rect.left() + 21.0, rect.center().y), if on { p.ink } else { p.muted });
-                ui.painter().galley(pos2(rect.left() + 40.0, rect.center().y - galley.size().y / 2.0), galley, p.ink);
-                if resp.clicked() {
-                    self.page = page;
-                    self.confirm_clear = false;
-                }
-            }
-            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                let hint = if self.engine_running { self.talk_hint() } else { "The engine isn't running. Open Sussurro from the Start menu.".into() };
-                ui.label(RichText::new(format!("Version {}", update::current())).font(body(12.0)).color(p.faint));
-                ui.add(egui::Label::new(RichText::new(hint).font(body(12.5)).color(p.muted)).wrap());
-            });
-        });
+        let full = ctx.content_rect();
+        let content_left = if let Some(step) = self.welcome {
+            ui.painter().rect_filled(full, CornerRadius::ZERO, p.bg);
+            self.welcome_screen(ui, step, full);
+            full.left()
+        } else {
+            // With Mica the rail is partly see-through so the backdrop shows; otherwise solid.
+            let rail = if self.mica { Color32::from_rgba_unmultiplied(p.rail.r(), p.rail.g(), p.rail.b(), if self.dark { 110 } else { 120 }) } else { p.rail };
+            egui::Panel::left("nav")
+                .exact_size(RAIL_W)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(rail).inner_margin(Margin { left: 14, right: 14, top: 18, bottom: 16 }))
+                .show(ui, |ui| self.sidebar(ui, &pill_phase, t));
+            let edge = full.left() + RAIL_W - 0.5;
+            ui.painter().line_segment([pos2(edge, full.top()), pos2(edge, full.bottom())], Stroke::new(1.0, p.line));
 
-        // The page area: everything right of the rail, content capped at a readable width.
-        let full = ui.ctx().content_rect();
-        let area = egui::Rect::from_min_max(pos2(full.left() + 210.0, full.top()), full.max);
-        ui.painter().rect_filled(area, CornerRadius::ZERO, p.bg);
-        // One scroll area for the whole page, so its bar sits on the window's right edge;
-        // the content inside stays a readable column (max 760 px). Each page keeps its own position.
-        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-            ui.set_clip_rect(area);
-            egui::ScrollArea::vertical().id_salt(self.page.label()).auto_shrink([false, false]).show(ui, |ui| {
-                let width = (area.width() - 88.0).clamp(200.0, 760.0);
-                Frame::new().inner_margin(Margin { left: 44, right: 44, top: 36, bottom: 32 }).show(ui, |ui| {
-                    ui.set_width(width);
-                    if let Some(a) = self.update.clone() {
-                        self.update_banner(ui, &a);
-                    }
-                    match self.page {
-                        Page::Home => self.home(ui),
-                        Page::History => self.history_page(ui),
-                        Page::Dictionary => self.dictionary(ui),
-                        Page::Snippets => self.snippets(ui),
-                        Page::Settings => self.settings_page(ui),
-                    }
+            // The page area: everything right of the rail, under the strip with the window buttons.
+            let area = egui::Rect::from_min_max(pos2(full.left() + RAIL_W, full.top()), full.max);
+            ui.painter().rect_filled(area, CornerRadius::ZERO, p.bg);
+            let page_rect = egui::Rect::from_min_max(pos2(area.left(), area.top() + CAPTION_H), area.max);
+            // One scroll area for the whole page, so its bar sits on the window's right edge;
+            // the content inside stays a readable column (max 760 px). Each page keeps its own position.
+            let k = settle(self.page_at);
+            if k < 1.0 {
+                ctx.request_repaint();
+            }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(page_rect), |ui| {
+                ui.set_clip_rect(page_rect);
+                egui::ScrollArea::vertical().id_salt(self.page.label()).auto_shrink([false, false]).show(ui, |ui| {
+                    let width = (page_rect.width() - 80.0).clamp(200.0, 760.0);
+                    // A new page fades in and slides up 8 px.
+                    ui.multiply_opacity(k);
+                    Frame::new().inner_margin(Margin { left: 40, right: 40, top: 4, bottom: 28 }).show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.add_space(8.0 * (1.0 - k));
+                        if let Some(a) = self.update.clone() {
+                            self.update_banner(ui, &a);
+                        }
+                        match self.page {
+                            Page::Home => self.home(ui),
+                            Page::History => self.history_page(ui),
+                            Page::Dictionary => self.dictionary(ui),
+                            Page::Snippets => self.snippets(ui),
+                            Page::Settings if self.whats_new => self.whats_new_page(ui),
+                            Page::Settings => self.settings_page(ui),
+                        }
+                    });
                 });
             });
-        });
+            area.left()
+        };
+
+        // The top strip: drag it to move the window, double-click to maximise; the
+        // window buttons sit at its right end.
+        let strip = egui::Rect::from_min_max(pos2(content_left, full.top()), pos2(full.right() - 46.0 * 3.0, full.top() + CAPTION_H));
+        let drag = ui.interact(strip, egui::Id::NULL.with("title-drag"), Sense::click_and_drag());
+        self.drag_window(ui, &drag);
+        match caption_buttons(ui, &p, full.right_top(), self.maximized) {
+            Some(Caption::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Some(Caption::Maximize) => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!self.maximized)),
+            Some(Caption::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
 
         // A short confirmation at the bottom right ("Saved", "Copied"). Errors stay
         // until dismissed with their x.
@@ -1838,7 +2801,14 @@ impl eframe::App for Hub {
 
         // Keep animating while something moves; otherwise check the engine a few times a
         // second. Minimized or in the background: at most once a second.
-        let moving = self.phase != "idle" || self.page == Page::Settings || self.notice.as_ref().is_some_and(|n| !n.error) || self.job_running().is_some();
+        self.resize_edges(&ctx);
+        let moving = self.phase != "idle"
+            || self.page == Page::Settings
+            || self.notice.as_ref().is_some_and(|n| !n.error)
+            || self.job_running().is_some()
+            || self.welcome == Some(1)
+            || self.live.is_some()
+            || wave_moving;
         let every = if self.background {
             Duration::from_secs(1)
         } else if moving {
@@ -1859,11 +2829,10 @@ impl Hub {
             (go, i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         });
         if let Some(n) = go {
-            self.page = Page::ALL[n];
-            self.confirm_clear = false;
+            self.go(Page::ALL[n]);
         }
         if find {
-            self.page = Page::History;
+            self.go(Page::History);
             ctx.memory_mut(|m| m.request_focus(egui::Id::NULL.with(SEARCH_ID)));
         }
     }
@@ -1941,7 +2910,8 @@ fn load_logo(ctx: &egui::Context, px: usize) -> Option<egui::TextureHandle> {
     Some(ctx.load_texture("logo", img, egui::TextureOptions::LINEAR))
 }
 
-/// Saves a picture of every page into `dir` without showing a window.
+/// Saves a picture of every page into `dir` without showing a window: each page,
+/// Home while listening, and (when nothing was dictated yet) the three first-run steps.
 pub fn shots(dir: &std::path::Path) -> i32 {
     let _ = std::fs::create_dir_all(dir);
     let dir = dir.to_path_buf();
@@ -1949,6 +2919,7 @@ pub fn shots(dir: &std::path::Path) -> i32 {
         viewport: egui::ViewportBuilder::default()
             .with_title("Sussurro shots")
             .with_inner_size([980.0, 660.0])
+            .with_decorations(false)
             .with_visible(false)
             .with_active(false)
             .with_taskbar(false),
@@ -1958,12 +2929,134 @@ pub fn shots(dir: &std::path::Path) -> i32 {
         "Sussurro shots",
         options,
         Box::new(move |cc| {
-            let mut h = Hub::new(cc);
-            h.shot = Some(Shot { dir, queue: Page::ALL.to_vec(), frames: 0, requested: false, image: Default::default() });
+            let mut h = Hub::new(cc, false);
+            let first_run = h.welcome.is_some();
+            let item = |name: &str, page: Page, welcome: Option<u8>, listening: bool| ShotItem { name: name.into(), page, welcome, listening, whats_new: false };
+            let mut queue: Vec<ShotItem> = Page::ALL.iter().map(|&pg| item(&pg.label().to_lowercase(), pg, None, false)).collect();
+            queue.push(item("home-listening", Page::Home, None, true));
+            queue.push(ShotItem { whats_new: true, ..item("whats-new", Page::Settings, None, false) });
+            if first_run {
+                for step in 0..3 {
+                    queue.push(item(&format!("welcome-{}", step + 1), Page::Home, Some(step), false));
+                }
+            }
+            h.shot = Some(Shot { dir, queue, frames: 0, requested: false, image: Default::default() });
             Ok(Box::new(h))
         }),
     );
     if r.is_ok() { 0 } else { 1 }
+}
+
+/// The window frame: no Windows title bar, rounded corners on Windows 11, a dark
+/// frame in dark mode, and the Mica backdrop behind the sidebar where it works.
+/// dwmapi is loaded at run time, so nothing here stops the window on older Windows.
+mod chrome {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMSBT_MAINWINDOW: u32 = 2;
+
+    #[repr(C)]
+    struct Margins {
+        left: i32,
+        right: i32,
+        top: i32,
+        bottom: i32,
+    }
+
+    type SetAttribute = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
+    type ExtendFrame = unsafe extern "system" fn(HWND, *const Margins) -> i32;
+
+    fn dwm(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
+        let lib: Vec<u16> = "dwmapi.dll".encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let m = LoadLibraryW(lib.as_ptr());
+            if m.is_null() {
+                return None;
+            }
+            GetProcAddress(m, name.as_ptr())
+        }
+    }
+
+    fn set_attribute(hwnd: usize, attr: u32, value: u32) -> bool {
+        let Some(f) = dwm(b"DwmSetWindowAttribute\0") else { return false };
+        unsafe {
+            let f: SetAttribute = std::mem::transmute(f);
+            f(hwnd as HWND, attr, &value as *const u32 as *const _, 4) == 0
+        }
+    }
+
+    /// The Windows build number (22621 = Windows 11 22H2, the first with Mica for apps).
+    pub fn windows_build() -> u32 {
+        use windows_sys::Win32::System::Registry::*;
+        let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion".encode_utf16().chain(Some(0)).collect();
+        let val: Vec<u16> = "CurrentBuildNumber".encode_utf16().chain(Some(0)).collect();
+        let mut buf = [0u16; 16];
+        let mut size = (buf.len() * 2) as u32;
+        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), val.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size) };
+        if r != 0 {
+            return 0;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..n]).trim().parse().unwrap_or(0)
+    }
+
+    /// Whether to ask for Mica: Windows 11 22H2 or later, unless SUSSURRO_NO_MICA is set.
+    pub fn mica_supported() -> bool {
+        std::env::var_os("SUSSURRO_NO_MICA").is_none() && windows_build() >= 22621
+    }
+
+    /// This process's main window: the top-level winit window on this thread.
+    pub fn own_window() -> usize {
+        unsafe extern "system" fn each(h: HWND, found: LPARAM) -> windows_sys::core::BOOL {
+            unsafe {
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+                if String::from_utf16_lossy(&buf[..n]) != "Window Class" || !GetWindow(h, GW_OWNER).is_null() {
+                    return 1;
+                }
+                *(found as *mut usize) = h as usize;
+                0
+            }
+        }
+        let mut found = 0usize;
+        unsafe { EnumThreadWindows(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Some(each), &mut found as *mut usize as LPARAM) };
+        found
+    }
+
+    pub fn set_dark(hwnd: usize, dark: bool) {
+        if hwnd != 0 {
+            set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
+        }
+    }
+
+    /// Rounded corners and the dark frame; with `mica`, the Mica backdrop. Returns
+    /// whether Mica was switched on (Windows accepted it).
+    pub fn style_window(hwnd: usize, dark: bool, mica: bool) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+        set_dark(hwnd, dark);
+        if !mica {
+            return false;
+        }
+        // The backdrop is drawn in the frame; extending the frame over the whole
+        // window lets it show wherever the window paints with transparency.
+        if let Some(f) = dwm(b"DwmExtendFrameIntoClientArea\0") {
+            let m = Margins { left: -1, right: -1, top: -1, bottom: -1 };
+            unsafe {
+                let f: ExtendFrame = std::mem::transmute(f);
+                f(hwnd as HWND, &m);
+            }
+        }
+        set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
+    }
 }
 
 /// The open Sussurro window of another process: a top-level window titled
@@ -2035,19 +3128,33 @@ pub fn run() -> i32 {
             return 0;
         }
     }
-    let options = eframe::NativeOptions {
+    // Mica needs a see-through window, and wgpu only gives one on Windows through
+    // DX12 drawing into a DirectComposition visual. If that can't start, open the
+    // window the usual way with a solid sidebar.
+    let mica = chrome::mica_supported();
+    if mica && open_window(true) {
+        return 0;
+    }
+    if open_window(false) { 0 } else { 1 }
+}
+
+fn open_window(mica: bool) -> bool {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(config::WINDOW_TITLE)
             .with_inner_size([980.0, 660.0])
             .with_min_inner_size([760.0, 500.0])
+            .with_decorations(false)
+            .with_transparent(mica)
             .with_icon(Arc::new(window_icon())),
         ..Default::default()
     };
-    match eframe::run_native(config::WINDOW_TITLE, options, Box::new(|cc| Ok(Box::new(Hub::new(cc))))) {
-        Ok(()) => 0,
-        Err(_) => 1,
+    if mica {
+        use eframe::{egui_wgpu, wgpu};
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = wgpu::Backends::DX12;
+        setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
     }
+    eframe::run_native(config::WINDOW_TITLE, options, Box::new(move |cc| Ok(Box::new(Hub::new(cc, mica))))).is_ok()
 }
-
-#[allow(dead_code)]
-fn _unused(_: Vec2) {}

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
+### Added
+
+- A welcome for new users: three quick screens to pick your microphone and try a first dictation.
+- "What's new" in Settings, next to "Check now": every version's changes, and the newest release with an "Update now" button when one is out.
+- Home shows your voice live: the card reads "Listening" and its bars move with your microphone while you talk.
+- A new tray menu: rounded, with your last dictation (click to copy), the language and how text is inserted, all in one place.
+- Empty History, Dictionary and Snippets pages now say what to do, with a button to start.
+
+### Changed
+
+- The window has its own title bar: the sidebar runs to the top and the minimise, maximise and close buttons sit in the app's colours.
+- On Windows 11 the sidebar lets a soft tint of your wallpaper through.
+- The open page is marked Windows 11 style, titles and numbers are bolder, and secondary text is easier to read.
+- Pages, switches, numbers and hover states move smoothly instead of snapping.
+
 ## [1.0.2] - 2026-12-15
 
 ### Fixed
@@ -66,7 +83,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.2...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/DiogoSalvador09/sussurro/releases/tag/v1.0.0

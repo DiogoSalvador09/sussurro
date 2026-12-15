@@ -279,15 +279,26 @@ pub struct MeterInfo {
 
 impl BackgroundMeter {
     pub fn spawn(mic: Option<String>) -> BackgroundMeter {
+        BackgroundMeter::start(mic, true)
+    }
+
+    /// Only the level, without listing the microphones first (opens sooner).
+    pub fn spawn_level_only(mic: Option<String>) -> BackgroundMeter {
+        BackgroundMeter::start(mic, false)
+    }
+
+    fn start(mic: Option<String>, list: bool) -> BackgroundMeter {
         use std::sync::atomic::AtomicBool;
         let level = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(MeterInfo::default()));
         let (l, st, sh) = (level.clone(), stop.clone(), shared.clone());
         let _ = std::thread::Builder::new().name("sussurro-meter".into()).spawn(move || {
-            let names = input_names();
-            if let Ok(mut i) = sh.lock() {
-                i.names = Some(names);
+            if list {
+                let names = input_names();
+                if let Ok(mut i) = sh.lock() {
+                    i.names = Some(names);
+                }
             }
             if st.load(Ordering::Relaxed) {
                 return;
@@ -306,7 +317,7 @@ impl BackgroundMeter {
                     l.store(m.level().to_bits(), Ordering::Relaxed);
                 }
                 ticks += 1;
-                if ticks % 100 == 0 {
+                if list && ticks % 100 == 0 {
                     let names = input_names();
                     if let Ok(mut i) = sh.lock() {
                         i.names = Some(names);

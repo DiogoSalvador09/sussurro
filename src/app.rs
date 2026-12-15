@@ -9,6 +9,7 @@ use crate::hotkey::{self, Action, Mode};
 use crate::paste;
 use crate::render::{self, BARS, PillFrame, PillState};
 use crate::stt::{self, Backend, Engine};
+use crate::traymenu;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU32;
@@ -543,6 +544,8 @@ struct App {
     /// Balloons already shown, so retries don't repeat them.
     download_announced: bool,
     failure_announced: bool,
+    /// The last text written, for the tray menu when history is off.
+    last_text: Option<String>,
 }
 
 thread_local! {
@@ -632,11 +635,52 @@ impl App {
         self.flow.phase(self.paste.is_some())
     }
 
+    /// The status pill in the tray menu.
+    fn menu_status(&self) -> traymenu::Status {
+        match (self.phase(), &self.engine) {
+            (Phase::Recording, _) => traymenu::Status::Listening,
+            (Phase::Transcribing | Phase::Pasting, _) => traymenu::Status::Writing,
+            (_, Engine_::Downloading(p)) => traymenu::Status::Downloading(*p),
+            (_, Engine_::Loading) => traymenu::Status::Loading,
+            (_, Engine_::Ready(..)) => traymenu::Status::Ready,
+            (_, Engine_::Failed(_)) => traymenu::Status::Error,
+        }
+    }
+
+    /// The tray menu's retry item, when the model failed.
+    fn retry_label(&self) -> Option<String> {
+        matches!(self.engine, Engine_::Failed(_))
+            .then(|| if config::model_ready() { "Retry loading the model" } else { "Retry download" }.to_string())
+    }
+
+    /// A choice made in the tray menu (posted by traymenu as WM_MENU_ACTION).
+    fn on_menu(&mut self, item: traymenu::Item) {
+        use traymenu::Item;
+        match item {
+            Item::Lang(l) => self.settings.language = l,
+            Item::Insert(m) => self.settings.insert = m,
+            Item::Open => open_window(),
+            Item::Retry => {
+                let _ = self.worker.send(WorkerMsg::Retry);
+            }
+            // Posted, not DestroyWindow here: WM_DESTROY needs APP, which the
+            // caller still holds, to remove the tray icon.
+            Item::Quit => unsafe {
+                PostMessageW(self.main, WM_CLOSE, 0, 0);
+            },
+            Item::Copy => {}
+        }
+        // Same as the classic menu: settings.ini is written after every choice,
+        // and the window picks it up from there.
+        self.settings.save();
+    }
+
     fn update_tray(&self, balloon: Option<(&str, &str)>) {
         let icon = if self.phase() == Phase::Recording { self.icon_rec } else { self.icon_idle };
         let mut tip = self.status_line();
         tip.push_str(&format!("\nHold {} to talk", self.settings.talk_key.label()));
         tray(self.main, NIM_MODIFY, icon, &tip, balloon);
+        traymenu::refresh(self.menu_status(), self.retry_label(), self.settings.language, self.settings.insert);
         let _ = std::fs::create_dir_all(config::data_dir());
         let phase = match self.phase() {
             Phase::Recording => "listening",
@@ -860,6 +904,7 @@ impl App {
         }
         unsafe { KillTimer(self.main, TIMER_PASTE) };
         let PendingPaste { text, lang, pt_share, take, .. } = self.paste.take().unwrap();
+        self.last_text = Some(text.clone());
         self.settle_pill();
         if self.settings.keep_history {
             history::append(&history::Entry {
@@ -1006,7 +1051,21 @@ fn foreground_app() -> String {
     }
 }
 
+/// Right-click on the tray icon: the rounded menu, or the classic one if that can't be made.
 fn show_menu(main: HWND) {
+    let state = APP.with(|a| {
+        let g = a.borrow();
+        let app = g.as_ref().unwrap();
+        // From the history file when it's kept (so deletions in the window count), else from memory.
+        let last = if app.settings.keep_history { traymenu::last_dictation() } else { app.last_text.clone() };
+        traymenu::MenuState::new(app.menu_status(), last, app.settings.language, app.settings.insert, app.retry_label())
+    });
+    if !traymenu::open(main, state) {
+        show_classic_menu(main);
+    }
+}
+
+fn show_classic_menu(main: HWND) {
     let (settings, status, failed) = APP.with(|a| {
         let g = a.borrow();
         let app = g.as_ref().unwrap();
@@ -1095,6 +1154,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with_app(&mut |app| app.on_hotkey(action));
             0
         }
+        traymenu::WM_MENU_ACTION => {
+            if let Some(item) = traymenu::item_from_code(wp) {
+                with_app(&mut |app| app.on_menu(item));
+            }
+            0
+        }
         WM_WTSSESSION_CHANGE => {
             with_app(&mut |app| app.on_session_change());
             0
@@ -1141,6 +1206,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         WM_DESTROY => {
+            traymenu::close();
             with_app(&mut |app| {
                 app.do_restore();
                 tray(app.main, NIM_DELETE, app.icon_idle, "", None);
@@ -1266,6 +1332,7 @@ pub fn run() -> i32 {
         target_app: String::new(),
         download_announced: false,
         failure_announced: false,
+        last_text: None,
     };
     tray(main, NIM_ADD, icon_idle, &app.status_line(), None);
     app.update_tray(None);

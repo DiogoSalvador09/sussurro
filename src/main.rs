@@ -24,6 +24,7 @@ mod render;
 mod selftest;
 mod stt;
 mod text;
+mod traymenu;
 mod ui;
 mod update;
 mod vulkan;
@@ -84,6 +85,11 @@ fn main() {
                 Ok(()) => 0,
                 Err(_) => 1,
             },
+            None => 2,
+        },
+        // Hidden: draws the tray menu into a PNG without showing anything.
+        Some("--tray-menu-shot") => match args.get(1) {
+            Some(p) => traymenu::shot(std::path::Path::new(p), &args[2..]),
             None => 2,
         },
         Some("--self-test") => match args.get(1) {
