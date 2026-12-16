@@ -13,7 +13,7 @@
 
 <br>
 
-<img src="docs/screenshots/home-dark.png" width="820" alt="Sussurro home screen in dark mode">
+<img src="docs/screenshots/home-dark-v121.png" width="820" alt="Sussurro home screen in dark mode">
 
 <br><br>
 
@@ -67,18 +67,18 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Light and dark** | Follows your Windows appearance setting. |
 
 <p align="center">
-  <img src="docs/screenshots/pill-demo.gif" width="560" alt="The floating pill: listening, hands-free, transcribing, then Learned: Higgsfield">
+  <img src="docs/screenshots/pill-demo-v121.gif" width="560" alt="The floating pill: listening, hands-free, transcribing, then Learned: Higgsfield">
   <br><sub>The pill above your taskbar while you talk.</sub>
 </p>
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/insights-dark.png" alt="Insights: time saved, a calendar of every day you dictated, where you talk and your speed"></td>
-    <td width="50%"><img src="docs/screenshots/history-fix-light.png" alt="History: click a word to fix how it is spelled"><br><br><img src="docs/screenshots/dictionary-light.png" alt="Dictionary with a learned word"></td>
+    <td width="50%"><img src="docs/screenshots/insights-dark-v121.png" alt="Insights: time saved, a calendar of every day you dictated, where you talk and your speed"></td>
+    <td width="50%"><img src="docs/screenshots/history-fix-light-v121.png" alt="History: click a word to fix how it is spelled"><br><br><img src="docs/screenshots/dictionary-light-v121.png" alt="Dictionary with a learned word"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/snippets-dark.png" alt="Snippets page"></td>
-    <td><img src="docs/screenshots/settings-light.png" alt="Settings page"></td>
+    <td><img src="docs/screenshots/snippets-dark-v121.png" alt="Snippets page"></td>
+    <td><img src="docs/screenshots/settings-light-v121.png" alt="Settings page"></td>
   </tr>
 </table>
 
