@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.5] - 2026-12-16
+
+### Changed
+
+- The window opens about twice as fast (about 0.26 s instead of 0.54 s) and uses about half the memory: it starts one graphics system (OpenGL) instead of three. If OpenGL doesn't start on a PC, it uses DirectX 12.
+- Opening the window plays a short zoom: the contents grow from 96% to full size while fading in. It also plays when the window comes back from being minimised.
+
+### Fixed
+
+- The window's position is saved the moment it's closed, so closing it right after moving it no longer loses the new spot.
+
 ## [1.6.4] - 2026-12-16
 
 ### Changed
@@ -267,7 +278,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.4...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.5...HEAD
+[1.6.5]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.4...v1.6.5
 [1.6.4]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.2...v1.6.3
 [1.6.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.1...v1.6.2

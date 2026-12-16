@@ -380,6 +380,11 @@ struct Hub {
     /// Window size last seen: Mica is set up again when it changes (after
     /// maximise and restore Windows could leave part of the backdrop black).
     last_size: egui::Vec2,
+    /// When the window first drew: the contents fade and rise in from then.
+    intro_at: Option<Instant>,
+    intro_p: f32,
+    intro_shown: u32,
+    was_minimized: bool,
     restyle_at: Option<Instant>,
     /// Where the window is, saved a moment after it stops moving.
     geom_pending: Option<(String, Instant)>,
@@ -603,7 +608,9 @@ const WAVE_REST: [f32; 22] = [14.0, 30.0, 52.0, 38.0, 22.0, 60.0, 44.0, 28.0, 18
 
 impl Hub {
     fn new(cc: &eframe::CreationContext<'_>, want_mica: bool) -> Hub {
+        timing("renderer ready");
         install_fonts(&cc.egui_ctx);
+        timing("fonts");
         let settings = Settings::load();
         let lang = i18n::resolve(settings.ui_lang);
         i18n::set(lang);
@@ -625,6 +632,10 @@ impl Hub {
             mica,
             maximized: false,
             last_size: egui::Vec2::ZERO,
+            intro_at: None,
+            intro_p: 0.0,
+            intro_shown: 0,
+            was_minimized: false,
             restyle_at: None,
             geom_pending: None,
             geom_saved: std::fs::read_to_string(config::data_dir().join("window.txt")).unwrap_or_default().trim().to_string(),
@@ -700,6 +711,7 @@ impl Hub {
         if h.shot.is_none() {
             std::thread::spawn(|| update::check_if_older_than(5 * 60));
         }
+        timing("app state ready");
         h
     }
 
@@ -3349,13 +3361,50 @@ impl Hub {
         });
     }
 
+    /// Opening ("Zoom"): the contents grow from 96% to full size around the
+    /// window's centre while fading in from its background, ease-out, 0.28 s.
+    fn intro(&mut self, ctx: &egui::Context) {
+        const SECS: f32 = 0.28;
+        if self.shot.is_some() {
+            return;
+        }
+        // Counted in frames actually shown (each step at most 1/60 s), so a slow
+        // first frame or the window appearing late can't skip the animation.
+        let p = self.intro_p;
+        if p >= 1.0 {
+            return;
+        }
+        let now = Instant::now();
+        let dt = self.intro_at.map_or(0.0, |t| (now - t).as_secs_f32()).min(1.0 / 60.0);
+        self.intro_at = Some(now);
+        // Held at the start until the window is really on screen (Windows can
+        // show it a few frames after the first one is drawn).
+        if chrome::on_screen(self.hwnd) {
+            self.intro_shown += 1;
+        }
+        if self.intro_shown >= 2 {
+            self.intro_p = (p + dt / SECS).min(1.0);
+        }
+        let e = 1.0 - (1.0 - self.intro_p).powi(3);
+        timing(&format!("intro {:.2}", self.intro_p));
+        let scale = 0.96 + 0.04 * e;
+        let c = ctx.content_rect().center().to_vec2();
+        let zoom = egui::emath::TSTransform::new(c * (1.0 - scale), scale);
+        ctx.set_transform_layer(egui::LayerId::background(), zoom);
+        let veil = (1.0 - e) * 255.0;
+        let bg = self.p.bg;
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("intro-veil")));
+        painter.rect_filled(ctx.content_rect(), 0.0, Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), veil as u8));
+        ctx.request_repaint();
+    }
+
     /// Re-applies Mica after a size change, and remembers where the window is
     /// (saved half a second after it stops moving) so it opens there next time.
     fn track_geometry(&mut self, ctx: &egui::Context, maximized: bool, minimized: bool) {
         if minimized {
             return;
         }
-        let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+        let (outer, inner, closing) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().close_requested()));
         let Some(inner) = inner else { return };
         if inner.size() != self.last_size {
             if self.last_size != egui::Vec2::ZERO && self.mica {
@@ -3380,6 +3429,11 @@ impl Hub {
         };
         if line == self.geom_saved {
             self.geom_pending = None;
+            return;
+        }
+        if closing {
+            let _ = std::fs::write(config::data_dir().join("window.txt"), &line);
+            self.geom_saved = line;
             return;
         }
         match &self.geom_pending {
@@ -3482,7 +3536,19 @@ impl eframe::App for Hub {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.cumulative_frame_nr() < 2 {
+            timing("frame");
+        }
         self.drive_shots(&ctx);
+        // Back from the taskbar after being minimised: open with the zoom again.
+        let minimized_now = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.was_minimized && !minimized_now {
+            self.intro_p = 0.0;
+            self.intro_shown = 0;
+            self.intro_at = None;
+        }
+        self.was_minimized = minimized_now;
+        self.intro(&ctx);
         let (focused, minimized, maximized) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), i.viewport().minimized.unwrap_or(false), i.viewport().maximized.unwrap_or(false)));
         // Back in the window: the startup switch may have been changed in Task Manager.
         if focused && !self.focused {
@@ -3612,7 +3678,13 @@ impl eframe::App for Hub {
         match caption_buttons(ui, &p, full.right_top(), self.maximized) {
             Some(Caption::Minimize) => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
             Some(Caption::Maximize) => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!self.maximized)),
-            Some(Caption::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Some(Caption::Close) => {
+                // A move not saved yet (closed within half a second of it) is saved now.
+                if let Some((line, _)) = self.geom_pending.take() {
+                    let _ = std::fs::write(config::data_dir().join("window.txt"), &line);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            }
             None => {}
         }
 
@@ -3870,6 +3942,8 @@ pub fn shots(dir: &std::path::Path) -> i32 {
             .with_taskbar(false),
         ..Default::default()
     };
+    let mut options = options;
+    options.wgpu_options.wgpu_setup = gpu_setup(false);
     let r = eframe::run_native(
         "Sussurro shots",
         options,
@@ -3999,6 +4073,23 @@ mod chrome {
         }
     }
 
+    /// Whether the window is really on screen: visible and not cloaked
+    /// (Windows keeps a new window cloaked for a moment before showing it).
+    pub fn on_screen(hwnd: usize) -> bool {
+        if hwnd == 0 {
+            return true;
+        }
+        let mut cloaked: u32 = 0;
+        if let Some(f) = dwm(b"DwmGetWindowAttribute\0") {
+            type Get = unsafe extern "system" fn(HWND, u32, *mut core::ffi::c_void, u32) -> i32;
+            unsafe {
+                let f: Get = std::mem::transmute(f);
+                f(hwnd as HWND, 14, (&mut cloaked as *mut u32).cast(), 4);
+            }
+        }
+        unsafe { IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0 && cloaked == 0 }
+    }
+
     /// Rounded corners and the dark frame; with `mica`, the Mica backdrop. Returns
     /// whether Mica was switched on (Windows accepted it).
     pub fn style_window(hwnd: usize, dark: bool, mica: bool) -> bool {
@@ -4080,6 +4171,16 @@ fn process_is_sussurro(pid: u32) -> bool {
 }
 
 /// Opens the window; returns when it's closed. Only one window at a time.
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+/// SUSSURRO_TIMING=1: prints how long after the window started each step took.
+fn timing(what: &str) {
+    if std::env::var_os("SUSSURRO_TIMING").is_some() {
+        if let Some(t) = START.get() {
+            eprintln!("{:>5} ms  {what}", t.elapsed().as_millis());
+        }
+    }
+}
+
 pub fn run() -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
@@ -4101,6 +4202,11 @@ pub fn run() -> i32 {
     // Solid window, no Mica: Windows drops the Mica backdrop from part (or all) of
     // a frameless window after maximise and restore, which left the sidebar in two
     // greys. The solid sidebar uses the grey it had over Mica, so it looks the same.
+    if open_window(false) {
+        return 0;
+    }
+    // OpenGL didn't start on this PC: DirectX 12 instead.
+    USE_DX12.store(true, std::sync::atomic::Ordering::Relaxed);
     if open_window(false) { 0 } else { 1 }
 }
 
@@ -4123,7 +4229,30 @@ fn saved_geometry() -> Option<(egui::Pos2, egui::Vec2, bool)> {
     Some((egui::pos2(x, y), egui::vec2(w, h), s.contains("max")))
 }
 
+static USE_DX12: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One graphics backend, not all: wgpu otherwise starts DirectX 12, Vulkan and
+/// OpenGL to compare them. OpenGL starts in about half the time (~150 ms vs
+/// ~330 ms on an RTX 3070 Ti); DirectX 12 is the fallback if it fails.
+/// SUSSURRO_BACKEND=dx12|vulkan|gl picks one (testing).
+fn gpu_setup(mica: bool) -> eframe::egui_wgpu::WgpuSetup {
+    use eframe::{egui_wgpu, wgpu};
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = match std::env::var("SUSSURRO_BACKEND").as_deref() {
+        Ok("vulkan") => wgpu::Backends::VULKAN,
+        Ok("dx12") => wgpu::Backends::DX12,
+        Ok("gl") => wgpu::Backends::GL,
+        _ if mica || USE_DX12.load(std::sync::atomic::Ordering::Relaxed) => wgpu::Backends::DX12,
+        _ => wgpu::Backends::GL,
+    };
+    if mica {
+        setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    }
+    egui_wgpu::WgpuSetup::CreateNew(setup)
+}
+
 fn open_window(mica: bool) -> bool {
+    let _ = START.set(Instant::now());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(config::WINDOW_TITLE)
         .with_inner_size([980.0, 660.0])
@@ -4135,12 +4264,6 @@ fn open_window(mica: bool) -> bool {
         viewport = viewport.with_position(pos).with_inner_size(size).with_maximized(max);
     }
     let mut options = eframe::NativeOptions { viewport, ..Default::default() };
-    if mica {
-        use eframe::{egui_wgpu, wgpu};
-        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-        setup.instance_descriptor.backends = wgpu::Backends::DX12;
-        setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
-        options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
-    }
+    options.wgpu_options.wgpu_setup = gpu_setup(mica);
     eframe::run_native(config::WINDOW_TITLE, options, Box::new(move |cc| Ok(Box::new(Hub::new(cc, mica))))).is_ok()
 }
