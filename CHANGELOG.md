@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-16
+
+### Added
+
+- Stutters are written once: the same one to three words said twice in a row ("is it, is it possible", "for for") come out as "is it possible", "for". Repeats people mean ("No, no", "Ok, ok", "muito muito") and normal grammar ("If I click it, it does nothing") are left alone. No AI, no delay.
+
 ## [1.6.1] - 2026-12-16
 
 ### Changed
@@ -245,7 +251,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.2...HEAD
+[1.6.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.2...v1.5.3

@@ -154,7 +154,53 @@ pub fn tidy(s: &str) -> String {
     }
     cleaned.push_str(rest);
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    ellipses(&joined)
+    drop_stutters(&ellipses(&joined))
+}
+
+/// Words people repeat on purpose ("No, no", "Ok, ok", "very very"): never merged.
+const MEANT_TWICE: &[&str] = &[
+    "no", "não", "nao", "ok", "okay", "yes", "yeah", "sim", "very", "muito", "really", "so", "bem", "ha", "haha",
+    "bye", "tchau", "now", "já", "bora", "that", "had", "is", "agora", "go", "vai", "anda",
+];
+
+/// Words that end one clause and start the next ("If I click it, it does
+/// nothing"): with a comma between them, two in a row are left alone.
+const ENDS_AND_STARTS: &[&str] = &["it", "you", "this", "that", "he", "she", "we", "they", "them", "there", "isso", "ele", "ela"];
+
+/// "it, it" -> "it", "When you, when you go" -> "When you go": the same one to
+/// three words said twice in a row (a stutter) are written once. The second
+/// copy goes; its punctuation stays, so "it, it." ends as "it.".
+pub fn drop_stutters(s: &str) -> String {
+    let mut words: Vec<String> = s.split_whitespace().map(str::to_string).collect();
+    let core = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        'scan: for n in (1..=3).rev() {
+            let mut i = 0;
+            while i + 2 * n <= words.len() {
+                let a: Vec<String> = words[i..i + n].iter().map(|w| core(w)).collect();
+                let b: Vec<String> = words[i + n..i + 2 * n].iter().map(|w| core(w)).collect();
+                let real = a.iter().all(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()));
+                // Only a pause or nothing between the copies, not the end of a sentence.
+                let joined = !words[i + n - 1].ends_with(['.', '?', '!', ':', ';']);
+                let comma = words[i + n - 1].ends_with(',');
+                let two_clauses = n == 1 && comma && ENDS_AND_STARTS.contains(&a[0].as_str());
+                if real && joined && !two_clauses && a == b && !(n == 1 && MEANT_TWICE.contains(&a[0].as_str())) {
+                    let tail: String = words[i + 2 * n - 1].chars().rev().take_while(|c| !c.is_alphanumeric()).collect::<Vec<_>>().into_iter().rev().collect();
+                    let last = &mut words[i + n - 1];
+                    let keep_len = last.trim_end_matches(|c: char| !c.is_alphanumeric()).len();
+                    last.truncate(keep_len);
+                    last.push_str(&tail);
+                    words.drain(i + n..i + 2 * n);
+                    changed = true;
+                    break 'scan;
+                }
+                i += 1;
+            }
+        }
+    }
+    words.join(" ")
 }
 
 /// Whisper writes a pause as "...". In the middle of a sentence it goes (or
@@ -254,6 +300,19 @@ pub fn echoes_prompt(s: &str, prompts: &[&str], voiced_secs: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Dry run over real dictations: SUSSURRO_STUTTER_FILE=<one per line>.
+    #[test]
+    #[ignore]
+    fn stutters_dry_run() {
+        let Ok(p) = std::env::var("SUSSURRO_STUTTER_FILE") else { return };
+        for l in std::fs::read_to_string(p).unwrap().lines() {
+            let out = drop_stutters(l);
+            if out != l {
+                println!("- {l}\n+ {out}");
+            }
+        }
+    }
+
     #[test]
     fn pt() {
         assert_eq!(to_pt_pt("Estou fazendo o registro de fato."), "Estou a fazer o registo de facto.");
@@ -285,6 +344,24 @@ mod tests {
         assert!(drop_as_hallucination("you", &Evidence { no_speech: 0.6, ..clear }));
         // Video outros and subtitle credits are never dictation.
         assert!(drop_as_hallucination("Thanks for watching!", &clear));
+        // Stutters from real dictations.
+        assert_eq!(drop_stutters("I think it it works."), "I think it works.");
+        assert_eq!(drop_stutters("If I click it, it does nothing."), "If I click it, it does nothing.");
+        assert_eq!(drop_stutters("I, I believe so"), "I believe so");
+        assert_eq!(drop_stutters("wait for for the build"), "wait for the build");
+        assert_eq!(drop_stutters("When you, when you go there"), "When you go there");
+        assert_eq!(drop_stutters("so is it, is it working?"), "so is it working?");
+        assert_eq!(drop_stutters("just like, just like Wispr"), "just like Wispr");
+        assert_eq!(drop_stutters("use craft, craft anything"), "use craft anything");
+        assert_eq!(drop_stutters("I, I."), "I.");
+        // Meant twice, or not a stutter.
+        assert_eq!(drop_stutters("No, no, that's fine."), "No, no, that's fine.");
+        assert_eq!(drop_stutters("Ok, ok, go."), "Ok, ok, go.");
+        assert_eq!(drop_stutters("I know that that works."), "I know that that works.");
+        assert_eq!(drop_stutters("Done. Done."), "Done. Done.");
+        assert_eq!(drop_stutters("Room 10 10 times"), "Room 10 10 times");
+        assert_eq!(drop_stutters("muito muito bom"), "muito muito bom");
+        assert_eq!(drop_stutters("Olá, olá, tudo bem?"), "Olá, tudo bem?");
         assert!(echoes_prompt("I just carry on.", &["and when I pause, I just carry on."], 0.1));
         assert!(!echoes_prompt("I just carry on.", &["and when I pause, I just carry on."], 1.5));
         assert!(!echoes_prompt("Hello.", &["Hello, how are you?"], 0.1));
