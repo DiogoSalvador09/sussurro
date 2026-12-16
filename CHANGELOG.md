@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-16
+
+### Fixed
+
+- Clicking a word in History or Home's Recent list now opens the box to fix it. It closed again straight away before, so the click seemed to do nothing.
+
 ## [1.2.3] - 2026-12-16
 
 ### Fixed
@@ -121,7 +127,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.4...HEAD
+[1.2.4]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.0...v1.2.1

@@ -1829,6 +1829,12 @@ impl Hub {
         } else if let Some((a, b)) = dragged {
             self.open_fix(e, deletable, &words, a, b, rect);
         }
+        // Just opened: place it now, or fix_popover (later this frame) finds no
+        // anchor, takes the row for scrolled away and closes it at once.
+        if let Some(f) = self.fixing.as_mut().filter(|f| f.t == e.t && f.deletable == deletable && f.anchor.is_none()) {
+            f.anchor = line_boxes(&boxes, f.a, f.b).last().copied();
+            f.row = rect;
+        }
     }
 
     fn open_fix(&mut self, e: &Entry, deletable: bool, words: &[fix::Span], a: usize, b: usize, row: egui::Rect) {
