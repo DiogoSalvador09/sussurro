@@ -141,6 +141,8 @@ pub struct Settings {
     pub sounds: bool,
     /// Mute other apps' sound while you talk (only ones playing), put back after.
     pub mute_audio: bool,
+    /// Keep the small round logo on screen when not dictating.
+    pub pill_idle: bool,
     /// Fit the text to where the cursor is: spacing, a lowercase start
     /// mid-sentence, no closing full stop when the sentence carries on.
     pub smart_text: bool,
@@ -184,6 +186,7 @@ impl Default for Settings {
             stream: true,
             sounds: false,
             mute_audio: true,
+            pill_idle: true,
             smart_text: true,
             theme: Theme::System,
             ui_lang: UiLang::System,
@@ -240,6 +243,8 @@ impl Settings {
                 ("sounds", "off") => s.sounds = false,
                 ("mute_audio", "on") => s.mute_audio = true,
                 ("mute_audio", "off") => s.mute_audio = false,
+                ("pill_idle", "on") => s.pill_idle = true,
+                ("pill_idle", "off") => s.pill_idle = false,
                 ("smart_text", "on") => s.smart_text = true,
                 ("smart_text", "off") => s.smart_text = false,
                 ("theme", "system") => s.theme = Theme::System,
@@ -300,7 +305,7 @@ impl Settings {
             UiLang::English => "en",
             UiLang::Portuguese => "pt",
         };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\nbeam={beam}\n", beam = if self.beam { "on" } else { "off" })
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\nbeam={beam}\npill_idle={pill_idle}\n", beam = if self.beam { "on" } else { "off" }, pill_idle = if self.pill_idle { "on" } else { "off" })
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -343,6 +348,9 @@ impl Settings {
         }
         if mine.sounds != base.sounds {
             out.sounds = mine.sounds;
+        }
+        if mine.pill_idle != base.pill_idle {
+            out.pill_idle = mine.pill_idle;
         }
         if mine.mute_audio != base.mute_audio {
             out.mute_audio = mine.mute_audio;

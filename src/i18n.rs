@@ -332,6 +332,8 @@ const PT: &[(&str, &str)] = &[
     ("A soft tap when Sussurro starts and stops listening.", "Um toque suave quando o Sussurro começa e deixa de ouvir."),
     ("Hear it", "Ouvir"),
     ("Mute other audio while I talk", "Silenciar outros sons enquanto falo"),
+    ("Keep the pill on screen", "Manter a pílula no ecrã"),
+    ("Shows the small round logo above the taskbar when you're not talking. It hides during full-screen games and videos.", "Mostra o pequeno logótipo redondo por cima da barra de tarefas quando não estás a falar. Esconde-se durante jogos e vídeos em ecrã inteiro."),
     ("Apps that are playing go quiet while you dictate and come back when you stop.", "As apps que estão a tocar ficam em silêncio durante o ditado e voltam quando termina."),
     ("Smart spacing and capitals", "Espaços e maiúsculas inteligentes"),
     ("Fits the text to where your cursor is: adds a space when needed, starts lowercase mid-sentence, skips the full stop if the sentence carries on.", "Ajusta o texto ao sítio do cursor: põe um espaço quando falta, começa em minúscula a meio da frase e não põe ponto final se a frase continuar."),

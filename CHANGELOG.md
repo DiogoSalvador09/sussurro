@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-16
+
+### Added
+
+- The pill is now the round Sussurro logo, sitting above the taskbar. Hold the talk key and it opens: the logo glides left, splits into four dots that bounce with your voice, and "Listening" comes in on the right. When you let go it says Transcribing and the dots calm to a slow wave; when the words go in it folds back into the logo with a small bounce. "Nothing heard" gets a short head-shake; a cancel folds straight back.
+- Settings › Dictation › Keep the pill on screen (on by default). The logo hides during full-screen games and videos.
+
 ## [1.4.3] - 2026-12-16
 
 ### Changed
@@ -186,7 +193,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.3...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.3...v1.5.0
 [1.4.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.0...v1.4.1

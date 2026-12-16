@@ -308,6 +308,56 @@ pub struct Pill {
     opacity: f32,
     fading_out: bool,
     topmost: bool,
+    /// Keep the round logo on screen between dictations.
+    idle: bool,
+    /// How far the logo has opened into the pill, 0..1 (linear; eased when drawn).
+    open: f32,
+    level: f32,
+    clock: f32,
+    last: Instant,
+    shown: bool,
+    /// 0 while you talk, 1 while it writes or shows a notice.
+    flat: f32,
+    /// The words on the right: their text, rasterised mask, and fade (dips to swap).
+    label: String,
+    label_mask: Option<render::TextMask>,
+    label_fade: f32,
+    /// The words' width, eased so the pill slides to fit a new label.
+    text_w: f32,
+    /// Closing straight from talking (a cancel): quicker, no bounce.
+    closing_fast: bool,
+}
+
+const TIMER_IDLE: usize = 2;
+
+/// The dots pill draws these; loading and downloading keep the capsule with a label.
+fn is_liquid(state: &Option<PillState>) -> bool {
+    !matches!(state, Some(PillState::Loading) | Some(PillState::Downloading(_)))
+}
+
+/// True when the window in front fills its whole monitor (a game or a video).
+fn foreground_is_fullscreen() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || fg == GetShellWindow() || fg == GetDesktopWindow() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32) as usize;
+        let name = String::from_utf16_lossy(&cls[..n]);
+        if name == "WorkerW" || name == "Progman" || name == "Shell_TrayWnd" {
+            return false;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(fg, &mut r) == 0 {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+        r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom
+    }
 }
 
 impl Pill {
@@ -338,7 +388,7 @@ impl Pill {
                 ex, class.as_ptr(), title.as_ptr(), WS_POPUP,
                 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null(),
             );
-            Pill { hwnd, state: None, since: Instant::now(), bars: [0.0; BARS], opacity: 0.0, fading_out: false, topmost }
+            Pill { hwnd, state: None, since: Instant::now(), bars: [0.0; BARS], opacity: 0.0, fading_out: false, topmost, idle: false, open: 0.0, level: 0.0, clock: 0.0, last: Instant::now(), shown: false, flat: 0.0, label: String::new(), label_mask: None, label_fade: 0.0, text_w: 0.0, closing_fast: false }
         }
     }
 
@@ -351,18 +401,158 @@ impl Pill {
             self.state = Some(state);
         }
         self.fading_out = false;
+        self.last = Instant::now();
         unsafe { SetTimer(self.hwnd, TIMER_ANIM, 16, None) };
         self.frame(None);
     }
 
     pub fn hide(&mut self) {
         if self.state.is_some() {
+            self.closing_fast = matches!(self.state, Some(PillState::Listening) | Some(PillState::HandsFree));
             self.fading_out = true;
+            self.last = Instant::now();
+            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 16, None) };
         }
     }
 
-    /// Advances one frame. Returns false once fully hidden.
+    /// Turns the always-on round logo on or off.
+    pub fn set_idle(&mut self, on: bool) {
+        self.idle = on;
+        unsafe {
+            if on {
+                SetTimer(self.hwnd, TIMER_IDLE, 1000, None);
+            } else {
+                KillTimer(self.hwnd, TIMER_IDLE);
+            }
+        }
+        if self.state.is_none() {
+            self.idle_tick();
+        }
+    }
+
+    /// Once a second while idle: hide under full-screen apps, follow the active monitor.
+    pub fn idle_tick(&mut self) {
+        if self.state.is_some() {
+            return;
+        }
+        if self.idle && !foreground_is_fullscreen() {
+            self.opacity = 1.0;
+            self.open = 0.0;
+            self.draw_liquid(0.0, 1.0);
+        } else if self.shown {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.shown = false;
+        }
+    }
+
+    fn draw_liquid(&mut self, shake: f32, pop: f32) {
+        let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+        let label_alpha = ((self.open - 0.72) / 0.28).clamp(0.0, 1.0) * self.label_fade * if self.closing_fast && self.fading_out { 0.0 } else { 1.0 };
+        let canvas = render::draw_liquid(&render::LiquidFrame {
+            scale,
+            open: self.open,
+            level: self.level,
+            time: self.clock,
+            flat: self.flat,
+            shake,
+            pop,
+            label: self.label_mask.as_ref(),
+            label_alpha,
+            text_w: self.text_w,
+        });
+        self.present(&canvas, 0);
+        self.shown = true;
+    }
+
+    /// The label for what's showing; None keeps the last one (while closing).
+    fn want_label(&self) -> Option<String> {
+        match &self.state {
+            Some(PillState::Listening) => Some("Listening".into()),
+            Some(PillState::HandsFree) => Some("Hands-free · tap to stop".into()),
+            Some(PillState::Transcribing) => Some("Transcribing".into()),
+            Some(PillState::Notice(t)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+
+    /// Advances one frame. Returns false once there is nothing left to animate.
     pub fn frame(&mut self, level: Option<&AtomicU32>) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32().min(0.05);
+        self.last = now;
+        self.clock += dt;
+        if !is_liquid(&self.state) {
+            return self.frame_label(level);
+        }
+        let talking = matches!(self.state, Some(PillState::Listening) | Some(PillState::HandsFree)) && !self.fading_out;
+        let on = self.state.is_some() && !self.fading_out;
+        let close_time = if self.closing_fast { 0.28 } else { 0.5 };
+        self.open = (self.open + if on { dt / 0.75 } else { -dt / close_time }).clamp(0.0, 1.0);
+        let lvl = if talking { level.map(audio::level_of).unwrap_or(self.level) } else { 0.0 };
+        if talking {
+            crate::livelevel::publish(lvl);
+        }
+        self.level += (lvl - self.level) * (dt * 10.0).min(1.0);
+        // Writing or a notice: the dots calm down to a slow wave.
+        let calm = matches!(self.state, Some(PillState::Transcribing) | Some(PillState::Notice(_)));
+        self.flat = if calm { (self.flat + dt / 0.25).min(1.0) } else { (self.flat - dt * 5.0).max(0.0) };
+        // The label: fade out, swap, fade back in.
+        match self.want_label() {
+            Some(want) if want != self.label || self.label_mask.is_none() => {
+                self.label_fade = (self.label_fade - dt / 0.09).max(0.0);
+                if self.label_fade <= 0.0 || self.label_mask.is_none() {
+                    let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+                    self.label_mask = Some(render::text_mask(&want, (13.0 * scale).round() as i32, 400));
+                    self.label = want;
+                    self.label_fade = 0.0;
+                }
+            }
+            _ => self.label_fade = (self.label_fade + dt / 0.12).min(1.0),
+        }
+        if let Some(m) = &self.label_mask {
+            let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+            let target = m.w as f32 / scale;
+            self.text_w = if self.text_w <= 0.0 || self.open <= 0.0 { target } else { self.text_w + (target - self.text_w) * (dt * 12.0).min(1.0) };
+        }
+        // "Nothing heard": a short shake, like shaking your head.
+        let shake = match &self.state {
+            Some(PillState::Notice(_)) if !self.fading_out => {
+                let t = self.since.elapsed().as_secs_f32();
+                if t < 0.5 { 3.2 * (-6.0 * t).exp() * (t * std::f32::consts::TAU * 5.5).sin() } else { 0.0 }
+            }
+            _ => 0.0,
+        };
+        // The words went in: a small bounce as it lands back on the logo.
+        let pop = if self.fading_out && !self.closing_fast { 1.0 + 0.06 * (std::f32::consts::PI * ((0.3 - self.open) / 0.3).clamp(0.0, 1.0)).sin() } else { 1.0 };
+        if self.idle {
+            self.opacity = 1.0;
+        } else if on {
+            self.opacity = (self.opacity + 0.14).min(1.0);
+        } else if self.open <= 0.25 {
+            self.opacity -= 0.16;
+        }
+        let done = !on && self.open <= 0.0 && (self.idle || self.opacity <= 0.0);
+        if done {
+            self.state = None;
+            self.fading_out = false;
+            self.level = 0.0;
+            unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
+            self.closing_fast = false;
+            if self.idle && !foreground_is_fullscreen() {
+                self.draw_liquid(0.0, 1.0);
+            } else {
+                self.opacity = 0.0;
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+                self.shown = false;
+            }
+            return false;
+        }
+        self.draw_liquid(shake, pop);
+        true
+    }
+
+    /// Loading, downloading and notices: the capsule with a label.
+    fn frame_label(&mut self, level: Option<&AtomicU32>) -> bool {
         let Some(state) = self.state.clone() else { return false };
         let t = self.since.elapsed().as_secs_f32();
         if self.fading_out {
@@ -376,28 +566,23 @@ impl Pill {
                     KillTimer(self.hwnd, TIMER_ANIM);
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
+                self.shown = false;
+                if self.idle {
+                    self.idle_tick();
+                }
                 return false;
             }
         } else {
             self.opacity = (self.opacity + 0.14).min(1.0);
         }
-        if state == PillState::Listening || state == PillState::HandsFree {
-            let lvl = level.map(audio::level_of).unwrap_or(0.0);
-            crate::livelevel::publish(lvl);
-            const SHAPE: [f32; BARS] = [0.55, 0.85, 1.0, 0.8, 0.6];
-            for i in 0..BARS {
-                let wobble = 0.72 + 0.28 * (t * (7.0 + i as f32 * 1.7) + i as f32 * 1.3).sin();
-                let target = lvl * SHAPE[i] * wobble;
-                let k = if target > self.bars[i] { 0.45 } else { 0.18 };
-                self.bars[i] += (target - self.bars[i]) * k;
-            }
-        }
+        let _ = level;
         let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
         let canvas = render::draw_pill(&PillFrame { state: &state, scale, t, bars: &self.bars });
         // Ease-out slide up while appearing.
         let ease = 1.0 - (1.0 - self.opacity).powi(3);
         let slide = ((1.0 - ease) * 8.0 * scale) as i32;
         self.present(&canvas, slide);
+        self.shown = true;
         true
     }
 
@@ -456,6 +641,16 @@ impl Pill {
 unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_TIMER if wp == TIMER_IDLE => {
+            APP.with(|a| {
+                if let Ok(mut g) = a.try_borrow_mut() {
+                    if let Some(app) = g.as_mut() {
+                        app.pill.idle_tick();
+                    }
+                }
+            });
+            0
+        }
         WM_TIMER if wp == TIMER_ANIM => {
             APP.with(|a| {
                 if let Ok(mut g) = a.try_borrow_mut() {
@@ -1147,6 +1342,7 @@ impl App {
         hotkey::set_mode(Mode::from_setting(new.talk_key));
         hotkey::set_hands_free(new.hands_free);
         crate::stt::BEAM.store(new.beam, std::sync::atomic::Ordering::Relaxed);
+        self.pill.set_idle(new.pill_idle);
         self.settings = new;
         self.update_tray(None);
     }
@@ -1559,7 +1755,13 @@ pub fn run() -> i32 {
     };
     tray(main, NIM_ADD, icon_idle, &app.status_line(), None);
     app.update_tray(None);
+    let idle = app.settings.pill_idle;
     APP.with(|a| *a.borrow_mut() = Some(app));
+    APP.with(|a| {
+        if let Some(app) = a.borrow_mut().as_mut() {
+            app.pill.set_idle(idle);
+        }
+    });
 
     // Locking the PC, Ctrl+Alt+Del and sleep can swallow key-ups: hear about them.
     unsafe {

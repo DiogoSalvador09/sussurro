@@ -369,35 +369,202 @@ pub fn save_png(c: &Canvas, path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `--pill-frames`: the pill going through Listening, Hands-free, Transcribing and a
-/// "Learned" notice, at 25 frames a second, drawn off screen into numbered PNGs.
+/// `--pill-frames`: the pill opening, listening, writing and closing, then once
+/// more for "Nothing heard", at 25 frames a second, drawn off screen into PNGs.
 pub fn pill_frames(dir: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let states = [
-        (PillState::Listening, 2.4f32),
-        (PillState::HandsFree, 2.0),
-        (PillState::Transcribing, 1.0),
-        (PillState::Notice("Learned: Higgsfield".into()), 1.8),
-    ];
-    const SHAPE: [f32; BARS] = [0.55, 0.85, 1.0, 0.8, 0.6];
-    let mut bars = [0.0f32; BARS];
-    let mut n = 0;
-    for (state, secs) in states.iter() {
-        let frames = (secs * 25.0) as usize;
-        for f in 0..frames {
-            let t = f as f32 / 25.0;
-            let live = matches!(state, PillState::Listening | PillState::HandsFree);
-            let lvl = if live { (0.5 + 0.45 * (t * 5.3).sin() * (t * 1.7 + n as f32 * 0.01).cos()).clamp(0.0, 1.0) } else { 0.0 };
-            for i in 0..BARS {
-                let wob = 0.72 + 0.28 * (t * (7.0 + i as f32 * 1.7) + i as f32 * 1.3).sin();
-                let target = lvl * SHAPE[i] * wob;
-                let k = if target > bars[i] { 0.45 } else { 0.18 };
-                bars[i] += (target - bars[i]) * k;
+    let fps = 25.0;
+    let scale = 2.0;
+    let listening = text_mask("Listening", (13.0 * scale) as i32, 400);
+    let writing = text_mask("Transcribing", (13.0 * scale) as i32, 400);
+    let nothing = text_mask("Nothing heard", (13.0 * scale) as i32, 400);
+    // (seconds, what happens)
+    let beats: [(f32, u8); 9] = [(0.5, 0), (0.75, 1), (2.2, 2), (0.9, 3), (0.6, 4), (0.6, 0), (0.75, 1), (0.6, 5), (0.5, 6)];
+    let (mut level, mut open, mut flat, mut n, mut t) = (0.0f32, 0.0f32, 0.0f32, 0usize, 0.0f32);
+    let mut label = &listening;
+    let mut tw = listening.w as f32 / scale;
+    for &(len, what) in &beats {
+        let steps = (len * fps) as usize;
+        for k in 0..steps {
+            let dt = 1.0 / fps;
+            let u = k as f32 / steps as f32;
+            let (mut shake, mut pop, mut voice) = (0.0, 1.0, 0.0);
+            match what {
+                1 => { open = (open + dt / 0.75).min(1.0); label = &listening; flat = 0.0; }
+                2 => voice = (0.35 + 0.35 * (t * 5.3).sin().abs() * (0.6 + 0.4 * (t * 1.7).sin()) + 0.2 * (t * 11.9).sin().max(0.0)).clamp(0.0, 1.0),
+                3 => { label = &writing; flat = (flat + dt / 0.25).min(1.0); }
+                4 => { open = (open - dt / 0.5).max(0.0); pop = 1.0 + 0.06 * (std::f32::consts::PI * ((0.3 - open) / 0.3).clamp(0.0, 1.0)).sin(); }
+                5 => { label = &nothing; flat = 1.0; shake = if u < 0.8 { 3.2 * (-6.0 * len * u).exp() * (len * u * std::f32::consts::TAU * 5.5).sin() } else { 0.0 }; }
+                6 => open = (open - dt / 0.3).max(0.0),
+                _ => {}
             }
-            let c = draw_pill(&PillFrame { state, scale: 2.0, t, bars: &bars });
+            level += (voice - level) * (dt * 10.0).min(1.0);
+            let label_alpha = ((open - 0.72) / 0.28).clamp(0.0, 1.0);
+            tw += (label.w as f32 / scale - tw) * (dt * 12.0).min(1.0);
+            let c = draw_liquid(&LiquidFrame { scale, open, level, time: t, flat, shake, pop, label: Some(label), label_alpha, text_w: tw });
             save_png(&c, &dir.join(format!("frame_{n:04}.png")))?;
             n += 1;
+            t += dt;
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------- liquid pill ----
+// The pill is the round logo in a tight dark ring. When you talk, the ring
+// opens into a dark pill and the logo glides to its left end; the logo's S
+// closes, the disc splits into four dots that bounce with your voice, and the
+// label comes in on the right. Same maths as the design preview.
+
+const LIQ_D0: f32 = 19.2; // white disc at rest (64% of the icon tile)
+const LIQ_RIM0: f32 = 2.4; // dark rim at rest
+const LIQ_W1: f32 = 44.0; // the dots' area when open
+const LIQ_H1: f32 = 22.0;
+const LIQ_RIM1: f32 = 3.0;
+const LIQ_CH: f32 = 40.0; // canvas height, logical px
+
+pub struct LiquidFrame<'a> {
+    pub scale: f32,
+    /// 0 = round logo, 1 = fully open pill (linear; the beats ease it).
+    pub open: f32,
+    /// Smoothed voice level 0..1.
+    pub level: f32,
+    /// Seconds, drives the bounce.
+    pub time: f32,
+    /// 0 while you talk, 1 while it writes (the dots calm to a slow wave).
+    pub flat: f32,
+    /// Sideways shake in logical px ("didn't hear anything").
+    pub shake: f32,
+    /// Scale of the whole pill (the small bounce when the text lands).
+    pub pop: f32,
+    /// The words on the right, rasterised at `scale`, and how visible they are.
+    pub label: Option<&'a TextMask>,
+    pub label_alpha: f32,
+    /// Width of the words in logical px, eased by the caller so the pill slides to fit.
+    pub text_w: f32,
+}
+
+/// The icon's wave as y(x) in logical px for a disc of LIQ_D0 (two cubic Béziers, as in make_icons.py).
+fn icon_wave(x: f32) -> f32 {
+    use std::sync::OnceLock;
+    static PTS: OnceLock<Vec<(f32, f32)>> = OnceLock::new();
+    let pts = PTS.get_or_init(|| {
+        let u = 30.0 / 93.75;
+        let amp = 12.0f32;
+        let bz = |p: [(f32, f32); 4], t: f32| {
+            let m = 1.0 - t;
+            (
+                m * m * m * p[0].0 + 3.0 * m * m * t * p[1].0 + 3.0 * m * t * t * p[2].0 + t * t * t * p[3].0,
+                m * m * m * p[0].1 + 3.0 * m * m * t * p[1].1 + 3.0 * m * t * t * p[2].1 + t * t * t * p[3].1,
+            )
+        };
+        let a = [(4.0, 50.0), (24.0, 50.0 - amp * 1.4), (38.0, 50.0 - amp * 1.4), (50.0, 50.0)];
+        let b = [(50.0, 50.0), (62.0, 50.0 + amp * 1.4), (76.0, 50.0 + amp * 1.4), (96.0, 50.0)];
+        let mut v: Vec<(f32, f32)> = (0..=80).map(|i| bz(a, i as f32 / 80.0)).collect();
+        v.extend((1..=80).map(|i| bz(b, i as f32 / 80.0)));
+        v.into_iter().map(|(x, y)| ((x - 50.0) * u, (y - 50.0) * u)).collect()
+    });
+    if x <= pts[0].0 {
+        return pts[0].1;
+    }
+    for w in pts.windows(2) {
+        if w[1].0 >= x {
+            let k = (x - w[0].0) / (w[1].0 - w[0].0).max(1e-6);
+            return w[0].1 + (w[1].1 - w[0].1) * k;
+        }
+    }
+    pts[pts.len() - 1].1
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Stadium (capsule) signed distance, centred at 0.
+fn sd_stadium(x: f32, y: f32, hw: f32, hh: f32) -> f32 {
+    let r = hh;
+    let qx = x.abs() - (hw - r);
+    let qy = y.abs() - (hh - r);
+    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+fn ss(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Width of the open pill for a label of `text_w` logical px.
+fn open_width(text_w: f32) -> f32 {
+    LIQ_RIM1 + 2.0 + LIQ_W1 + 9.0 + text_w + 12.0 + LIQ_RIM1
+}
+
+/// Canvas size in device pixels for this label (fixed while it shows, so the window never jumps).
+pub fn liquid_size(scale: f32, text_w: f32) -> (usize, usize) {
+    let tw = text_w.max(150.0);
+    let cw = (open_width(tw) + 12.0).max(140.0);
+    ((cw * scale).round() as usize, (LIQ_CH * scale).round() as usize)
+}
+
+/// Draws the pill. Every edge is anti-aliased from exact distances, so it stays
+/// sharp at any size and DPI.
+pub fn draw_liquid(f: &LiquidFrame) -> Canvas {
+    let s = f.scale;
+    let e = f.open.clamp(0.0, 1.0);
+    let (cw, ch) = liquid_size(s, f.text_w);
+    let mut c = Canvas::new(cw, ch);
+    let tw = f.text_w;
+    let bw_open = open_width(tw);
+    // Three beats: the pill opens and the logo glides left, the logo becomes
+    // the dots, then the words come in.
+    let a = ss(0.0, 0.55, e);
+    let b = ss(0.3, 0.85, e);
+    let bw = lerp(LIQ_D0 + 2.0 * LIQ_RIM0, bw_open, a);
+    let bh = lerp(LIQ_D0 + 2.0 * LIQ_RIM0, LIQ_H1 + 2.0 * LIQ_RIM1, a);
+    let cx = lerp(0.0, -bw_open / 2.0 + LIQ_RIM1 + 2.0 + LIQ_W1 / 2.0, a);
+    let close = ss(0.0, 0.35, b);
+    let m = ss(0.25, 1.0, b);
+    let lv = f.level * (1.0 - f.flat) * b;
+    let dots: Vec<(f32, f32, f32)> = (0..4)
+        .map(|i| {
+            let fi = i as f32;
+            let jump = -(lv * 6.0) * (f.time * (5.5 + fi * 0.7) + fi * 1.4).sin().abs() + lv * 2.5;
+            let calm = f.flat * 1.5 * (f.time * 5.0 - fi * 1.2).sin() * b;
+            ((fi - 1.5) * 9.0 * m, (jump + calm) * m, lerp(LIQ_D0 / 2.0, 3.4, m))
+        })
+        .collect();
+    let th = 7.0 / 60.0 * LIQ_D0 * (1.0 - close);
+    let pop = f.pop.max(0.01);
+    for py in 0..ch {
+        let y0 = (py as f32 + 0.5 - ch as f32 / 2.0) / s / pop;
+        for px in 0..cw {
+            let x0 = (px as f32 + 0.5 - cw as f32 / 2.0) / s / pop - f.shake;
+            let db = sd_stadium(x0, y0, bw / 2.0, bh / 2.0);
+            let cb = (0.5 - db * s * pop).clamp(0.0, 1.0);
+            if cb <= 0.0 {
+                continue;
+            }
+            let (x, y) = (x0 - cx, y0);
+            let mut white = 0.0;
+            if x.abs() < LIQ_W1 / 2.0 + 4.0 && y.abs() < LIQ_H1 / 2.0 + 4.0 {
+                let mut d = f32::MAX;
+                for &(dx, dy, r) in &dots {
+                    d = d.min(((x - dx).powi(2) + (y - dy).powi(2)).sqrt() - r);
+                }
+                if th > 0.01 {
+                    let cut = (y - icon_wave(x)).abs() - th / 2.0;
+                    d = d.max(-cut);
+                }
+                white = (0.5 - d * s * pop).clamp(0.0, 1.0);
+            }
+            let v = lerp(INK.0, 1.0, white);
+            c.px[py * cw + px] = [v * cb, v * cb, v * cb, cb];
+        }
+    }
+    if let (Some(m), true) = (f.label, f.label_alpha > 0.01) {
+        let la = f.label_alpha;
+        let x = cw as f32 / 2.0 + (-bw_open / 2.0 + LIQ_RIM1 + 2.0 + LIQ_W1 + 9.0 + f.shake - (1.0 - la).powi(2) * 8.0) * s;
+        let y = ch as f32 / 2.0 - m.h as f32 / 2.0;
+        c.text(m, x, y, Rgba(1.0, 1.0, 1.0, 0.94 * la));
+    }
+    c
 }
