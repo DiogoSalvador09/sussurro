@@ -1,4 +1,4 @@
-//! Start and stop sounds: soft, short ticks made in code (no sound files) and
+//! Start and stop sounds: "the pill", a short soft sweep made in code (no sound files) and
 //! played with Windows' PlaySound from a thread of their own, so the talk key
 //! is never held up.
 
@@ -16,42 +16,58 @@ pub enum Sound {
     Cancel,
 }
 
-const RATE: u32 = 44_100;
-/// About -24 dBFS at the loudest point: quiet next to anything else on the PC.
-const PEAK: f32 = 0.063;
+const RATE: u32 = 48_000;
+/// About -30 dBFS at the loudest point: half as loud as the first ticks, and
+/// quiet next to anything else on the PC.
+const PEAK: f32 = 0.0316;
 
-/// (start Hz, end Hz, length in ms) of each sound.
+/// (from Hz, to Hz, length in s) of each sound's sweep: "the pill" opening up
+/// to start, closing down to stop, and a smaller, lower close to cancel.
 fn shape(s: Sound) -> (f32, f32, f32) {
     match s {
-        Sound::Start => (1320.0, 1320.0, 40.0),
-        Sound::Stop => (880.0, 880.0, 45.0),
-        Sound::Cancel => (620.0, 470.0, 70.0),
+        Sound::Start => (520.0, 1040.0, 0.16),
+        Sound::Stop => (1040.0, 520.0, 0.16),
+        Sound::Cancel => (600.0, 420.0, 0.12),
     }
 }
 
-/// The sound as samples (-1..1) at `rate`: a sine with a little second
-/// harmonic, a 3 ms rise and an exponential fall to silence.
+/// Every sound is padded to this length (s), so its soft echoes can finish.
+const LENGTH: f32 = 0.2;
+
+/// The sound as samples (-1..1) at `rate`: a sine whose pitch glides from one
+/// note to the other over the first 70%, under a smooth rise-and-fall, with a
+/// few faint early echoes (a small room, no long tail), then a 15 ms fade out.
 pub fn samples(s: Sound, rate: u32) -> Vec<f32> {
-    let (f0, f1, ms) = shape(s);
-    let n = (rate as f32 * ms / 1000.0) as usize;
-    let attack = rate as f32 * 0.003;
-    // Falls about 40 dB over the sound's length.
-    let tau = n as f32 / 4.6;
-    let mut phase = 0.0f32;
-    let raw: Vec<f32> = (0..n)
-        .map(|i| {
-            let x = i as f32 / n as f32;
-            let f = f0 + (f1 - f0) * x;
-            phase += std::f32::consts::TAU * f / rate as f32;
-            let rise = (i as f32 / attack).min(1.0);
-            // The last 2 ms go smoothly to zero so it ends without a click.
-            let tail = ((n - i) as f32 / (rate as f32 * 0.002)).min(1.0);
-            let env = rise * (-(i as f32) / tau).exp() * tail;
-            env * (0.85 * phase.sin() + 0.15 * (2.0 * phase).sin())
-        })
-        .collect();
-    let top = raw.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
-    raw.into_iter().map(|v| v * PEAK / top).collect()
+    let (f0, f1, dur) = shape(s);
+    let r = rate as f32;
+    let total = (r * LENGTH) as usize;
+    let n = ((r * dur) as usize).min(total);
+    let mut dry = vec![0.0f32; total];
+    let mut phase = 0.0f64;
+    for (i, v) in dry.iter_mut().take(n).enumerate() {
+        let t = i as f32 / r;
+        let f = f0 * (f1 / f0).powf((t / (dur * 0.7)).min(1.0));
+        phase += std::f64::consts::TAU * f as f64 / r as f64;
+        let env = (std::f32::consts::PI * (t / dur).min(1.0)).sin().max(0.0).powf(1.5);
+        *v = env * phase.sin() as f32;
+    }
+    // Early echoes: (delay ms, gain).
+    let mut out = dry.clone();
+    for (ms, g) in [(11.0, 0.5), (17.0, 0.4), (23.0, 0.3), (31.0, 0.22), (43.0, 0.15), (59.0, 0.1)] {
+        let k = (r * ms / 1000.0) as usize;
+        for i in k..total {
+            out[i] += 0.05 * g * 4.0 * dry[i - k];
+        }
+    }
+    let top = out.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+    let fade = (r * 0.015) as usize;
+    for (i, v) in out.iter_mut().enumerate() {
+        *v *= PEAK / top;
+        if i + fade >= total {
+            *v *= (total - i) as f32 / fade as f32;
+        }
+    }
+    out
 }
 
 /// A 16-bit mono WAV file in memory.
@@ -70,8 +86,17 @@ pub fn wav_bytes(pcm: &[f32], rate: u32) -> Vec<u8> {
     b.extend_from_slice(&16u16.to_le_bytes());
     b.extend_from_slice(b"data");
     b.extend_from_slice(&data_len.to_le_bytes());
+    // Triangular dither keeps the quiet fade smooth instead of grainy.
+    let mut seed = 0x9E37_79B9u32;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32
+    };
     for v in pcm {
-        b.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes());
+        let d = rnd() - rnd();
+        b.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0 + d).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes());
     }
     b
 }
@@ -152,15 +177,15 @@ mod tests {
         for s in [Sound::Start, Sound::Stop, Sound::Cancel] {
             let v = samples(s, RATE);
             let ms = v.len() as f32 * 1000.0 / RATE as f32;
-            assert!((35.0..=80.0).contains(&ms), "{s:?} lasts {ms} ms");
-            // Quiet: about -24 dBFS at the loudest.
+            assert!((150.0..=250.0).contains(&ms), "{s:?} lasts {ms} ms");
+            // Quiet: about -30 dBFS at the loudest.
             let db = 20.0 * peak(&v).log10();
-            assert!((-26.0..=-23.0).contains(&db), "{s:?} peaks at {db} dBFS");
+            assert!((-31.0..=-29.0).contains(&db), "{s:?} peaks at {db} dBFS");
             // Starts and ends at (near) zero: no click.
             assert!(v[0].abs() < 0.005 && v[v.len() - 1].abs() < 0.002, "{s:?} clicks");
         }
-        // Start is higher than stop.
-        assert!(shape(Sound::Start).0 > shape(Sound::Stop).0);
+        // Start opens upward, stop closes downward.
+        assert!(shape(Sound::Start).1 > shape(Sound::Start).0 && shape(Sound::Stop).1 < shape(Sound::Stop).0);
     }
 
     #[test]
