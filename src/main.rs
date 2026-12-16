@@ -15,8 +15,11 @@ mod app;
 mod audio;
 mod bench;
 mod config;
+mod learn;
 mod history;
 mod hotkey;
+mod insights;
+mod insights_page;
 mod install;
 mod livelevel;
 mod model;
@@ -27,6 +30,7 @@ mod stt;
 mod text;
 mod traymenu;
 mod ui;
+mod uia;
 mod update;
 mod vulkan;
 mod words;
@@ -93,6 +97,11 @@ fn main() {
             Some(p) => traymenu::shot(std::path::Path::new(p), &args[2..]),
             None => 2,
         },
+        // Hidden: checks the text box read-back (learn from corrections) on a box of its own.
+        Some("--uia-probe") => {
+            console();
+            uia::probe()
+        }
         Some("--self-test") => match args.get(1) {
             Some(p) => selftest::run(std::path::Path::new(p)),
             None => 2,

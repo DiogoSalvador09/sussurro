@@ -244,6 +244,8 @@ pub fn text_mask(text: &str, px_size: i32, weight: i32) -> TextMask {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PillState {
     Listening,
+    /// Recording without holding the key (double-tapped); one tap stops it.
+    HandsFree,
     Transcribing,
     Loading,
     Downloading(f32),
@@ -265,6 +267,7 @@ pub const BARS: usize = 5;
 pub fn pill_label(state: &PillState) -> String {
     match state {
         PillState::Listening => "Listening".into(),
+        PillState::HandsFree => "Hands-free · tap to stop".into(),
         PillState::Transcribing => "Transcribing".into(),
         PillState::Loading => "Loading model".into(),
         PillState::Downloading(p) => format!("Downloading model {:.0}%", p * 100.0),
@@ -292,7 +295,7 @@ pub fn draw_pill(f: &PillFrame) -> Canvas {
     let bw = 3.0 * s;
     let step = 6.0 * s;
     match f.state {
-        PillState::Listening => {
+        PillState::Listening | PillState::HandsFree => {
             for (i, v) in f.bars.iter().enumerate() {
                 let bh = (4.0 + 14.0 * v.clamp(0.0, 1.0)) * s;
                 c.round_rect(gx + i as f32 * step, mid - bh / 2.0, bw, bh, bw / 2.0, TEXT);

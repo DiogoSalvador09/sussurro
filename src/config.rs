@@ -129,6 +129,10 @@ pub struct Settings {
     pub keep_history: bool,
     /// The first-run screens in the window were finished or skipped.
     pub welcomed: bool,
+    /// After a dictation, read the text box back to learn words you correct.
+    pub learn_words: bool,
+    /// Double-tap the talk key to keep recording without holding it.
+    pub hands_free: bool,
 }
 
 impl Default for Settings {
@@ -141,6 +145,8 @@ impl Default for Settings {
             engine: EnginePref::Auto,
             keep_history: true,
             welcomed: false,
+            learn_words: true,
+            hands_free: true,
         }
     }
 }
@@ -177,6 +183,10 @@ impl Settings {
                     ("history", "off") => s.keep_history = false,
                     ("welcomed", "yes") => s.welcomed = true,
                     ("welcomed", "no") => s.welcomed = false,
+                    ("learn", "on") => s.learn_words = true,
+                    ("learn", "off") => s.learn_words = false,
+                    ("hands_free", "yes") => s.hands_free = true,
+                    ("hands_free", "no") => s.hands_free = false,
                     _ => {}
                 }
             }
@@ -206,10 +216,12 @@ impl Settings {
         let mic = self.mic.clone().unwrap_or_default().replace(['\r', '\n'], " ");
         let history = if self.keep_history { "on" } else { "off" };
         let welcomed = if self.welcomed { "yes" } else { "no" };
+        let learn = if self.learn_words { "on" } else { "off" };
+        let hands_free = if self.hands_free { "yes" } else { "no" };
         let _ = std::fs::create_dir_all(data_dir());
         let _ = std::fs::write(
             settings_path(),
-            format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\n"),
+            format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\n"),
         );
     }
 
@@ -238,6 +250,12 @@ impl Settings {
         }
         if mine.welcomed != base.welcomed {
             out.welcomed = mine.welcomed;
+        }
+        if mine.learn_words != base.learn_words {
+            out.learn_words = mine.learn_words;
+        }
+        if mine.hands_free != base.hands_free {
+            out.hands_free = mine.hands_free;
         }
         out
     }
@@ -357,6 +375,19 @@ mod tests {
         let out = Settings::merged(&base, &mine, disk);
         assert!(out.welcomed);
         assert_eq!(out.language, Language::English);
+    }
+
+    #[test]
+    fn learn_setting_round_trip_and_merge() {
+        assert!(Settings::default().learn_words);
+        let base = Settings::default();
+        let mut mine = base.clone();
+        mine.learn_words = false;
+        let mut disk = base.clone();
+        disk.keep_history = false; // changed elsewhere meanwhile
+        let out = Settings::merged(&base, &mine, disk);
+        assert!(!out.learn_words);
+        assert!(!out.keep_history);
     }
 
     #[test]

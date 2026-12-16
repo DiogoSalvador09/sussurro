@@ -42,6 +42,8 @@ pub const RESTORE_MAX_MS: u64 = 2000;
 const RESTORE_POLL_MS: u32 = 100;
 /// Safety cap: a recording stops on its own after 5 minutes.
 pub const MAX_RECORD_MS: u32 = 5 * 60 * 1000;
+/// Longer cap while hands-free, for long dictations.
+pub const MAX_LOCKED_MS: u32 = 10 * 60 * 1000;
 /// Longest wait for Ctrl/Win to be physically released before pasting anyway.
 pub const KEY_RELEASE_WAIT_MS: u64 = 1500;
 pub const NOTICE_MS: u32 = 1600;
@@ -72,13 +74,15 @@ pub enum Event {
     Ready { backend: Backend, gpu: Option<String> },
     ModelError(String),
     /// The answer to one recording: its text (empty = nothing heard).
-    Text { text: String, lang: String, pt_share: Option<f32> },
+    Text { text: String, lang: String, pt_share: Option<f32>, fixes: u32 },
     /// The answer to one recording: it failed.
     Failed(String),
     /// The microphone couldn't be opened (from the recorder, not an answer).
     MicError(String),
     /// The update check found a newer release (version) not yet announced.
     UpdateAvailable(String),
+    /// Words learned from corrections you made after a dictation.
+    Learned(Vec<String>),
 }
 
 fn spawn_worker(main: HWND, events: Sender<Event>, pref: EnginePref) -> Sender<WorkerMsg> {
@@ -205,7 +209,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         continue;
                     }
                     if !stt::has_speech(&rec.samples_16k) {
-                        post(main, &events, Event::Text { text: String::new(), lang: String::new(), pt_share: None });
+                        post(main, &events, Event::Text { text: String::new(), lang: String::new(), pt_share: None, fixes: 0 });
                         continue;
                     }
                     let words = Words::load();
@@ -221,8 +225,9 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                     }
                     match res {
                         Ok(t) => {
-                            let text = if t.text.is_empty() { t.text } else { words.apply(&t.text) };
-                            post(main, &events, Event::Text { text, lang: t.language.to_string(), pt_share: t.pt_share })
+                            let text = if t.text.is_empty() { t.text.clone() } else { words.apply(&t.text) };
+                            let fixes = crate::words::changed_words(&t.text, &text);
+                            post(main, &events, Event::Text { text, lang: t.language.to_string(), pt_share: t.pt_share, fixes })
                         }
                         Err(e) => post(main, &events, Event::Failed(e)),
                     }
@@ -315,7 +320,7 @@ impl Pill {
         } else {
             self.opacity = (self.opacity + 0.14).min(1.0);
         }
-        if state == PillState::Listening {
+        if state == PillState::Listening || state == PillState::HandsFree {
             let lvl = level.map(audio::level_of).unwrap_or(0.0);
             crate::livelevel::publish(lvl);
             const SHAPE: [f32; BARS] = [0.55, 0.85, 1.0, 0.8, 0.6];
@@ -509,6 +514,8 @@ struct PendingPaste {
     lang: String,
     pt_share: Option<f32>,
     take: Take,
+    /// Words the dictionary or snippets changed.
+    fixes: u32,
 }
 
 struct PendingRestore {
@@ -732,6 +739,17 @@ impl App {
         unsafe { SetTimer(self.main, TIMER_NOTICE, NOTICE_MS, None) };
     }
 
+    /// Double-tap: the recording already running keeps going without the key held.
+    fn on_lock(&mut self) {
+        if !self.flow.recording {
+            hotkey::unlock();
+            return;
+        }
+        let left = MAX_LOCKED_MS.saturating_sub(self.rec_started.elapsed().as_millis() as u32).max(1000);
+        unsafe { SetTimer(self.main, TIMER_MAX_RECORD, left, None) };
+        self.pill.show(PillState::HandsFree);
+    }
+
     fn on_hotkey(&mut self, action: Action) {
         match action {
             Action::Start => {
@@ -754,6 +772,8 @@ impl App {
                     _ => {}
                 }
                 unsafe { KillTimer(self.main, TIMER_NOTICE) };
+                // Stop watching the last dictation's box before this one is written.
+                crate::uia::cancel();
                 self.recorder.start(self.settings.mic.clone());
                 self.rec_started = Instant::now();
                 self.target_app = foreground_app();
@@ -848,7 +868,7 @@ impl App {
                     self.update_tray(Some(("Sussurro", &short(&err))));
                 }
             }
-            Event::Text { text, lang, pt_share } => {
+            Event::Text { text, lang, pt_share, fixes } => {
                 self.flow.answered();
                 let take = self.takes.pop_front().unwrap_or(Take { app: String::new(), spoke_ms: 0 });
                 if text.is_empty() {
@@ -861,11 +881,15 @@ impl App {
                     Some(p) => {
                         p.text.push(' ');
                         p.text.push_str(&text);
+                        p.fixes += fixes;
                     }
-                    None => self.paste = Some(PendingPaste { text, since: Instant::now(), lang, pt_share, take }),
+                    None => self.paste = Some(PendingPaste { text, since: Instant::now(), lang, pt_share, take, fixes }),
                 }
                 unsafe { SetTimer(self.main, TIMER_PASTE, 15, None) };
                 self.update_tray(None);
+            }
+            Event::Learned(words) => {
+                self.notice_unless_recording(&short(&format!("Learned: {}", words.join(", "))));
             }
             Event::UpdateAvailable(version) => {
                 let title = format!("Sussurro {version} is available");
@@ -907,7 +931,7 @@ impl App {
             return;
         }
         unsafe { KillTimer(self.main, TIMER_PASTE) };
-        let PendingPaste { text, lang, pt_share, take, .. } = self.paste.take().unwrap();
+        let PendingPaste { text, lang, pt_share, take, fixes, .. } = self.paste.take().unwrap();
         self.last_text = Some(text.clone());
         self.settle_pill();
         if self.settings.keep_history {
@@ -918,6 +942,7 @@ impl App {
                 app: take.app,
                 audio_ms: take.spoke_ms,
                 lang_p: pt_share,
+                fixes,
             });
         }
         if self.settings.insert == InsertMode::Type {
@@ -942,7 +967,19 @@ impl App {
                 }
             }
         }
+        self.watch_for_fixes(text);
         self.update_tray(None);
+    }
+
+    /// Learn from my corrections: watch the box the text went into for a few
+    /// seconds (on its own thread). Never when learning or history is off.
+    fn watch_for_fixes(&self, text: String) {
+        if !self.settings.learn_words || !self.settings.keep_history {
+            return;
+        }
+        let main = self.main as usize;
+        let events = self.events_tx.clone();
+        crate::uia::watch(text, move |words| post(main, &events, Event::Learned(words)));
     }
 
     /// TIMER_RESTORE: puts the clipboard back once the target app has had the paste.
@@ -970,6 +1007,7 @@ impl App {
             let _ = self.worker.send(WorkerMsg::SetEngine(new.engine));
         }
         hotkey::set_mode(Mode::from_setting(new.talk_key));
+        hotkey::set_hands_free(new.hands_free);
         self.settings = new;
         self.update_tray(None);
     }
@@ -985,6 +1023,7 @@ impl App {
     /// The PC was locked, unlocked or woke up: key-ups may have gone to the
     /// lock screen, so forget held keys and drop a recording in progress.
     fn on_session_change(&mut self) {
+        hotkey::unlock();
         hotkey::reset();
         self.drop_recording();
     }
@@ -1154,8 +1193,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     };
     match msg {
         WM_HOTKEY_ACTION => {
-            let action = hotkey::action_from_code(wp);
-            with_app(&mut |app| app.on_hotkey(action));
+            if wp == hotkey::LOCK_ON_CODE {
+                with_app(&mut |app| app.on_lock());
+            } else {
+                let action = hotkey::action_from_code(wp);
+                with_app(&mut |app| app.on_hotkey(action));
+            }
             0
         }
         traymenu::WM_MENU_ACTION => {
@@ -1202,6 +1245,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }),
                 TIMER_MAX_RECORD => with_app(&mut |app| {
                     unsafe { KillTimer(app.main, TIMER_MAX_RECORD) };
+                    hotkey::unlock();
                     // Safety cap: write what was said so far. Letting go of the keys later does nothing.
                     app.on_hotkey(Action::Stop);
                 }),
@@ -1347,6 +1391,7 @@ pub fn run() -> i32 {
         use windows_sys::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
         WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
     }
+    hotkey::set_hands_free(Settings::load().hands_free);
     hotkey::spawn_hook_thread(main, WM_HOTKEY_ACTION, talk);
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {

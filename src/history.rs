@@ -20,6 +20,13 @@ pub struct Entry {
     /// On Auto: how sure it was that you spoke Portuguese (0..1), to tune the pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang_p: Option<f32>,
+    /// Words the dictionary or snippets fixed in this dictation.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fixes: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// The language of your last dictation into `app` if it was in the last
@@ -203,7 +210,7 @@ mod tests {
     #[test]
     fn stats_count() {
         let day = 1_000_000_000_000;
-        let e = |t, text: &str, ms| Entry { t, text: text.into(), lang: "en".into(), app: "x".into(), audio_ms: ms, lang_p: None };
+        let e = |t, text: &str, ms| Entry { t, text: text.into(), lang: "en".into(), app: "x".into(), audio_ms: ms, lang_p: None, fixes: 0 };
         let all = vec![e(day - 10 * 86_400_000, "one two", 1000), e(day + 5, "three four five six", 2000)];
         let s = stats(&all, day, day - 6 * 86_400_000);
         assert_eq!(s.total, 6);
@@ -218,7 +225,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("history.jsonl");
         let _ = std::fs::remove_file(&path);
-        let e = |t, text: &str| Entry { t, text: text.into(), lang: "en".into(), app: String::new(), audio_ms: 1, lang_p: None };
+        let e = |t, text: &str| Entry { t, text: text.into(), lang: "en".into(), app: String::new(), audio_ms: 1, lang_p: None, fixes: 0 };
         append_to(&path, &e(1, "a"));
         let (first, at) = read_from_path(&path, 0).unwrap();
         assert_eq!(first.len(), 1);

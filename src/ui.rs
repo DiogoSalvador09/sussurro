@@ -283,6 +283,7 @@ fn minutes_text(m: f64) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Insights,
     History,
     Dictionary,
     Snippets,
@@ -290,10 +291,11 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 5] = [Page::Home, Page::History, Page::Dictionary, Page::Snippets, Page::Settings];
+    const ALL: [Page; 6] = [Page::Home, Page::Insights, Page::History, Page::Dictionary, Page::Snippets, Page::Settings];
     fn label(self) -> &'static str {
         match self {
             Page::Home => "Home",
+            Page::Insights => "Insights",
             Page::History => "History",
             Page::Dictionary => "Dictionary",
             Page::Snippets => "Snippets",
@@ -327,6 +329,9 @@ struct Hub {
     history_version: u64,
     stats: Stats,
     stats_key: (u64, i64),
+    insights: crate::insights::Insights,
+    insights_state: crate::insights_page::InsightsState,
+    insights_key: (u64, i64),
     /// Local midnight today (Unix ms) and today's calendar day number.
     today: i64,
     today_day: i64,
@@ -337,6 +342,10 @@ struct Hub {
     engine_running: bool,
     autostart: bool,
     notice: Option<Notice>,
+    /// When words.json was last read, to pick up words the engine learned.
+    words_seen: Option<std::time::SystemTime>,
+    /// When this window opened (Unix ms): only words learned since get a notice.
+    opened_ms: i64,
     /// Window focus last frame (re-reads the startup setting when it comes back).
     focused: bool,
     minimized_now: bool,
@@ -401,7 +410,12 @@ struct Notice {
     text: String,
     at: Instant,
     error: bool,
+    /// Learned words this notice can take back ("Undo").
+    undo: Vec<String>,
 }
+
+/// How long a "Learned" notice with Undo stays.
+const UNDO_SECS: f32 = 6.0;
 
 /// The History page's filtered list, grouped by day, rebuilt only when its key changes.
 #[derive(Default)]
@@ -477,12 +491,17 @@ impl Hub {
             settings,
             settings_seen: config::settings_modified(),
             words: Words::load(),
+            words_seen: Words::modified(),
+            opened_ms: history::now_ms(),
             history: Vec::new(),
             history_seen: None,
             history_read: 0,
             history_version: 0,
             stats: Stats::default(),
             stats_key: (u64::MAX, 0),
+            insights: Default::default(),
+            insights_state: Default::default(),
+            insights_key: (u64::MAX, 0),
             today: 0,
             today_day: 0,
             status: String::new(),
@@ -569,6 +588,7 @@ impl Hub {
             self.settings_base = s;
         }
         self.refresh_history(force);
+        self.refresh_words();
         let now = history::now_ms();
         let today = local_midnight(now);
         if today != self.today {
@@ -580,6 +600,10 @@ impl Hub {
             // Local midnight six calendar days ago (noon of that day, then back to its midnight).
             let week_start = local_midnight(self.today - 6 * 86_400_000 + 12 * 3_600_000);
             self.stats = history::stats(&self.history, self.today, week_start);
+        }
+        if self.insights_key != (self.history_version, self.today) {
+            self.insights_key = (self.history_version, self.today);
+            self.insights = crate::insights::compute(&self.history, now, local_day, |e| crate::insights::Fixes { dictionary: e.fixes as u64, corrected: 0 });
         }
         // Follow Windows if light/dark changes while open.
         let dark = !windows_uses_light_theme();
@@ -615,6 +639,44 @@ impl Hub {
                 self.history_version += 1;
             }
         }
+    }
+
+    /// Re-reads words.json when it changed on disk (the engine learned a word):
+    /// the Dictionary stays current and a "Learned" notice offers Undo.
+    fn refresh_words(&mut self) {
+        let seen = Words::modified();
+        if seen == self.words_seen {
+            return;
+        }
+        self.words_seen = seen;
+        let fresh = Words::load();
+        let new: Vec<String> = fresh
+            .words
+            .iter()
+            .filter(|w| w.learned && w.added >= self.opened_ms && !self.words.words.iter().any(|o| o.phrase == w.phrase))
+            .map(|w| w.phrase.clone())
+            .collect();
+        if !new.is_empty() && self.shot.is_none() {
+            let shown: Vec<&str> = fresh
+                .words
+                .iter()
+                .filter(|w| new.contains(&w.phrase))
+                .map(|w| if w.replacement.is_empty() { w.phrase.as_str() } else { w.replacement.as_str() })
+                .collect();
+            let text = format!("Learned: {}", shown.join(", "));
+            self.notice = Some(Notice { text, at: Instant::now(), error: false, undo: new });
+        }
+        self.words = fresh;
+    }
+
+    /// Takes back words just learned (the notice's Undo).
+    fn undo_learned(&mut self, phrases: &[String]) {
+        let mut w = Words::load();
+        w.words.retain(|x| !(x.learned && phrases.contains(&x.phrase)));
+        w.save();
+        self.words_seen = Words::modified();
+        self.words = w;
+        self.flash(if phrases.len() == 1 { "Word removed" } else { "Words removed" });
     }
 
     /// Saves what changed here on top of what's on disk now (the tray may have
@@ -653,12 +715,12 @@ impl Hub {
     }
 
     fn flash(&mut self, s: &str) {
-        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: false });
+        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: false, undo: Vec::new() });
     }
 
     /// An error message: stays until you dismiss it.
     fn flash_error(&mut self, s: &str) {
-        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: true });
+        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: true, undo: Vec::new() });
     }
 
     fn talk_hint(&self) -> String {
@@ -854,6 +916,12 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: Color32) 
     };
     match page {
         Page::Home => poly(&[(3.0, 10.5), (12.0, 3.0), (21.0, 10.5), (21.0, 20.0), (20.0, 21.0), (15.0, 21.0), (15.0, 15.0), (9.0, 15.0), (9.0, 21.0), (4.0, 21.0), (3.0, 20.0)], true),
+        Page::Insights => {
+            poly(&[(5.0, 20.0), (5.0, 13.0)], false);
+            poly(&[(10.0, 20.0), (10.0, 7.0)], false);
+            poly(&[(15.0, 20.0), (15.0, 11.0)], false);
+            poly(&[(20.0, 20.0), (20.0, 4.0)], false);
+        }
         Page::History => {
             painter.circle_stroke(at(12.0, 12.0), 9.0 * k, st);
             poly(&[(12.0, 7.0), (12.0, 12.0), (15.0, 14.0)], false);
@@ -880,6 +948,19 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: Color32) 
 }
 
 /// How far a hover fill has faded in (0..1) for the control with this id.
+/// The small "Learned" tag on words Sussurro added from your corrections.
+fn learned_tag(ui: &mut egui::Ui, p: &Palette) {
+    Frame::new()
+        .stroke(Stroke::new(1.0, p.line))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Learned").font(body(11.5)).color(p.muted));
+        })
+        .response
+        .on_hover_text("Added by Sussurro after you corrected it");
+}
+
 fn hover_fade(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f32 {
     ui.ctx().animate_bool_with_time_and_easing(id.with("hover"), hovered, 0.15, egui::emath::easing::cubic_out)
 }
@@ -1653,9 +1734,12 @@ impl Hub {
         });
         if add {
             let phrase = self.new_word.trim().to_string();
+            // From disk first: the engine may have learned a word since.
+            self.words = Words::load();
             self.words.words.retain(|w| !w.phrase.eq_ignore_ascii_case(&phrase));
-            self.words.words.insert(0, Word { phrase, replacement: self.new_replacement.trim().to_string() });
+            self.words.words.insert(0, Word { phrase, replacement: self.new_replacement.trim().to_string(), ..Default::default() });
             self.words.save();
+            self.words_seen = Words::modified();
             self.new_word.clear();
             self.new_replacement.clear();
             self.flash("Word added");
@@ -1709,6 +1793,10 @@ impl Hub {
                                 ui.label(RichText::new("→").color(p.faint));
                                 ui.add(egui::Label::new(RichText::new(&w.replacement).font(body(14.5)).color(p.muted)).wrap());
                             }
+                            if w.learned {
+                                ui.add_space(4.0);
+                                learned_tag(ui, &p);
+                            }
                         });
                         ui.add_space(8.0);
                     });
@@ -1728,8 +1816,11 @@ impl Hub {
             });
         });
         if let Some(i) = remove {
-            self.words.words.remove(i);
+            let phrase = self.words.words[i].phrase.clone();
+            self.words = Words::load();
+            self.words.words.retain(|w| w.phrase != phrase);
             self.words.save();
+            self.words_seen = Words::modified();
             self.flash("Word removed");
         }
     }
@@ -1769,9 +1860,11 @@ impl Hub {
         });
         if add {
             let trigger = self.new_trigger.trim().to_string();
+            self.words = Words::load();
             self.words.snippets.retain(|s| !s.trigger.eq_ignore_ascii_case(&trigger));
             self.words.snippets.insert(0, Snippet { trigger, text: self.new_snippet.trim_end().to_string() });
             self.words.save();
+            self.words_seen = Words::modified();
             self.new_trigger.clear();
             self.new_snippet.clear();
             self.flash("Snippet added");
@@ -1840,8 +1933,11 @@ impl Hub {
             });
         });
         if let Some(i) = remove {
-            self.words.snippets.remove(i);
+            let trigger = self.words.snippets[i].trigger.clone();
+            self.words = Words::load();
+            self.words.snippets.retain(|s| s.trigger != trigger);
             self.words.save();
+            self.words_seen = Words::modified();
             self.flash("Snippet removed");
         }
     }
@@ -1930,6 +2026,23 @@ impl Hub {
                     changed |= segmented(ui, &p, &mut ins, &[(InsertMode::Paste, "Pasting"), (InsertMode::Type, "Typing")]);
                 });
                 self.settings.insert = ins;
+
+                let mut learn = self.settings.learn_words;
+                let help = if self.settings.keep_history {
+                    "After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC."
+                } else {
+                    "After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC. Paused while Keep history is off."
+                };
+                setting_row(ui, &p, false, "Learn from my corrections", help, |ui| {
+                    changed |= switch(ui, &p, &mut learn);
+                });
+                self.settings.learn_words = learn;
+
+                let mut hf = self.settings.hands_free;
+                setting_row(ui, &p, false, "Hands-free", "Double-tap the talk key to keep recording without holding it. Tap once more to stop.", |ui| {
+                    changed |= switch(ui, &p, &mut hf);
+                });
+                self.settings.hands_free = hf;
             });
 
             group(ui, &p, "Speech engine", |ui| {
@@ -2743,6 +2856,11 @@ impl eframe::App for Hub {
                         }
                         match self.page {
                             Page::Home => self.home(ui),
+                            Page::Insights => {
+                                let p = self.p;
+                                let look = crate::insights_page::Look { card: p.card, ink: p.ink, muted: p.muted, faint: p.faint, subtle: p.subtle, line: p.line, hover: p.hover };
+                                crate::insights_page::draw(ui, &look, &self.insights, &mut self.insights_state);
+                            }
                             Page::History => self.history_page(ui),
                             Page::Dictionary => self.dictionary(ui),
                             Page::Snippets => self.snippets(ui),
@@ -2771,16 +2889,18 @@ impl eframe::App for Hub {
         // until dismissed with their x.
         if let Some(n) = self.notice.clone() {
             let age = n.at.elapsed().as_secs_f32();
-            if !n.error && age > 1.8 {
+            let life = if n.undo.is_empty() { 1.8 } else { UNDO_SECS };
+            if !n.error && age > life {
                 self.notice = None;
             } else {
-                let alpha = if n.error { 1.0 } else { (1.0 - ((age - 1.4).max(0.0) / 0.4)).clamp(0.0, 1.0) };
+                let alpha = if n.error { 1.0 } else { (1.0 - ((age - (life - 0.4)).max(0.0) / 0.4)).clamp(0.0, 1.0) };
                 let inv = p.inverted();
                 let mut close = false;
+                let mut undo = false;
                 egui::Area::new(egui::Id::NULL.with("notice"))
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0))
-                    .interactable(n.error)
+                    .interactable(n.error || !n.undo.is_empty())
                     .show(&ctx, |ui| {
                         let right = if n.error { 6 } else { 14 };
                         Frame::new()
@@ -2797,12 +2917,19 @@ impl eframe::App for Hub {
                                         close = text_button_ex(ui, &inv, "\u{00D7}", p.pill_ink, 15.0, true).on_hover_text("Dismiss").clicked();
                                     } else {
                                         ui.add(label.extend());
+                                        if !n.undo.is_empty() {
+                                            ui.add_space(8.0);
+                                            undo = text_button_ex(ui, &inv, "Undo", p.pill_ink.gamma_multiply(alpha), 13.0, true).clicked();
+                                        }
                                     }
                                 });
                             });
                     });
                 if close {
                     self.notice = None;
+                }
+                if undo {
+                    self.undo_learned(&n.undo);
                 }
             }
         }
@@ -2835,7 +2962,7 @@ impl eframe::App for Hub {
 impl Hub {
     /// Ctrl+1..5 switch pages, Ctrl+F jumps to the History search.
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
+        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
         let (go, find) = ctx.input_mut(|i| {
             let go = keys.iter().position(|k| i.consume_key(egui::Modifiers::COMMAND, *k));
             (go, i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))

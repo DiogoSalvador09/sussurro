@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-16
+
+### Added
+
+- Learn from your corrections: when you fix a word Sussurro got wrong right after dictating (say "Higsfield" to "Higgsfield"), it adds the word to your Dictionary by itself and shows "Learned: Higgsfield". Learned words carry a small "Learned" tag in the Dictionary, and the window offers Undo when it is open.
+- "Learn from my corrections" in Settings > Dictation, on by default. Sussurro reads back the text box for a few seconds after a dictation, never password fields or apps running as administrator. Nothing leaves this PC and only the learned words are kept. It pauses while Keep history is off.
+- Insights: a new page with your speaking speed, the words the dictionary fixed for you, total words dictated (with what that adds up to, from an email to a novel), which kinds of apps you dictate into, how many apps you've used, and your daily streak on a calendar you can page back through. Hover for the details. Worked out on this PC from your history.
+- Hands-free: double-tap the talk key and Sussurro keeps recording without you holding it; tap once more to stop. Long dictations can run up to 10 minutes. Holding the key works exactly as before, and it can be switched off in Settings > Dictation.
+
 ## [1.1.1] - 2026-12-16
 
 ### Fixed
@@ -90,7 +99,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.1...v1.0.2
