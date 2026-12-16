@@ -65,7 +65,8 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     if tick {
-        let t = audio::resample(&crate::sounds::samples(crate::sounds::Sound::Start, 48_000), 48_000, 16_000);
+        let (tick, rate) = crate::sounds::samples(crate::sounds::Sound::Start);
+        let t = audio::resample(&tick, rate, 16_000);
         pcm.splice(0..0, t);
         secs = pcm.len() as f32 / 16_000.0;
     }

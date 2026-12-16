@@ -2491,7 +2491,7 @@ impl Hub {
                 self.settings.hands_free = hf;
 
                 let mut snd = self.settings.sounds;
-                setting_row(ui, &p, false, "Sounds", "A soft tick when Sussurro starts and stops listening.", |ui| {
+                setting_row(ui, &p, false, "Sounds", "A soft tap when Sussurro starts and stops listening.", |ui| {
                     changed |= switch(ui, &p, &mut snd);
                     ui.add_space(6.0);
                     if play_button(ui, &p).on_hover_text("Hear it").clicked() {

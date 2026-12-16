@@ -61,7 +61,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **History with search** | Find and copy anything you dictated before. Can be turned off. |
 | **Hands-free** | Double-tap the talk key to keep recording without holding it; tap once more to stop. |
 | **Write while I talk** | Long dictations are transcribed in pieces while you speak, so a minute of talking is ready about a quarter of a second after you let go. |
-| **Start and stop sounds** | An optional soft tick when Sussurro starts and stops listening. |
+| **Start and stop sounds** | An optional soft tap when Sussurro starts and stops listening. |
 | **Insights** | Time saved compared with typing, a calendar of every day you dictated, your streak, where you talk and your speed over time. |
 | **Microphone picker** | Choose any input device and check its level live. |
 | **Start with Windows** | Runs quietly in the tray after you sign in. |
@@ -213,6 +213,7 @@ Sussurro is built on the work of others:
 - [whisper-rs](https://codeberg.org/tazz4843/whisper-rs) Rust bindings (Unlicense)
 - [egui / eframe](https://github.com/emilk/egui) for the window (MIT or Apache-2.0)
 - [cpal](https://github.com/RustAudio/cpal) for audio capture (Apache-2.0)
+- Start and stop sounds: Google's [Material Design product sounds](https://m2.material.io/design/sound/sound-resources.html) (CC BY 4.0), trimmed and turned down; see `assets/sounds/NOTICE`
 
 ## License
 

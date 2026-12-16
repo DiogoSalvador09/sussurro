@@ -1,0 +1,8 @@
+start.wav, stop.wav and cancel.wav are Google's Material Design product sounds
+"navigation_forward-selection-minimal", "navigation_backward-selection-minimal"
+and "navigation_unavailable-selection", by Google, licensed under the Creative
+Commons Attribution 4.0 International licence (CC BY 4.0):
+https://creativecommons.org/licenses/by/4.0/
+
+Changes: converted to mono 16-bit WAV, trimmed, and turned down
+(about -30 dBFS; cancel about -34 dBFS).
