@@ -53,7 +53,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 
 | | |
 |---|---|
-| **Hold to talk, anywhere** | Works in every app that accepts text. The round Sussurro logo sits above the taskbar; when you talk it opens into a pill whose dots bounce with your voice. Click it to talk hands-free; right-click to hide it for an hour or turn it off. It hides during full-screen games and videos. |
+| **Hold to talk, anywhere** | Works in every app that accepts text. While you talk, a small pill above the taskbar opens from the Sussurro logo, and its dots bounce with your voice. |
 | **English and European Portuguese** | Picks the language automatically for each dictation, or set one in Settings. Portuguese is always written the European way. |
 | **Dictionary that learns** | Names, slang and uncommon words, spelled exactly the way you want them. Fix a misheard word right after dictating and Sussurro adds it by itself. |
 | **Fix from History** | Click any word in a past dictation, type the right spelling, and it goes into your Dictionary. |

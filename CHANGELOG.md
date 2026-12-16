@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.3] - 2026-12-16
+
+### Removed
+
+- The round logo no longer stays above the taskbar between dictations. The pill appears only while you talk and write, opening from the logo into the dots as before.
+
 ## [1.5.2] - 2026-12-16
 
 ### Fixed
@@ -213,7 +219,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.2...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.3...HEAD
+[1.5.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.3...v1.5.0

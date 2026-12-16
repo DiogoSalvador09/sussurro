@@ -2577,12 +2577,6 @@ impl Hub {
                 });
                 self.settings.mute_audio = mute;
 
-                let mut idle = self.settings.pill_idle;
-                setting_row(ui, &p, false, t("Keep the pill on screen"), t("Shows the small round logo above the taskbar when you're not talking. It hides during full-screen games and videos."), |ui| {
-                    changed |= switch(ui, &p, &mut idle);
-                });
-                self.settings.pill_idle = idle;
-
                 let mut smart = self.settings.smart_text;
                 setting_row(ui, &p, false, t("Smart spacing and capitals"), t("Fits the text to where your cursor is: adds a space when needed, starts lowercase mid-sentence, skips the full stop if the sentence carries on."), |ui| {
                     changed |= switch(ui, &p, &mut smart);

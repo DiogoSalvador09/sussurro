@@ -707,7 +707,7 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_RBUTTONUP => {
             let main = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| app.main)));
             if let Some(main) = main {
-                show_menu_from(main, true);
+                show_menu_from(main, false);
             }
             0
         }
@@ -1428,7 +1428,8 @@ impl App {
         hotkey::set_mode(Mode::from_setting(new.talk_key));
         hotkey::set_hands_free(new.hands_free);
         crate::stt::BEAM.store(new.beam, std::sync::atomic::Ordering::Relaxed);
-        self.pill.set_idle(new.pill_idle);
+        // The round logo no longer stays on screen between dictations.
+        self.pill.set_idle(false);
         self.settings = new;
         self.update_tray(None);
     }
@@ -1847,7 +1848,7 @@ pub fn run() -> i32 {
     };
     tray(main, NIM_ADD, icon_idle, &app.status_line(), None);
     app.update_tray(None);
-    let idle = app.settings.pill_idle;
+    let idle = false;
     APP.with(|a| *a.borrow_mut() = Some(app));
     APP.with(|a| {
         if let Some(app) = a.borrow_mut().as_mut() {
