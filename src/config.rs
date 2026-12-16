@@ -186,7 +186,7 @@ impl Default for Settings {
             stream: true,
             sounds: false,
             mute_audio: true,
-            pill_idle: true,
+            pill_idle: false,
             smart_text: true,
             theme: Theme::System,
             ui_lang: UiLang::System,

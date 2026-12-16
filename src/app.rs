@@ -269,7 +269,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         }
                         continue;
                     }
-                    if !stt::has_speech(&rec.samples_16k) {
+                    if !stt::has_voice(&rec.samples_16k) {
                         post(main, &events, Event::Text { text: String::new(), lang: String::new(), pt_share: None, fixes: 0 });
                         continue;
                     }
@@ -548,7 +548,18 @@ impl Pill {
         }
         // "Nothing heard": the dots gather into one still grey dot.
         let notice = matches!(self.state, Some(PillState::Notice(_)));
-        self.notice = if notice { (self.notice + dt / 0.2).min(1.0) } else if self.open <= 0.0 { 0.0 } else { self.notice };
+        // Any live state (a new dictation started before the pill finished closing)
+        // spreads the grey dot back into five white dots straight away.
+        let live = matches!(self.state, Some(PillState::Listening | PillState::HandsFree | PillState::Transcribing));
+        self.notice = if notice {
+            (self.notice + dt / 0.2).min(1.0)
+        } else if live {
+            (self.notice - dt / 0.12).max(0.0)
+        } else if self.open <= 0.0 {
+            0.0
+        } else {
+            self.notice
+        };
         let shake = 0.0;
         self.hov = if self.hover { (self.hov + dt / 0.12).min(1.0) } else { (self.hov - dt / 0.15).max(0.0) };
         // The words went in: a small bounce as it lands back on the logo.
@@ -707,7 +718,7 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_RBUTTONUP => {
             let main = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| app.main)));
             if let Some(main) = main {
-                show_menu_from(main, false);
+                show_menu_from(main, true);
             }
             0
         }
@@ -882,6 +893,8 @@ struct App {
     last_text: Option<String>,
     /// What went in last, so the next dictation can carry the sentence on.
     carry: Option<crate::carry::Last>,
+    /// The window in front when the pill's menu opened: Paste last transcript goes there.
+    menu_target: isize,
     /// Numbers each recording, so pieces of a cancelled one can be skipped.
     take: u64,
     /// The start tick played for the recording running now.
@@ -1001,6 +1014,12 @@ impl App {
             Item::Insert(m) => self.settings.insert = m,
             Item::Open => open_window(),
             Item::HidePill => self.pill.hide_for(Duration::from_secs(3600)),
+            Item::PasteLast => self.paste_last(),
+            Item::History => {
+                // The window opens on (or switches to) History.
+                let _ = std::fs::write(config::data_dir().join("open-page.txt"), "history");
+                open_window();
+            }
             Item::PillOff => {
                 self.settings.pill_idle = false;
                 self.pill.set_idle(false);
@@ -1098,6 +1117,31 @@ impl App {
     }
 
     /// Double-tap: the recording already running keeps going without the key held.
+    /// "Paste last transcript": the last dictation again, into the app you were in.
+    fn paste_last(&mut self) {
+        let last = if self.settings.keep_history { traymenu::last_dictation() } else { self.last_text.clone() };
+        let Some(text) = last else { return };
+        unsafe {
+            let target = self.menu_target as HWND;
+            if !target.is_null() {
+                SetForegroundWindow(target);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        if self.settings.insert == InsertMode::Type {
+            paste::type_text(&text);
+            return;
+        }
+        let saved = paste::save(self.main);
+        let seq = paste::set_text(self.main, &text);
+        paste::send_ctrl_v();
+        // Put your own clipboard back once the app has taken the text.
+        std::thread::sleep(Duration::from_millis(350));
+        if let Some(saved) = saved {
+            paste::restore(self.main, &saved, seq);
+        }
+    }
+
     /// A click on the pill: start talking hands-free, or stop.
     fn on_pill_click(&mut self) {
         if self.flow.recording {
@@ -1428,8 +1472,7 @@ impl App {
         hotkey::set_mode(Mode::from_setting(new.talk_key));
         hotkey::set_hands_free(new.hands_free);
         crate::stt::BEAM.store(new.beam, std::sync::atomic::Ordering::Relaxed);
-        // The round logo no longer stays on screen between dictations.
-        self.pill.set_idle(false);
+        self.pill.set_idle(new.pill_idle);
         self.settings = new;
         self.update_tray(None);
     }
@@ -1543,9 +1586,11 @@ fn show_menu(main: HWND) {
 
 /// The rounded menu; from the pill it also offers hiding the pill.
 fn show_menu_from(main: HWND, pill: bool) {
+    let front = unsafe { GetForegroundWindow() } as isize;
     let mut state = APP.with(|a| {
-        let g = a.borrow();
-        let app = g.as_ref().unwrap();
+        let mut g = a.borrow_mut();
+        let app = g.as_mut().unwrap();
+        app.menu_target = front;
         // From the history file when it's kept (so deletions in the window count), else from memory.
         let last = if app.settings.keep_history { traymenu::last_dictation() } else { app.last_text.clone() };
         traymenu::MenuState::new(app.menu_status(), last, app.settings.language, app.settings.insert, app.retry_label())
@@ -1843,12 +1888,13 @@ pub fn run() -> i32 {
         failure_announced: false,
         last_text: None,
         carry: None,
+        menu_target: 0,
         take: 0,
         ticked: false,
     };
     tray(main, NIM_ADD, icon_idle, &app.status_line(), None);
     app.update_tray(None);
-    let idle = false;
+    let idle = app.settings.pill_idle;
     APP.with(|a| *a.borrow_mut() = Some(app));
     APP.with(|a| {
         if let Some(app) = a.borrow_mut().as_mut() {

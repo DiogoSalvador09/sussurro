@@ -463,6 +463,8 @@ const PT: &[(&str, &str)] = &[
     ("Error", "Erro"),
     ("Open Sussurro", "Abrir o Sussurro"),
     ("Hide for 1 hour", "Esconder durante 1 hora"),
+    ("Paste last transcript", "Colar o último ditado"),
+    ("Transcript history", "Histórico de ditados"),
     ("Turn off the pill", "Desligar a pílula"),
     ("Quit", "Sair"),
     ("Nothing dictated yet", "Ainda não há ditados"),

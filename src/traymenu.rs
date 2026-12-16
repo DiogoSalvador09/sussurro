@@ -57,6 +57,10 @@ pub enum Item {
     /// From the pill's right-click menu.
     HidePill,
     PillOff,
+    /// From the pill's right-click menu: paste the last dictation again.
+    PasteLast,
+    /// From the pill's right-click menu: open History.
+    History,
     Retry,
     Quit,
 }
@@ -73,6 +77,8 @@ pub fn code(item: Item) -> usize {
         Item::Retry => 8,
         Item::Quit => 9,
         Item::HidePill => 10,
+        Item::PasteLast => 12,
+        Item::History => 13,
         Item::PillOff => 11,
     }
 }
@@ -90,6 +96,8 @@ pub fn item_from_code(c: usize) -> Option<Item> {
         9 => Item::Quit,
         10 => Item::HidePill,
         11 => Item::PillOff,
+        12 => Item::PasteLast,
+        13 => Item::History,
         _ => return None,
     })
 }
@@ -121,6 +129,15 @@ impl MenuState {
 
     /// In the order the arrow keys walk them.
     pub fn items(&self) -> Vec<Item> {
+        if self.pill {
+            let mut v = Vec::with_capacity(3);
+            if self.last_text.is_some() {
+                v.push(Item::PasteLast);
+            }
+            v.push(Item::History);
+            v.push(Item::HidePill);
+            return v;
+        }
         let mut v = Vec::with_capacity(9);
         if self.last_text.is_some() {
             v.push(Item::Copy);
@@ -128,10 +145,6 @@ impl MenuState {
         v.extend(LANGS.iter().map(|l| Item::Lang(*l)));
         v.extend(INSERTS.iter().map(|m| Item::Insert(*m)));
         v.push(Item::Open);
-        if self.pill {
-            v.push(Item::HidePill);
-            v.push(Item::PillOff);
-        }
         if self.retry.is_some() {
             v.push(Item::Retry);
         }
@@ -595,11 +608,10 @@ pub fn render(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
     let group_h = lh11 + p(6.0) + seg_h;
     let rule = p(1.0).max(1.0);
     let row_h = p(16.0) + lh13;
-    let mut rows: Vec<(Item, String)> = vec![(Item::Open, t("Open Sussurro").into())];
     if st.pill {
-        rows.push((Item::HidePill, t("Hide for 1 hour").into()));
-        rows.push((Item::PillOff, t("Turn off the pill").into()));
+        return render_compact(st, th, scale);
     }
+    let mut rows: Vec<(Item, String)> = vec![(Item::Open, t("Open Sussurro").into())];
     if let Some(r) = &st.retry {
         // The engine names it in English ("Retry download").
         rows.push((Item::Retry, i18n::t_dyn(r)));
@@ -753,6 +765,65 @@ pub fn render(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
     (c, Layout { w, h, card, hits })
 }
 
+/// The pill's right-click menu, like Wispr Flow's: a short plain list.
+/// Paste last transcript (greyed when there is none), Transcript history,
+/// then Hide for 1 hour below a line.
+fn render_compact(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
+    let s = scale.max(0.5);
+    let p = |v: f32| (v * s).round();
+    let f13 = Font::new((13.0 * s).round() as i32, 400);
+    let lh13 = (13.0 * LH * s).round();
+    let m = p(MARGIN);
+    let bw = p(1.0).max(1.0);
+    let pad = p(5.0);
+    let row_h = p(12.0) + lh13;
+    let rule_gap = p(5.0);
+    let rule = p(1.0).max(1.0);
+    let rows: [(Item, &str, bool); 3] = [
+        (Item::PasteLast, t("Paste last transcript"), st.last_text.is_some()),
+        (Item::History, t("Transcript history"), true),
+        (Item::HidePill, t("Hide for 1 hour"), true),
+    ];
+    let text_w = rows.iter().map(|r| f13.width(r.1)).fold(0.0f32, f32::max);
+    let cw = (text_w + p(24.0) + 2.0 * (bw + pad)).max(p(190.0)).round();
+    let ch = 2.0 * (bw + pad) + 3.0 * row_h + 2.0 * rule_gap + rule;
+    let w = (cw + 2.0 * m) as usize;
+    let h = (ch + 2.0 * m) as usize;
+    let mut c = Canvas::new(w, h);
+    let card = [m, m, cw, ch];
+    let radius = p(10.0);
+    shadow(&mut c, [m, m + p(6.0), cw, ch], radius, p(8.0), th.shadow);
+    shadow(&mut c, [m, m + p(1.0), cw, ch], radius, p(1.5).max(1.0), th.shadow * 0.5);
+    rect(&mut c, card, radius, th.border);
+    rect(&mut c, [m + bw, m + bw, cw - 2.0 * bw, ch - 2.0 * bw], radius - bw, th.card);
+    let ix = m + bw + pad;
+    let iw = cw - 2.0 * (bw + pad);
+    let mut hits = Vec::new();
+    let mut y = m + bw + pad;
+    for (i, (item, text, on)) in rows.iter().enumerate() {
+        if i == 2 {
+            y += rule_gap;
+            rect(&mut c, [ix + p(6.0), y, iw - p(12.0), rule], 0.0, th.line);
+            y += rule + rule_gap;
+        }
+        let r = [ix, y, iw, row_h];
+        if *on && st.hot == Some(*item) {
+            rect(&mut c, r, p(6.0), th.hover);
+            if st.keyboard {
+                outline(&mut c, [r[0] + 0.5, r[1] + 0.5, r[2] - 1.0, r[3] - 1.0], p(6.0) - 0.5, 1.0, th.muted);
+            }
+        }
+        let mk = f13.mask(text);
+        let ty = y + ((row_h - mk.h as f32) / 2.0).round();
+        c.text(&mk, ix + p(12.0) - 1.0, ty, if *on { th.ink } else { th.muted });
+        if *on {
+            hits.push((*item, r));
+        }
+        y += row_h;
+    }
+    (c, Layout { w, h, card, hits })
+}
+
 /// Where the window goes: the card's corner at the cursor, opening up and to
 /// the right, flipped to stay inside the work area. Returns the window's
 /// top-left (the canvas includes `margin` of shadow around the card).
@@ -787,6 +858,9 @@ const TIMER_POLL: usize = 1;
 /// WM_MOUSELEAVE (not exported by windows-sys under the features this crate enables).
 const MOUSE_LEAVE: u32 = 0x02A3;
 const TIMER_COPIED: usize = 2;
+/// The opening fade and slide.
+const TIMER_INTRO: usize = 3;
+const INTRO_SECS: f32 = 0.16;
 const COPIED_MS: u32 = 900;
 /// A right-click on the tray icon this soon after the menu closed is the
 /// click that closed it: don't open it again (the icon toggles the menu).
@@ -806,6 +880,9 @@ struct Menu {
     down: Option<Item>,
     buttons_down: bool,
     tracking: bool,
+    /// What's on screen, kept for the opening animation.
+    canvas: Option<Canvas>,
+    opened: Instant,
 }
 
 thread_local! {
@@ -881,7 +958,9 @@ pub fn open(main: HWND, state: MenuState) -> bool {
         if hwnd.is_null() {
             return false;
         }
-        if !present(hwnd, &canvas, pos) {
+        // Starts invisible and a few pixels low; the intro timer fades and lifts it in.
+        let lift = (6.0 * scale).round() as i32;
+        if !present_a(hwnd, &canvas, POINT { x: pos.x, y: pos.y + lift }, 0) {
             DestroyWindow(hwnd);
             return false;
         }
@@ -889,7 +968,7 @@ pub fn open(main: HWND, state: MenuState) -> bool {
         MENU.with(|m| {
             *m.borrow_mut() = Some(Menu {
                 hwnd, main, state, theme, scale, layout, anchor, work: mi.rcWork, pos,
-                down: None, buttons_down, tracking: false,
+                down: None, buttons_down, tracking: false, canvas: Some(canvas), opened: Instant::now(),
             })
         });
         ShowWindow(hwnd, SW_SHOW);
@@ -899,8 +978,29 @@ pub fn open(main: HWND, state: MenuState) -> bool {
         SetFocus(hwnd);
         // Backup for clicks elsewhere in case activation was refused.
         SetTimer(hwnd, TIMER_POLL, 30, None);
+        SetTimer(hwnd, TIMER_INTRO, 8, None);
     }
     true
+}
+
+/// One frame of the opening: fades in and settles up into place (ease-out).
+fn intro_tick() {
+    let job = MENU.with(|m| {
+        let mut g = m.try_borrow_mut().ok()?;
+        let menu = g.as_mut()?;
+        let t = (menu.opened.elapsed().as_secs_f32() / INTRO_SECS).min(1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        let lift = ((1.0 - e) * 6.0 * menu.scale).round() as i32;
+        let done = t >= 1.0;
+        let canvas = if done { menu.canvas.take()? } else { menu.canvas.clone()? };
+        Some((menu.hwnd, canvas, POINT { x: menu.pos.x, y: menu.pos.y + lift }, (e * 255.0).round() as u8, done))
+    });
+    if let Some((hwnd, canvas, pos, alpha, done)) = job {
+        present_a(hwnd, &canvas, pos, alpha);
+        if done {
+            unsafe { KillTimer(hwnd, TIMER_INTRO) };
+        }
+    }
 }
 
 fn place_for(anchor: POINT, work: RECT, l: &Layout, scale: f32) -> POINT {
@@ -944,6 +1044,9 @@ fn redraw() {
         let (canvas, layout) = render(&menu.state, &menu.theme, menu.scale);
         menu.pos = place_for(menu.anchor, menu.work, &layout, menu.scale);
         menu.layout = layout;
+        // A redraw mid-opening ends the animation (the new picture shows at once).
+        menu.canvas = None;
+        unsafe { KillTimer(menu.hwnd, TIMER_INTRO) };
         Some((menu.hwnd, canvas, menu.pos))
     });
     if let Some((hwnd, canvas, pos)) = job {
@@ -952,6 +1055,10 @@ fn redraw() {
 }
 
 fn present(hwnd: HWND, c: &Canvas, pos: POINT) -> bool {
+    present_a(hwnd, c, pos, 255)
+}
+
+fn present_a(hwnd: HWND, c: &Canvas, pos: POINT, alpha: u8) -> bool {
     unsafe {
         let (w, h) = (c.w as i32, c.h as i32);
         let screen = GetDC(std::ptr::null_mut());
@@ -972,7 +1079,7 @@ fn present(hwnd: HWND, c: &Canvas, pos: POINT) -> bool {
             let old = SelectObject(mem, bmp as HGDIOBJ);
             let size = SIZE { cx: w, cy: h };
             let pt_src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
             ok = UpdateLayeredWindow(hwnd, screen, &pos, &size, mem, &pt_src, 0, &blend, ULW_ALPHA) != 0;
             SelectObject(mem, old);
             DeleteObject(bmp as HGDIOBJ);
@@ -1040,7 +1147,7 @@ fn activate(item: Item) {
                 menu.state.insert = v;
                 Then::RedrawPost(menu.main, code(item))
             }
-            Item::Open | Item::HidePill | Item::PillOff | Item::Retry | Item::Quit => Then::CloseAndPost(menu.main, code(item)),
+            Item::Open | Item::HidePill | Item::PillOff | Item::PasteLast | Item::History | Item::Retry | Item::Quit => Then::CloseAndPost(menu.main, code(item)),
         }
     });
     match then {
@@ -1174,6 +1281,7 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 TIMER_COPIED => close(),
+                TIMER_INTRO => intro_tick(),
                 _ => {}
             }
             0
@@ -1209,7 +1317,11 @@ pub fn shot(path: &std::path::Path, args: &[String]) -> i32 {
         "hover" => st.hot = Some(Item::Open),
         "pill" => {
             st.pill = true;
-            st.hot = Some(Item::HidePill);
+            st.hot = Some(Item::History);
+        }
+        "pill-empty" => {
+            st.pill = true;
+            st.last_text = None;
         }
         "focus" => {
             st.hot = Some(Item::Lang(Language::Auto));

@@ -202,7 +202,8 @@ const ALWAYS_INVENTED: &[&str] = &[
 /// Short phrases whisper also invents from noise, but that people really say
 /// ("Obrigado.", "Thank you."): dropped only when the audio backs that up.
 const OFTEN_INVENTED: &[&str] = &[
-    "thank you", "you", "bye", "obrigado", "obrigada", "tchau", "e aí", "até a próxima",
+    "thank you", "thank you very much", "thanks", "you", "bye", "obrigado", "obrigada", "muito obrigado",
+    "tchau", "e aí", "até a próxima", "okay", "ok", "so",
 ];
 
 fn normalise(s: &str) -> String {
@@ -223,7 +224,7 @@ pub struct Evidence {
 /// Quiet: a peak under about -34 dBFS is background noise, not a voice at the mic.
 const WEAK_PEAK: f32 = 0.02;
 /// Short: even "Bye." takes longer than this.
-const SHORT_VOICED_SECS: f32 = 0.25;
+const SHORT_VOICED_SECS: f32 = 0.2;
 /// Whisper itself doubts there was speech.
 const DOUBTFUL_NO_SPEECH: f32 = 0.4;
 
@@ -237,6 +238,17 @@ pub fn drop_as_hallucination(s: &str, ev: &Evidence) -> bool {
     }
     OFTEN_INVENTED.contains(&l.as_str())
         && (ev.peak < WEAK_PEAK || ev.voiced_secs < SHORT_VOICED_SECS || ev.no_speech > DOUBTFUL_NO_SPEECH)
+}
+
+/// Whisper sometimes "hears" a line of its own prompt in noise ("I just carry on.").
+/// A short dictation that is just a piece of the prompt is dropped.
+pub fn echoes_prompt(s: &str, prompts: &[&str], voiced_secs: f32) -> bool {
+    let l = normalise(s);
+    let l = l.trim_matches(|c: char| !c.is_alphanumeric());
+    if l.split_whitespace().count() < 2 || voiced_secs >= 1.0 {
+        return false;
+    }
+    prompts.iter().any(|p| p.to_lowercase().contains(l))
 }
 
 #[cfg(test)]
@@ -273,6 +285,9 @@ mod tests {
         assert!(drop_as_hallucination("you", &Evidence { no_speech: 0.6, ..clear }));
         // Video outros and subtitle credits are never dictation.
         assert!(drop_as_hallucination("Thanks for watching!", &clear));
+        assert!(echoes_prompt("I just carry on.", &["and when I pause, I just carry on."], 0.1));
+        assert!(!echoes_prompt("I just carry on.", &["and when I pause, I just carry on."], 1.5));
+        assert!(!echoes_prompt("Hello.", &["Hello, how are you?"], 0.1));
         assert!(drop_as_hallucination("  ", &clear));
         // Ordinary text is never touched.
         assert!(!drop_as_hallucination("Obrigado pela ajuda.", &Evidence { peak: 0.01, voiced_secs: 0.0, no_speech: 0.7 }));

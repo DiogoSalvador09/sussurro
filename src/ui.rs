@@ -699,6 +699,14 @@ impl Hub {
             return;
         }
         self.last_poll = Instant::now();
+        // The pill's menu asked for a page ("Transcript history").
+        let ask = config::data_dir().join("open-page.txt");
+        if let Ok(k) = std::fs::read_to_string(&ask) {
+            let _ = std::fs::remove_file(&ask);
+            if let Some(pg) = Page::ALL.into_iter().find(|p| p.key() == k.trim()) {
+                self.go(pg);
+            }
+        }
         // Screenshots run with no engine: show it as running so the pictures match real use.
         self.engine_running = engine_running() || std::env::var_os("SUSSURRO_SHOTS_ENGINE").is_some();
         let st = std::fs::read_to_string(config::status_path()).unwrap_or_default();
@@ -2576,6 +2584,12 @@ impl Hub {
                     changed |= switch(ui, &p, &mut mute);
                 });
                 self.settings.mute_audio = mute;
+
+                let mut idle = self.settings.pill_idle;
+                setting_row(ui, &p, false, t("Keep the pill on screen"), t("Shows the small round logo above the taskbar when you're not talking. It hides during full-screen games and videos."), |ui| {
+                    changed |= switch(ui, &p, &mut idle);
+                });
+                self.settings.pill_idle = idle;
 
                 let mut smart = self.settings.smart_text;
                 setting_row(ui, &p, false, t("Smart spacing and capitals"), t("Fits the text to where your cursor is: adds a space when needed, starts lowercase mid-sentence, skips the full stop if the sentence carries on."), |ui| {

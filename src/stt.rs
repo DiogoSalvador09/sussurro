@@ -215,7 +215,12 @@ impl Engine {
             out = text::to_pt_pt(&out);
         }
         let (peak, voiced_secs) = speech_stats(pcm_16k);
-        if text::drop_as_hallucination(&out, &text::Evidence { peak, voiced_secs, no_speech }) {
+        if std::env::var_os("SUSSURRO_DEBUG_EVIDENCE").is_some() {
+            eprintln!("evidence gate={} raw={out:?} peak={peak:.4} voiced={voiced_secs:.2}", has_voice(pcm_16k));
+        }
+        if text::drop_as_hallucination(&out, &text::Evidence { peak, voiced_secs, no_speech })
+            || text::echoes_prompt(&out, &[EN_PROMPT, PT_PT_PROMPT], voiced_secs)
+        {
             out.clear();
         }
         Ok(Transcript { text: out, language, elapsed: t0.elapsed(), pt_share })
@@ -317,16 +322,36 @@ pub fn has_speech(pcm_16k: &[f32]) -> bool {
     window_rms(pcm_16k).fold(0.0f32, f32::max) > SPEECH_RMS
 }
 
-/// (loudest 30 ms window, seconds of windows above the speech level).
-pub fn speech_stats(pcm_16k: &[f32]) -> (f32, f32) {
-    let mut peak = 0.0f32;
-    let mut voiced = 0usize;
-    for r in window_rms(pcm_16k) {
-        peak = peak.max(r);
-        if r > SPEECH_RMS {
-            voiced += 1;
-        }
+/// For a whole dictation: something must stand out from the room (a voice,
+/// not a fan, hiss or a key click) for a moment, or Whisper only invents words
+/// ("Thank you."). Pieces of a long dictation use `has_speech`, since they
+/// can be all talking with no quiet bit to compare against.
+pub fn has_voice(pcm_16k: &[f32]) -> bool {
+    if !has_speech(pcm_16k) {
+        return false;
     }
+    let (peak, voiced) = speech_stats(pcm_16k);
+    peak > 0.0 && voiced >= 0.12
+}
+
+/// (loudest 30 ms window, seconds of windows that stand out as a voice).
+/// "Stand out" is measured against the room: a window counts only if it is
+/// over the speech level AND about 4x (12 dB) louder than the quiet floor of
+/// this recording, so a fan, hiss or a loud mic gain doesn't count as talking.
+pub fn speech_stats(pcm_16k: &[f32]) -> (f32, f32) {
+    let rms: Vec<f32> = window_rms(pcm_16k).collect();
+    if rms.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted = rms.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    // The quietest bit of the recording (the room before/after you talk).
+    let floor = sorted[sorted.len() / 20];
+    let gate = SPEECH_RMS.max(floor * 3.0);
+    let peak = *sorted.last().unwrap();
+    let voiced = rms.iter().filter(|&&r| r > gate).count();
+    // Relative to the room too: a peak barely over the floor isn't a voice.
+    let peak = if peak > floor * 4.0 { peak } else { 0.0 };
     (peak, voiced as f32 * 0.03)
 }
 

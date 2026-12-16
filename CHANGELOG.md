@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-16
+
+### Added
+
+- Optional always-on logo above the taskbar: Settings, Keep the pill on screen (off by default). Click it to talk hands-free. It hides during full-screen games and videos.
+- Right-click the logo for a short menu: Paste last transcript, Transcript history and Hide for 1 hour.
+- Menus fade and slide in instead of popping up.
+
+### Changed
+
+- While you talk, the pill shows five small bars that move with your voice, instead of dots.
+
+### Fixed
+
+- Saying nothing no longer types "Thank you." or other invented words. Sussurro compares the recording with the room's own background noise, and if no voice stands out, Whisper doesn't run at all.
+- Starting a new dictation right after "Nothing heard" could keep the single grey dot instead of the moving bars.
+
 ## [1.5.3] - 2026-12-16
 
 ### Removed
@@ -219,7 +236,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.3...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.0...v1.5.1

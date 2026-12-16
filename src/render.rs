@@ -12,6 +12,7 @@ pub const LINE: Rgba = Rgba(1.0, 1.0, 1.0, 0.10);
 pub const TEXT: Rgba = Rgba(0.95, 0.95, 0.95, 1.0);
 pub const MUTED: Rgba = Rgba(0.56, 0.56, 0.58, 1.0);
 
+#[derive(Clone)]
 pub struct Canvas {
     pub w: usize,
     pub h: usize,
@@ -530,13 +531,18 @@ pub fn draw_liquid(f: &LiquidFrame) -> Canvas {
     let close = ss(0.0, 0.35, b);
     let m = ss(0.25, 1.0, b);
     let lv = f.level * (1.0 - f.flat) * b;
-    let dots: Vec<(f32, f32, f32)> = (0..5)
+    // Five small rounded bars (x, half-width, half-height) that grow with your voice.
+    // At rest they are one disc (the logo); for "Nothing heard" they gather into one grey dot.
+    let gather = 1.0 - f.notice;
+    let bars: Vec<(f32, f32, f32)> = (0..5)
         .map(|i| {
             let fi = i as f32;
-            let jump = -(lv * 5.5) * (f.time * (5.5 + fi * 0.7) + fi * 1.4).sin().abs() + lv * 2.3;
-            let calm = f.flat * 1.4 * (f.time * 5.0 - fi * 1.2).sin() * b * (1.0 - f.notice);
-            let gather = 1.0 - f.notice;
-            ((fi - 2.0) * 7.6 * m * gather, (jump * gather + calm) * m, lerp(LIQ_D0 / 2.0, lerp(2.7, 3.2, f.notice), m))
+            let shape = [0.55, 0.85, 1.0, 0.85, 0.55][i];
+            let talk = lv * 7.5 * shape * (0.35 + 0.65 * (f.time * (5.5 + fi * 0.7) + fi * 1.4).sin().abs());
+            let calm = f.flat * 1.8 * (0.5 + 0.5 * (f.time * 5.0 - fi * 1.2).sin()) * b;
+            let hw = lerp(LIQ_D0 / 2.0, lerp(1.35, 3.2, f.notice), m);
+            let hh = lerp(LIQ_D0 / 2.0, hw + (1.4 + talk + calm) * gather, m).max(hw);
+            ((fi - 2.0) * 6.2 * m * gather, hw, hh)
         })
         .collect();
     let th = 7.0 / 60.0 * LIQ_D0 * (1.0 - close);
@@ -554,8 +560,11 @@ pub fn draw_liquid(f: &LiquidFrame) -> Canvas {
             let mut white = 0.0;
             if x.abs() < LIQ_W1 / 2.0 + 4.0 && y.abs() < LIQ_H1 / 2.0 + 4.0 {
                 let mut d = f32::MAX;
-                for &(dx, dy, r) in &dots {
-                    d = d.min(((x - dx).powi(2) + (y - dy).powi(2)).sqrt() - r);
+                for &(dx, hw, hh) in &bars {
+                    // A capsule standing up: a circle stretched to height 2*hh.
+                    let qx = (x - dx).abs();
+                    let qy = (y.abs() - (hh - hw)).max(0.0);
+                    d = d.min((qx * qx + qy * qy).sqrt() - hw);
                 }
                 if th > 0.01 {
                     let cut = (y - icon_wave(x)).abs() - th / 2.0;
