@@ -1611,6 +1611,9 @@ fn keep_words() -> Vec<String> {
 
 fn fit_to_caret(text: String) -> String {
     let Some(around) = crate::context::around_caret(crate::context::BUDGET) else { return text };
+    if around.terminal {
+        return crate::context::fit_space(&around.before, &text);
+    }
     let keep = keep_words();
     let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
     crate::context::fit(&around.before, &around.after, &text, &keep)

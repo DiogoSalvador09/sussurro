@@ -5,6 +5,9 @@
 //! - a lowercase start in the middle of a sentence (names and acronyms kept);
 //! - no closing full stop when the sentence carries on after the caret.
 //!
+//! In a terminal only the space is added: a prompt before the caret isn't a
+//! sentence, so capitals and full stops are left as spoken.
+//!
 //! `fit` is the pure part. `around_caret` is the reading; when it is slow,
 //! unsupported, a password box or a terminal, nothing is read and the text
 //! goes in unchanged. Nothing read is stored or logged.
@@ -135,6 +138,16 @@ pub fn fit(before: &str, after: &str, text: &str, keep: &[&str]) -> String {
     out
 }
 
+/// Terminals: only the space in front (rule 1 of `fit`).
+pub fn fit_space(before: &str, text: &str) -> String {
+    match (before.chars().last(), text.chars().next()) {
+        (Some(last), Some(first)) if !last.is_whitespace() && !opener(last) && !sticks_left(first) && !first.is_whitespace() => {
+            format!(" {text}")
+        }
+        _ => text.to_string(),
+    }
+}
+
 // --------------------------------------------------------------- reading ----
 
 /// The text around the caret of the focused box.
@@ -142,6 +155,8 @@ pub fn fit(before: &str, after: &str, text: &str, keep: &[&str]) -> String {
 pub struct Around {
     pub before: String,
     pub after: String,
+    /// Read from a terminal: only the space rule applies.
+    pub terminal: bool,
 }
 
 struct Req {
@@ -221,11 +236,9 @@ fn read_element(el: &IUIAutomationElement) -> Option<Around> {
         if el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
             return None;
         }
-        // Terminals: a prompt before the caret isn't a sentence.
+        // Terminals: a prompt before the caret isn't a sentence (see `fit_space`).
         let class = el.CachedClassName().map(|s| s.to_string()).unwrap_or_default();
-        if matches!(class.as_str(), "TermControl" | "ConsoleWindowClass" | "PseudoConsoleWindow") {
-            return None;
-        }
+        let terminal = matches!(class.as_str(), "TermControl" | "ConsoleWindowClass" | "PseudoConsoleWindow");
         // The selection (the dictation replaces it), or else the caret.
         let tp = el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok();
         let sel = match tp.as_ref().and_then(selection) {
@@ -244,7 +257,7 @@ fn read_element(el: &IUIAutomationElement) -> Option<Around> {
         a.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, AFTER).ok()?;
         let before = b.GetText(BEFORE * 2).ok()?.to_string();
         let after = a.GetText(AFTER * 2).ok()?.to_string();
-        Some(Around { before, after })
+        Some(Around { before, after, terminal })
     }
 }
 
@@ -273,7 +286,8 @@ pub fn probe() -> i32 {
     println!("timed read ({} ms, budget {} ms): {again:?}", t.elapsed().as_millis(), BUDGET.as_millis());
     if let Some(a) = again.or(first) {
         for sample in ["Hello there.", "NASA called.", "I think so."] {
-            println!("  {sample:?} would go in as {:?}", fit(&a.before, &a.after, sample, &[]));
+            let out = if a.terminal { fit_space(&a.before, sample) } else { fit(&a.before, &a.after, sample, &[]) };
+            println!("  {sample:?} would go in as {out:?}");
         }
         0
     } else {
@@ -340,7 +354,7 @@ pub fn self_test() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{fit, fit_space};
 
     fn f(before: &str, after: &str, text: &str) -> String {
         fit(before, after, text, &[])
@@ -418,6 +432,16 @@ mod tests {
         assert_eq!(f("I bought an ", "", "iPhone."), "iPhone.");
         assert_eq!(f("lunch at ", "", "McDonald's."), "McDonald's.");
         assert_eq!(f("push to ", "", "GitHub."), "GitHub.");
+    }
+
+    #[test]
+    fn terminal_only_adds_the_space() {
+        assert_eq!(fit_space("> Hello", "Hello."), " Hello.");
+        assert_eq!(fit_space("> Hello ", "Hello."), "Hello.");
+        assert_eq!(fit_space("PS C:\\> ", "Hello."), "Hello.");
+        assert_eq!(fit_space("> Hello", ", then."), ", then.");
+        assert_eq!(fit_space("> (", "Hello"), "Hello");
+        assert_eq!(fit_space("", "Hello"), "Hello");
     }
 
     #[test]
