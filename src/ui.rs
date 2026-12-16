@@ -1287,13 +1287,13 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// The bars of the voice card: `heights` are 0..1, drawn 4 px wide, 4 px apart,
-/// centred on `rect`'s height, ending at its right edge. The last three can be red.
-fn wave_bars(painter: &egui::Painter, p: &Palette, rect: egui::Rect, heights: &[f32], red_tail: bool) {
+/// centred on `rect`'s height, ending at its right edge. All in the ink colour.
+fn wave_bars(painter: &egui::Painter, p: &Palette, rect: egui::Rect, heights: &[f32], _red_tail: bool) {
     let n = heights.len();
     for (i, h) in heights.iter().enumerate() {
         let x = rect.right() - (n - i) as f32 * 8.0 + 4.0;
         let bh = (h.clamp(0.0, 1.0) * rect.height()).max(4.0);
-        let color = if red_tail && i + 3 >= n { p.live } else { p.ink };
+        let color = p.ink;
         painter.rect_filled(egui::Rect::from_min_size(pos2(x, rect.center().y - bh / 2.0), vec2(4.0, bh)), CornerRadius::same(2), color);
     }
 }
