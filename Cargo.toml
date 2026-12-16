@@ -1,6 +1,6 @@
 [package]
 name = "sussurro"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2024"
 description = "Private, fully local push-to-talk dictation for Windows"
 
@@ -49,6 +49,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_Time",
     "Win32_System_RemoteDesktop",
     "Win32_Media_Audio",
+    "Win32_Graphics_Dwm",
 ] }
 
 [profile.release]

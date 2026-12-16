@@ -418,8 +418,8 @@ pub fn pill_frames(dir: &std::path::Path) -> Result<(), String> {
 // closes, the disc splits into four dots that bounce with your voice, and the
 // label comes in on the right. Same maths as the design preview.
 
-const LIQ_D0: f32 = 17.2; // white disc at rest
-const LIQ_RIM0: f32 = 3.4; // dark rim at rest (room to breathe around the disc)
+const LIQ_D0: f32 = 14.4; // white disc at rest
+const LIQ_RIM0: f32 = 4.8; // dark rim at rest (room to breathe around the disc)
 const LIQ_W1: f32 = 44.0; // the dots' area when open
 const LIQ_H1: f32 = 22.0;
 const LIQ_RIM1: f32 = 3.0;
@@ -567,16 +567,22 @@ pub fn draw_liquid(f: &LiquidFrame) -> Canvas {
                     d = d.min((qx * qx + qy * qy).sqrt() - hw);
                 }
                 if th > 0.01 {
-                    let cut = (y - icon_wave(x)).abs() - th / 2.0;
+                    // Distance across the stroke (along its normal), like the real
+                    // icon's: measured straight up and down, the cut came out thin
+                    // on the slopes and the white halves looked fat.
+                    let slope = (icon_wave(x + 0.05) - icon_wave(x - 0.05)) / 0.1;
+                    let cut = (y - icon_wave(x)).abs() / (1.0 + slope * slope).sqrt() - th / 2.0;
                     d = d.max(-cut);
                 }
                 white = (0.5 - d * s * pop).clamp(0.0, 1.0);
             }
             // Dark glass: see-through a little, with a faint light edge.
-            const GLASS: f32 = 0.80;
-            let edge = (1.0 - (db * s * pop + 1.0).abs()).clamp(0.0, 1.0) * 0.16;
+            const GLASS: f32 = 0.50;
+            let edge = (1.0 - (db * s * pop + 1.0).abs()).clamp(0.0, 1.0) * 0.26;
             // premultiplied: glass, then the edge over it, then the white over both
-            let (rgb1, a1) = (INK.0 * GLASS * (1.0 - edge) + edge, GLASS * (1.0 - edge) + edge);
+            // Smoky grey glass (not black), so it reads as glass even on a black screen.
+            const TINT: f32 = 0.22;
+            let (rgb1, a1) = (TINT * GLASS * (1.0 - edge) + edge, GLASS * (1.0 - edge) + edge);
             let gw = 1.0 - 0.45 * f.notice * b; // the dot greys out for a notice
             let (rgb, al) = (rgb1 * (1.0 - white) + gw * white, a1 * (1.0 - white) + white);
             c.px[py * cw + px] = [rgb * cb, rgb * cb, rgb * cb, al * cb];

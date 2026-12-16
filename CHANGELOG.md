@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-16
+
+### Changed
+
+- The pill animates at your screen's refresh rate (60, 144, 240 Hz and so on), and only while something moves.
+- Holding the mouse on the always-on logo works like the talk key: talk while it's held, let go to write.
+- The always-on logo now has the real icon's proportions: a smaller white disc and an even S cut.
+- The pill's dark glass is smoky grey and more see-through, with a faint light edge, so it reads as glass on any background.
+
 ## [1.6.0] - 2026-12-16
 
 ### Added
@@ -236,7 +245,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.1...v1.5.2

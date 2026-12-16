@@ -26,7 +26,61 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_HOTKEY_ACTION: u32 = WM_APP + 2;
 const WM_WORKER: u32 = WM_APP + 3;
 
-const TIMER_ANIM: usize = 1;
+/// Pill animation paced by the screen: one frame per refresh (60, 144, 240 Hz...),
+/// and only while something moves. A thread waits for each composition
+/// (DwmFlush) and asks the pill window for a frame; it never queues more than one.
+mod vsync {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+    pub const FRAME_MSG: u32 = WM_APP + 41;
+    static ON: AtomicBool = AtomicBool::new(false);
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    static TARGET: AtomicUsize = AtomicUsize::new(0);
+    static WAKE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+
+    fn wake() -> &'static (Mutex<()>, Condvar) {
+        WAKE.get_or_init(|| {
+            std::thread::spawn(|| loop {
+                let (m, cv) = wake();
+                {
+                    let mut g = m.lock().unwrap();
+                    while !ON.load(Ordering::Acquire) {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+                // Blocks until the next screen refresh is composed.
+                let ok = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } >= 0;
+                if !ok {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                if ON.load(Ordering::Acquire) && !PENDING.swap(true, Ordering::AcqRel) {
+                    unsafe { PostMessageW(TARGET.load(Ordering::Acquire) as HWND, FRAME_MSG, 0, 0) };
+                }
+            });
+            (Mutex::new(()), Condvar::new())
+        })
+    }
+
+    pub fn start(hwnd: HWND) {
+        TARGET.store(hwnd as usize, Ordering::Release);
+        if !ON.swap(true, Ordering::AcqRel) {
+            let (m, cv) = wake();
+            let _g = m.lock().unwrap();
+            cv.notify_all();
+        }
+    }
+
+    pub fn stop() {
+        ON.store(false, Ordering::Release);
+    }
+
+    pub fn frame_taken() {
+        PENDING.store(false, Ordering::Release);
+    }
+}
 const TIMER_PASTE: usize = 2;
 const TIMER_RESTORE: usize = 3;
 const TIMER_NOTICE: usize = 4;
@@ -414,7 +468,7 @@ impl Pill {
         }
         self.fading_out = false;
         self.last = Instant::now();
-        unsafe { SetTimer(self.hwnd, TIMER_ANIM, 8, None) };
+        vsync::start(self.hwnd);
         self.frame(None);
     }
 
@@ -423,7 +477,7 @@ impl Pill {
             self.closing_fast = matches!(self.state, Some(PillState::Listening) | Some(PillState::HandsFree));
             self.fading_out = true;
             self.last = Instant::now();
-            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 8, None) };
+            vsync::start(self.hwnd);
         }
     }
 
@@ -438,7 +492,7 @@ impl Pill {
         if self.hover != on {
             self.hover = on;
             self.last = Instant::now();
-            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 8, None) };
+            vsync::start(self.hwnd);
         }
     }
 
@@ -514,7 +568,7 @@ impl Pill {
         self.last = now;
         self.clock += dt;
         if !is_liquid(&self.state) {
-            return self.frame_label(level);
+            return self.frame_label(level, dt);
         }
         let talking = matches!(self.state, Some(PillState::Listening) | Some(PillState::HandsFree)) && !self.fading_out;
         let on = self.state.is_some() && !self.fading_out;
@@ -567,9 +621,9 @@ impl Pill {
         if self.idle {
             self.opacity = 1.0;
         } else if on {
-            self.opacity = (self.opacity + 0.14).min(1.0);
+            self.opacity = (self.opacity + dt * 4.5).min(1.0);
         } else if self.open <= 0.25 {
-            self.opacity -= 0.16;
+            self.opacity -= dt * 5.0;
         }
         let settled = self.hov == 0.0 || self.hov == 1.0;
         let done = !on && self.open <= 0.0 && (self.idle || self.opacity <= 0.0) && settled;
@@ -577,7 +631,7 @@ impl Pill {
             self.state = None;
             self.fading_out = false;
             self.level = 0.0;
-            unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
+            vsync::stop();
             self.closing_fast = false;
             if self.idle && self.hidden_until.is_none() && !foreground_is_fullscreen() {
                 self.draw_liquid(0.0, 1.0);
@@ -593,20 +647,18 @@ impl Pill {
     }
 
     /// Loading, downloading and notices: the capsule with a label.
-    fn frame_label(&mut self, level: Option<&AtomicU32>) -> bool {
+    fn frame_label(&mut self, level: Option<&AtomicU32>, dt: f32) -> bool {
         let Some(state) = self.state.clone() else { return false };
         let t = self.since.elapsed().as_secs_f32();
         if self.fading_out {
-            self.opacity -= 0.16;
+            self.opacity -= dt * 5.0;
             if self.opacity <= 0.0 {
                 self.opacity = 0.0;
                 self.state = None;
                 self.fading_out = false;
                 self.bars = [0.0; BARS];
-                unsafe {
-                    KillTimer(self.hwnd, TIMER_ANIM);
-                    ShowWindow(self.hwnd, SW_HIDE);
-                }
+                vsync::stop();
+                unsafe { ShowWindow(self.hwnd, SW_HIDE) };
                 self.shown = false;
                 if self.idle {
                     self.idle_tick();
@@ -614,7 +666,7 @@ impl Pill {
                 return false;
             }
         } else {
-            self.opacity = (self.opacity + 0.14).min(1.0);
+            self.opacity = (self.opacity + dt * 4.5).min(1.0);
         }
         let _ = level;
         let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
@@ -710,8 +762,15 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         // Click: start talking hands-free, or stop if it's already listening.
+        // Hold the mouse on the logo to talk, let go to write (like the talk key).
+        WM_LBUTTONDOWN => {
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd) };
+            pill_app(&mut |app| app.on_pill_press(true));
+            0
+        }
         WM_LBUTTONUP => {
-            pill_app(&mut |app| app.on_pill_click());
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+            pill_app(&mut |app| app.on_pill_press(false));
             0
         }
         // Right-click: the menu, with Hide for 1 hour and Turn off the pill.
@@ -732,7 +791,8 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             });
             0
         }
-        WM_TIMER if wp == TIMER_ANIM => {
+        vsync::FRAME_MSG => {
+            vsync::frame_taken();
             APP.with(|a| {
                 if let Ok(mut g) = a.try_borrow_mut() {
                     if let Some(app) = g.as_mut() {
@@ -1142,14 +1202,12 @@ impl App {
         }
     }
 
-    /// A click on the pill: start talking hands-free, or stop.
-    fn on_pill_click(&mut self) {
-        if self.flow.recording {
-            hotkey::unlock();
-            self.on_hotkey(Action::Stop);
-        } else {
+    /// Mouse held on the pill: talk while it's down, write when it comes up.
+    fn on_pill_press(&mut self, down: bool) {
+        if down && !self.flow.recording {
             self.on_hotkey(Action::Start);
-            self.on_lock();
+        } else if !down && self.flow.recording {
+            self.on_hotkey(Action::Stop);
         }
     }
 
