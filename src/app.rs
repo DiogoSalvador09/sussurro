@@ -326,9 +326,20 @@ pub struct Pill {
     text_w: f32,
     /// Closing straight from talking (a cancel): quicker, no bounce.
     closing_fast: bool,
+    /// Mouse over the logo (it grows a little), eased.
+    hover: bool,
+    hov: f32,
+    /// Gathering into one grey dot for a notice, eased.
+    notice: f32,
+    /// "Hide for 1 hour".
+    hidden_until: Option<Instant>,
 }
 
 const TIMER_IDLE: usize = 2;
+/// WM_MOUSELEAVE.
+const PILL_MOUSE_LEAVE: u32 = 0x02A3;
+/// The pill is drawn a bit smaller than 1:1.
+const PILL_SIZE: f32 = 0.9;
 
 /// The dots pill draws these; loading and downloading keep the capsule with a label.
 fn is_liquid(state: &Option<PillState>) -> bool {
@@ -379,7 +390,8 @@ impl Pill {
                 hIconSm: std::ptr::null_mut(),
             };
             RegisterClassExW(&wc);
-            let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+            // Clickable (fully clear pixels still let clicks through to what's behind).
+            let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             if topmost {
                 ex |= WS_EX_TOPMOST;
             }
@@ -388,7 +400,7 @@ impl Pill {
                 ex, class.as_ptr(), title.as_ptr(), WS_POPUP,
                 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null(),
             );
-            Pill { hwnd, state: None, since: Instant::now(), bars: [0.0; BARS], opacity: 0.0, fading_out: false, topmost, idle: false, open: 0.0, level: 0.0, clock: 0.0, last: Instant::now(), shown: false, flat: 0.0, label: String::new(), label_mask: None, label_fade: 0.0, text_w: 0.0, closing_fast: false }
+            Pill { hwnd, state: None, since: Instant::now(), bars: [0.0; BARS], opacity: 0.0, fading_out: false, topmost, idle: false, open: 0.0, level: 0.0, clock: 0.0, last: Instant::now(), shown: false, flat: 0.0, label: String::new(), label_mask: None, label_fade: 0.0, text_w: 0.0, closing_fast: false, hover: false, hov: 0.0, notice: 0.0, hidden_until: None }
         }
     }
 
@@ -402,7 +414,7 @@ impl Pill {
         }
         self.fading_out = false;
         self.last = Instant::now();
-        unsafe { SetTimer(self.hwnd, TIMER_ANIM, 16, None) };
+        unsafe { SetTimer(self.hwnd, TIMER_ANIM, 8, None) };
         self.frame(None);
     }
 
@@ -411,7 +423,22 @@ impl Pill {
             self.closing_fast = matches!(self.state, Some(PillState::Listening) | Some(PillState::HandsFree));
             self.fading_out = true;
             self.last = Instant::now();
-            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 16, None) };
+            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 8, None) };
+        }
+    }
+
+    /// "Hide for 1 hour" from the pill's menu.
+    pub fn hide_for(&mut self, d: Duration) {
+        self.hidden_until = Some(Instant::now() + d);
+        self.idle_tick();
+    }
+
+    /// The mouse came onto or left the logo: it grows a little.
+    pub fn set_hover(&mut self, on: bool) {
+        if self.hover != on {
+            self.hover = on;
+            self.last = Instant::now();
+            unsafe { SetTimer(self.hwnd, TIMER_ANIM, 8, None) };
         }
     }
 
@@ -435,7 +462,10 @@ impl Pill {
         if self.state.is_some() {
             return;
         }
-        if self.idle && !foreground_is_fullscreen() {
+        if self.hidden_until.is_some_and(|t| Instant::now() >= t) {
+            self.hidden_until = None;
+        }
+        if self.idle && self.hidden_until.is_none() && !foreground_is_fullscreen() {
             self.opacity = 1.0;
             self.open = 0.0;
             self.draw_liquid(0.0, 1.0);
@@ -446,8 +476,9 @@ impl Pill {
     }
 
     fn draw_liquid(&mut self, shake: f32, pop: f32) {
-        let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+        let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0 * PILL_SIZE;
         let label_alpha = ((self.open - 0.72) / 0.28).clamp(0.0, 1.0) * self.label_fade * if self.closing_fast && self.fading_out { 0.0 } else { 1.0 };
+        let pop = pop * (1.0 + 0.08 * self.hov);
         let canvas = render::draw_liquid(&render::LiquidFrame {
             scale,
             open: self.open,
@@ -459,6 +490,7 @@ impl Pill {
             label: self.label_mask.as_ref(),
             label_alpha,
             text_w: self.text_w,
+            notice: self.notice,
         });
         self.present(&canvas, 0);
         self.shown = true;
@@ -501,7 +533,7 @@ impl Pill {
             Some(want) if want != self.label || self.label_mask.is_none() => {
                 self.label_fade = (self.label_fade - dt / 0.09).max(0.0);
                 if self.label_fade <= 0.0 || self.label_mask.is_none() {
-                    let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+                    let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0 * PILL_SIZE;
                     self.label_mask = Some(render::text_mask(&want, (13.0 * scale).round() as i32, 400));
                     self.label = want;
                     self.label_fade = 0.0;
@@ -510,18 +542,15 @@ impl Pill {
             _ => self.label_fade = (self.label_fade + dt / 0.12).min(1.0),
         }
         if let Some(m) = &self.label_mask {
-            let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+            let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0 * PILL_SIZE;
             let target = m.w as f32 / scale;
             self.text_w = if self.text_w <= 0.0 || self.open <= 0.0 { target } else { self.text_w + (target - self.text_w) * (dt * 12.0).min(1.0) };
         }
-        // "Nothing heard": a short shake, like shaking your head.
-        let shake = match &self.state {
-            Some(PillState::Notice(_)) if !self.fading_out => {
-                let t = self.since.elapsed().as_secs_f32();
-                if t < 0.5 { 3.2 * (-6.0 * t).exp() * (t * std::f32::consts::TAU * 5.5).sin() } else { 0.0 }
-            }
-            _ => 0.0,
-        };
+        // "Nothing heard": the dots gather into one still grey dot.
+        let notice = matches!(self.state, Some(PillState::Notice(_)));
+        self.notice = if notice { (self.notice + dt / 0.2).min(1.0) } else if self.open <= 0.0 { 0.0 } else { self.notice };
+        let shake = 0.0;
+        self.hov = if self.hover { (self.hov + dt / 0.12).min(1.0) } else { (self.hov - dt / 0.15).max(0.0) };
         // The words went in: a small bounce as it lands back on the logo.
         let pop = if self.fading_out && !self.closing_fast { 1.0 + 0.06 * (std::f32::consts::PI * ((0.3 - self.open) / 0.3).clamp(0.0, 1.0)).sin() } else { 1.0 };
         if self.idle {
@@ -531,14 +560,15 @@ impl Pill {
         } else if self.open <= 0.25 {
             self.opacity -= 0.16;
         }
-        let done = !on && self.open <= 0.0 && (self.idle || self.opacity <= 0.0);
+        let settled = self.hov == 0.0 || self.hov == 1.0;
+        let done = !on && self.open <= 0.0 && (self.idle || self.opacity <= 0.0) && settled;
         if done {
             self.state = None;
             self.fading_out = false;
             self.level = 0.0;
             unsafe { KillTimer(self.hwnd, TIMER_ANIM) };
             self.closing_fast = false;
-            if self.idle && !foreground_is_fullscreen() {
+            if self.idle && self.hidden_until.is_none() && !foreground_is_fullscreen() {
                 self.draw_liquid(0.0, 1.0);
             } else {
                 self.opacity = 0.0;
@@ -638,9 +668,44 @@ impl Pill {
     }
 }
 
+/// Runs `f` on the app unless something up the stack is already using it.
+fn pill_app(f: &mut dyn FnMut(&mut App)) {
+    APP.with(|a| {
+        if let Ok(mut g) = a.try_borrow_mut() {
+            if let Some(app) = g.as_mut() {
+                f(app);
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEMOVE => {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            unsafe { TrackMouseEvent(&mut tme) };
+            pill_app(&mut |app| app.pill.set_hover(true));
+            0
+        }
+        PILL_MOUSE_LEAVE => {
+            pill_app(&mut |app| app.pill.set_hover(false));
+            0
+        }
+        // Click: start talking hands-free, or stop if it's already listening.
+        WM_LBUTTONUP => {
+            pill_app(&mut |app| app.on_pill_click());
+            0
+        }
+        // Right-click: the menu, with Hide for 1 hour and Turn off the pill.
+        WM_RBUTTONUP => {
+            let main = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| app.main)));
+            if let Some(main) = main {
+                show_menu_from(main, true);
+            }
+            0
+        }
         WM_TIMER if wp == TIMER_IDLE => {
             APP.with(|a| {
                 if let Ok(mut g) = a.try_borrow_mut() {
@@ -930,6 +995,11 @@ impl App {
             Item::Lang(l) => self.settings.language = l,
             Item::Insert(m) => self.settings.insert = m,
             Item::Open => open_window(),
+            Item::HidePill => self.pill.hide_for(Duration::from_secs(3600)),
+            Item::PillOff => {
+                self.settings.pill_idle = false;
+                self.pill.set_idle(false);
+            }
             Item::Retry => {
                 let _ = self.worker.send(WorkerMsg::Retry);
             }
@@ -1023,6 +1093,17 @@ impl App {
     }
 
     /// Double-tap: the recording already running keeps going without the key held.
+    /// A click on the pill: start talking hands-free, or stop.
+    fn on_pill_click(&mut self) {
+        if self.flow.recording {
+            hotkey::unlock();
+            self.on_hotkey(Action::Stop);
+        } else {
+            self.on_hotkey(Action::Start);
+            self.on_lock();
+        }
+    }
+
     fn on_lock(&mut self) {
         if !self.flow.recording {
             hotkey::unlock();
@@ -1451,13 +1532,19 @@ fn foreground_app() -> String {
 
 /// Right-click on the tray icon: the rounded menu, or the classic one if that can't be made.
 fn show_menu(main: HWND) {
-    let state = APP.with(|a| {
+    show_menu_from(main, false);
+}
+
+/// The rounded menu; from the pill it also offers hiding the pill.
+fn show_menu_from(main: HWND, pill: bool) {
+    let mut state = APP.with(|a| {
         let g = a.borrow();
         let app = g.as_ref().unwrap();
         // From the history file when it's kept (so deletions in the window count), else from memory.
         let last = if app.settings.keep_history { traymenu::last_dictation() } else { app.last_text.clone() };
         traymenu::MenuState::new(app.menu_status(), last, app.settings.language, app.settings.insert, app.retry_label())
     });
+    state.pill = pill;
     if !traymenu::open(main, state) {
         show_classic_menu(main);
     }

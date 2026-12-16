@@ -53,7 +53,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 
 | | |
 |---|---|
-| **Hold to talk, anywhere** | Works in every app that accepts text. The round Sussurro logo sits above the taskbar; when you talk it opens into a pill whose dots bounce with your voice. It hides during full-screen games and videos, and can be turned off. |
+| **Hold to talk, anywhere** | Works in every app that accepts text. The round Sussurro logo sits above the taskbar; when you talk it opens into a pill whose dots bounce with your voice. Click it to talk hands-free; right-click to hide it for an hour or turn it off. It hides during full-screen games and videos. |
 | **English and European Portuguese** | Picks the language automatically for each dictation, or set one in Settings. Portuguese is always written the European way. |
 | **Dictionary that learns** | Names, slang and uncommon words, spelled exactly the way you want them. Fix a misheard word right after dictating and Sussurro adds it by itself. |
 | **Fix from History** | Click any word in a past dictation, type the right spelling, and it goes into your Dictionary. |
@@ -72,7 +72,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Light and dark** | Follows your Windows appearance setting. |
 
 <p align="center">
-  <img src="docs/screenshots/pill-demo-v150.gif" width="560" alt="The pill: the round logo opens, its dots bounce while you talk, it writes, then folds back into the logo">
+  <img src="docs/screenshots/pill-demo-v151.gif" width="560" alt="The pill: the round logo opens, its dots bounce while you talk, it writes, then folds back into the logo">
   <br><sub>The logo opens into the pill while you talk, then folds back.</sub>
 </p>
 

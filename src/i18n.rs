@@ -462,6 +462,8 @@ const PT: &[(&str, &str)] = &[
     ("Downloading {pct}%", "A transferir {pct}%"),
     ("Error", "Erro"),
     ("Open Sussurro", "Abrir o Sussurro"),
+    ("Hide for 1 hour", "Esconder durante 1 hora"),
+    ("Turn off the pill", "Desligar a pílula"),
     ("Quit", "Sair"),
     ("Nothing dictated yet", "Ainda não há ditados"),
     ("Retry download", "Tentar transferir de novo"),

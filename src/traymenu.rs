@@ -54,6 +54,9 @@ pub enum Item {
     Lang(Language),
     Insert(InsertMode),
     Open,
+    /// From the pill's right-click menu.
+    HidePill,
+    PillOff,
     Retry,
     Quit,
 }
@@ -69,6 +72,8 @@ pub fn code(item: Item) -> usize {
         Item::Open => 7,
         Item::Retry => 8,
         Item::Quit => 9,
+        Item::HidePill => 10,
+        Item::PillOff => 11,
     }
 }
 
@@ -83,6 +88,8 @@ pub fn item_from_code(c: usize) -> Option<Item> {
         7 => Item::Open,
         8 => Item::Retry,
         9 => Item::Quit,
+        10 => Item::HidePill,
+        11 => Item::PillOff,
         _ => return None,
     })
 }
@@ -102,12 +109,14 @@ pub struct MenuState {
     pub keyboard: bool,
     /// Just copied: the text box says so for a moment.
     pub copied: bool,
+    /// Opened from the pill: adds Hide for 1 hour and Turn off the pill.
+    pub pill: bool,
 }
 
 impl MenuState {
     pub fn new(status: Status, last_text: Option<String>, language: Language, insert: InsertMode, retry: Option<String>) -> Self {
         let last_text = last_text.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty());
-        MenuState { status, last_text, language, insert, retry, hot: None, keyboard: false, copied: false }
+        MenuState { status, last_text, language, insert, retry, hot: None, keyboard: false, copied: false, pill: false }
     }
 
     /// In the order the arrow keys walk them.
@@ -119,6 +128,10 @@ impl MenuState {
         v.extend(LANGS.iter().map(|l| Item::Lang(*l)));
         v.extend(INSERTS.iter().map(|m| Item::Insert(*m)));
         v.push(Item::Open);
+        if self.pill {
+            v.push(Item::HidePill);
+            v.push(Item::PillOff);
+        }
         if self.retry.is_some() {
             v.push(Item::Retry);
         }
@@ -583,6 +596,10 @@ pub fn render(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
     let rule = p(1.0).max(1.0);
     let row_h = p(16.0) + lh13;
     let mut rows: Vec<(Item, String)> = vec![(Item::Open, t("Open Sussurro").into())];
+    if st.pill {
+        rows.push((Item::HidePill, t("Hide for 1 hour").into()));
+        rows.push((Item::PillOff, t("Turn off the pill").into()));
+    }
     if let Some(r) = &st.retry {
         // The engine names it in English ("Retry download").
         rows.push((Item::Retry, i18n::t_dyn(r)));
@@ -1023,7 +1040,7 @@ fn activate(item: Item) {
                 menu.state.insert = v;
                 Then::RedrawPost(menu.main, code(item))
             }
-            Item::Open | Item::Retry | Item::Quit => Then::CloseAndPost(menu.main, code(item)),
+            Item::Open | Item::HidePill | Item::PillOff | Item::Retry | Item::Quit => Then::CloseAndPost(menu.main, code(item)),
         }
     });
     match then {
@@ -1190,6 +1207,10 @@ pub fn shot(path: &std::path::Path, args: &[String]) -> i32 {
     );
     match variant.as_str() {
         "hover" => st.hot = Some(Item::Open),
+        "pill" => {
+            st.pill = true;
+            st.hot = Some(Item::HidePill);
+        }
         "focus" => {
             st.hot = Some(Item::Lang(Language::Auto));
             st.keyboard = true;

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-16
+
+### Added
+
+- Click the pill to start talking hands-free; click again to stop. It grows a little when you point at it.
+- Right-click the pill: the Sussurro menu, plus Hide for 1 hour and Turn off the pill.
+
+### Changed
+
+- The pill is 10% smaller, its dark glass is slightly see-through, and the logo's white disc is a little smaller so the ring has room to breathe.
+- Five smaller dots while you talk, instead of four.
+- Nothing heard shows one still grey dot.
+- Smoother animation: the pill now draws about 64 times a second instead of about 32.
+
 ## [1.5.0] - 2026-12-16
 
 ### Added
@@ -193,7 +207,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.3...v1.5.0
 [1.4.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.1...v1.4.2

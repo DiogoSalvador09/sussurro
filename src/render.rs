@@ -401,7 +401,8 @@ pub fn pill_frames(dir: &std::path::Path) -> Result<(), String> {
             level += (voice - level) * (dt * 10.0).min(1.0);
             let label_alpha = ((open - 0.72) / 0.28).clamp(0.0, 1.0);
             tw += (label.w as f32 / scale - tw) * (dt * 12.0).min(1.0);
-            let c = draw_liquid(&LiquidFrame { scale, open, level, time: t, flat, shake, pop, label: Some(label), label_alpha, text_w: tw });
+            let notice = if what == 5 || what == 6 { 1.0 } else { 0.0 };
+            let c = draw_liquid(&LiquidFrame { scale, open, level, time: t, flat, shake: shake * 0.0, pop, label: Some(label), label_alpha, text_w: tw, notice });
             save_png(&c, &dir.join(format!("frame_{n:04}.png")))?;
             n += 1;
             t += dt;
@@ -416,8 +417,8 @@ pub fn pill_frames(dir: &std::path::Path) -> Result<(), String> {
 // closes, the disc splits into four dots that bounce with your voice, and the
 // label comes in on the right. Same maths as the design preview.
 
-const LIQ_D0: f32 = 19.2; // white disc at rest (64% of the icon tile)
-const LIQ_RIM0: f32 = 2.4; // dark rim at rest
+const LIQ_D0: f32 = 17.2; // white disc at rest
+const LIQ_RIM0: f32 = 3.4; // dark rim at rest (room to breathe around the disc)
 const LIQ_W1: f32 = 44.0; // the dots' area when open
 const LIQ_H1: f32 = 22.0;
 const LIQ_RIM1: f32 = 3.0;
@@ -442,6 +443,8 @@ pub struct LiquidFrame<'a> {
     pub label_alpha: f32,
     /// Width of the words in logical px, eased by the caller so the pill slides to fit.
     pub text_w: f32,
+    /// 1 = a notice ("Nothing heard"): the dots gather into one still grey dot.
+    pub notice: f32,
 }
 
 /// The icon's wave as y(x) in logical px for a disc of LIQ_D0 (two cubic Béziers, as in make_icons.py).
@@ -464,16 +467,19 @@ fn icon_wave(x: f32) -> f32 {
         v.extend((1..=80).map(|i| bz(b, i as f32 / 80.0)));
         v.into_iter().map(|(x, y)| ((x - 50.0) * u, (y - 50.0) * u)).collect()
     });
+    // The table is for a 19.2 px disc; scale to this one.
+    let f = LIQ_D0 / 19.2;
+    let x = x / f;
     if x <= pts[0].0 {
-        return pts[0].1;
+        return pts[0].1 * f;
     }
-    for w in pts.windows(2) {
-        if w[1].0 >= x {
-            let k = (x - w[0].0) / (w[1].0 - w[0].0).max(1e-6);
-            return w[0].1 + (w[1].1 - w[0].1) * k;
-        }
+    let i = pts.partition_point(|p| p.0 < x);
+    if i >= pts.len() {
+        return pts[pts.len() - 1].1 * f;
     }
-    pts[pts.len() - 1].1
+    let (a, b) = (pts[i - 1], pts[i]);
+    let k = (x - a.0) / (b.0 - a.0).max(1e-6);
+    (a.1 + (b.1 - a.1) * k) * f
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -524,12 +530,13 @@ pub fn draw_liquid(f: &LiquidFrame) -> Canvas {
     let close = ss(0.0, 0.35, b);
     let m = ss(0.25, 1.0, b);
     let lv = f.level * (1.0 - f.flat) * b;
-    let dots: Vec<(f32, f32, f32)> = (0..4)
+    let dots: Vec<(f32, f32, f32)> = (0..5)
         .map(|i| {
             let fi = i as f32;
-            let jump = -(lv * 6.0) * (f.time * (5.5 + fi * 0.7) + fi * 1.4).sin().abs() + lv * 2.5;
-            let calm = f.flat * 1.5 * (f.time * 5.0 - fi * 1.2).sin() * b;
-            ((fi - 1.5) * 9.0 * m, (jump + calm) * m, lerp(LIQ_D0 / 2.0, 3.4, m))
+            let jump = -(lv * 5.5) * (f.time * (5.5 + fi * 0.7) + fi * 1.4).sin().abs() + lv * 2.3;
+            let calm = f.flat * 1.4 * (f.time * 5.0 - fi * 1.2).sin() * b * (1.0 - f.notice);
+            let gather = 1.0 - f.notice;
+            ((fi - 2.0) * 7.6 * m * gather, (jump * gather + calm) * m, lerp(LIQ_D0 / 2.0, lerp(2.7, 3.2, f.notice), m))
         })
         .collect();
     let th = 7.0 / 60.0 * LIQ_D0 * (1.0 - close);
@@ -556,8 +563,14 @@ pub fn draw_liquid(f: &LiquidFrame) -> Canvas {
                 }
                 white = (0.5 - d * s * pop).clamp(0.0, 1.0);
             }
-            let v = lerp(INK.0, 1.0, white);
-            c.px[py * cw + px] = [v * cb, v * cb, v * cb, cb];
+            // Dark glass: see-through a little, with a faint light edge.
+            const GLASS: f32 = 0.80;
+            let edge = (1.0 - (db * s * pop + 1.0).abs()).clamp(0.0, 1.0) * 0.16;
+            // premultiplied: glass, then the edge over it, then the white over both
+            let (rgb1, a1) = (INK.0 * GLASS * (1.0 - edge) + edge, GLASS * (1.0 - edge) + edge);
+            let gw = 1.0 - 0.45 * f.notice * b; // the dot greys out for a notice
+            let (rgb, al) = (rgb1 * (1.0 - white) + gw * white, a1 * (1.0 - white) + white);
+            c.px[py * cw + px] = [rgb * cb, rgb * cb, rgb * cb, al * cb];
         }
     }
     if let (Some(m), true) = (f.label, f.label_alpha > 0.01) {
