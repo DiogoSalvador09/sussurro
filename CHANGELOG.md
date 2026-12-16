@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-16
+
+### Added
+
+- Pick up where you left off: stop mid-sentence and dictate again within 20 seconds in the same window, and the new part joins the sentence: a space, a small first letter (names and your words keep their capitals), and the full stop from the last part taken back. Works in terminals too. Typing any key, pressing Enter or switching window starts a fresh sentence.
+
+### Changed
+
+- Far fewer "...". A pause in the middle of a sentence no longer turns into an ellipsis; at the end it becomes a full stop that the next dictation can carry on from. Say "dot dot dot" if you want one.
+
 ## [1.4.1] - 2026-12-16
 
 ### Added
@@ -170,7 +180,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.1...v1.3.2

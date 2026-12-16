@@ -63,7 +63,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Write while I talk** | Long dictations are transcribed in pieces while you speak, so a minute of talking is ready about a quarter of a second after you let go. |
 | **Start and stop sounds** | An optional soft tap when Sussurro starts and stops listening. |
 | **Mutes other audio** | Apps that are playing go quiet while you talk and come back when you stop. Apps you muted yourself stay muted. |
-| **Smart spacing and capitals** | Reads the text around your cursor: adds a space only when needed, starts lowercase mid-sentence, and skips the full stop if the sentence carries on. |
+| **Smart spacing and capitals** | Reads the text around your cursor: adds a space only when needed, starts lowercase mid-sentence, and skips the full stop if the sentence carries on. Stop mid-sentence and talk again within 20 s, and it picks up where you left off, even in a terminal. |
 | **Your look, your language** | Light, dark or follow Windows. The window comes in English or Portuguese (Portugal). Keyboard shortcuts for every page. |
 | **Insights** | Time saved compared with typing, a calendar of every day you dictated, your streak, where you talk and your speed over time. |
 | **Microphone picker** | Choose any input device and check its level live. |

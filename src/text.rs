@@ -153,7 +153,43 @@ pub fn tidy(s: &str) -> String {
         }
     }
     cleaned.push_str(rest);
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    ellipses(&joined)
+}
+
+/// Whisper writes a pause as "...". In the middle of a sentence it goes (or
+/// becomes a full stop before a capital); at the start it goes; at the end it
+/// stays "..." so the next dictation can carry the sentence on (see carry.rs).
+/// A spoken "dot dot dot" / "ponto ponto ponto" becomes "…", which is kept.
+pub fn ellipses(s: &str) -> String {
+    let mut t = s.to_string();
+    for spoken in ["dot dot dot", "ponto ponto ponto"] {
+        while let Some(i) = t.to_lowercase().find(spoken) {
+            t.replace_range(i..i + spoken.len(), "\u{E000}");
+        }
+    }
+    let t = t.replace('…', "...");
+    let mut out = String::new();
+    let mut rest = t.as_str();
+    while let Some(i) = rest.find("...") {
+        let run = rest[i..].chars().take_while(|&c| c == '.').count();
+        let before = format!("{out}{}", &rest[..i]);
+        let after = &rest[i + run..];
+        let next = after.trim_start().chars().next();
+        out = before.trim_end().to_string();
+        match next {
+            None => out.push_str("..."),
+            _ if out.is_empty() => {}
+            Some(c) if c.is_uppercase() && !out.ends_with(|c: char| ".!?,;:".contains(c)) => out.push('.'),
+            _ => {}
+        }
+        if next.is_some() && !out.is_empty() {
+            out.push(' ');
+        }
+        rest = after.trim_start();
+    }
+    out.push_str(rest);
+    out.replace('\u{E000}', "…").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Phrases whisper invents from silence or noise that nobody dictates
@@ -211,6 +247,18 @@ mod tests {
         assert_eq!(to_pt_pt("Estou fazendo o registro de fato."), "Estou a fazer o registo de facto.");
         assert_eq!(to_pt_pt("O usuário perdeu o celular no ônibus"), "O utilizador perdeu o telemóvel no autocarro");
         assert_eq!(tidy("  [BLANK_AUDIO]  olá   mundo "), "olá mundo");
+    }
+
+    #[test]
+    fn pauses_are_not_ellipses() {
+        assert_eq!(ellipses("so... we should go"), "so we should go");
+        assert_eq!(ellipses("I was going to… I mean, yes."), "I was going to. I mean, yes.");
+        assert_eq!(ellipses("...and then it broke"), "and then it broke");
+        assert_eq!(ellipses("vamos ver se..."), "vamos ver se...");
+        assert_eq!(ellipses("well,... ok"), "well, ok");
+        assert_eq!(ellipses("wait dot dot dot what"), "wait … what");
+        assert_eq!(ellipses("Nothing to change."), "Nothing to change.");
+        assert_eq!(ellipses("v1.4.2 is out"), "v1.4.2 is out");
     }
 
     #[test]

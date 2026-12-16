@@ -25,8 +25,8 @@ impl Backend {
 /// European Portuguese context: nudges the decoder to pt-PT spelling and
 /// "estar a + infinitive" instead of Brazilian forms.
 const PT_PT_PROMPT: &str = "Olá, está tudo bem? Estou a escrever no telemóvel. De facto, \
-o autocarro chegou cedo e a equipa ficou contente com o registo.";
-const EN_PROMPT: &str = "Hello, how are you? This is a dictated note, with punctuation.";
+o autocarro chegou cedo e a equipa ficou contente com o registo, e quando paro, continuo a frase.";
+const EN_PROMPT: &str = "Hello, how are you? This is a dictated note, with punctuation, and when I pause, I just carry on.";
 
 pub struct Engine {
     /// Kept alive for as long as the state that was made from it.

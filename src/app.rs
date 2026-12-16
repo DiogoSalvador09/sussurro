@@ -615,6 +615,8 @@ struct App {
     failure_announced: bool,
     /// The last text written, for the tray menu when history is off.
     last_text: Option<String>,
+    /// What went in last, so the next dictation can carry the sentence on.
+    carry: Option<crate::carry::Last>,
     /// Numbers each recording, so pieces of a cancelled one can be skipped.
     take: u64,
     /// The start tick played for the recording running now.
@@ -1040,11 +1042,35 @@ impl App {
         }
         unsafe { KillTimer(self.main, TIMER_PASTE) };
         let PendingPaste { text, lang, pt_share, take, fixes, .. } = self.paste.take().unwrap();
-        // Smart text: fit it to the text around the cursor (spacing, casing, full stop).
-        let text = if self.settings.smart_text { fit_to_caret(text) } else { text };
+        // A trailing pause ("...") ends on "." but leaves the sentence open.
+        let (text, open, dot) = crate::carry::finish(&text);
+        let window = unsafe { GetForegroundWindow() } as isize;
+        let now = Instant::now();
+        let carries = self.settings.smart_text
+            && crate::carry::carries(self.carry.as_ref(), window, now, crate::hotkey::typed_count());
+        // Carry on the sentence left open a moment ago (taking back its full
+        // stop), or fit it to the text around the cursor.
+        let take_back = carries && self.carry.as_ref().is_some_and(|l| l.dot);
+        let text = if carries {
+            let keep = keep_words();
+            let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+            crate::carry::continue_text(&text, &keep)
+        } else if self.settings.smart_text {
+            fit_to_caret(text)
+        } else {
+            text
+        };
+        if text.trim().is_empty() {
+            self.settle_pill();
+            return;
+        }
+        if take_back {
+            paste::send_backspace();
+        }
         // History keeps what went in (without the spacing added around it).
         let kept = text.trim().to_string();
         self.last_text = Some(kept.clone());
+        self.carry = Some(crate::carry::Last { window, at: now, typed: crate::hotkey::typed_count(), open, dot });
         self.settle_pill();
         if self.settings.keep_history {
             history::append(&history::Entry {
@@ -1144,15 +1170,21 @@ impl App {
 
 /// Smart text: reads the text around the caret (within a few tens of ms) and
 /// fits the dictation to it. Unchanged when nothing could be read.
-fn fit_to_caret(text: String) -> String {
-    let Some(around) = crate::context::around_caret(crate::context::BUDGET) else { return text };
+/// Your dictionary words and snippets: these keep their capitals.
+fn keep_words() -> Vec<String> {
     let words = Words::load();
-    let keep: Vec<&str> = words
+    words
         .words
         .iter()
-        .map(|w| if w.replacement.is_empty() { w.phrase.as_str() } else { w.replacement.as_str() })
-        .chain(words.snippets.iter().map(|s| s.text.as_str()))
-        .collect();
+        .map(|w| if w.replacement.is_empty() { w.phrase.clone() } else { w.replacement.clone() })
+        .chain(words.snippets.iter().map(|s| s.text.clone()))
+        .collect()
+}
+
+fn fit_to_caret(text: String) -> String {
+    let Some(around) = crate::context::around_caret(crate::context::BUDGET) else { return text };
+    let keep = keep_words();
+    let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
     crate::context::fit(&around.before, &around.after, &text, &keep)
 }
 
@@ -1521,6 +1553,7 @@ pub fn run() -> i32 {
         download_announced: false,
         failure_announced: false,
         last_text: None,
+        carry: None,
         take: 0,
         ticked: false,
     };

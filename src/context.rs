@@ -67,7 +67,7 @@ fn first_word(text: &str) -> &str {
 }
 
 /// Should the capital at the start of `text` stay, even mid-sentence?
-fn keeps_capital(text: &str, keep: &[&str]) -> bool {
+pub(crate) fn keeps_capital(text: &str, keep: &[&str]) -> bool {
     let w = first_word(text);
     let norm = w.replace('’', "'");
     if matches!(norm.as_str(), "I" | "I'm" | "I'll" | "I've" | "I'd") {
@@ -91,7 +91,7 @@ fn keeps_capital(text: &str, keep: &[&str]) -> bool {
     })
 }
 
-fn lowercase_first(text: &str) -> String {
+pub(crate) fn lowercase_first(text: &str) -> String {
     let mut c = text.chars();
     match c.next() {
         Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),

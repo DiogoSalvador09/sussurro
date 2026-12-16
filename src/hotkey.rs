@@ -387,6 +387,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 static CHORD: LazyLock<Mutex<Chord>> = LazyLock::new(|| Mutex::new(Chord::default()));
 /// Where decisions go: the engine window and its message id.
 static TARGET: AtomicUsize = AtomicUsize::new(0);
+/// Real key presses that type or move (not modifiers, not the talk keys).
+/// A dictation only carries on the last one if this hasn't changed.
+static TYPED: AtomicU32 = AtomicU32::new(0);
+
+/// How many typing keys you have pressed so far (see `TYPED`).
+pub fn typed_count() -> u32 {
+    TYPED.load(Ordering::Relaxed)
+}
+
+/// Shift, Ctrl, Alt, Win and Caps Lock: holding these types nothing.
+fn is_modifier(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
 static TARGET_MSG: AtomicU32 = AtomicU32::new(0);
 
 /// Windows removes a low-level hook that is slow to answer, without saying so.
@@ -485,6 +498,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 let mut c = chord();
                 if down && c.is_talk_key(kb.vkCode) {
                     c.forget_released(physically_down);
+                }
+                if down && !c.is_talk_key(kb.vkCode) && !is_modifier(kb.vkCode) {
+                    TYPED.fetch_add(1, Ordering::Relaxed);
                 }
                 let v = c.key_at(kb.vkCode, down, kb.time);
                 arm_tap_timer(&c, kb.time);

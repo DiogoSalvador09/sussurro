@@ -171,6 +171,11 @@ fn send(inputs: &[INPUT]) -> bool {
     n as usize == inputs.len()
 }
 
+/// One Backspace (takes back the full stop of the dictation before).
+pub fn send_backspace() -> bool {
+    send(&[key(VK_BACK, false), key(VK_BACK, true)])
+}
+
 pub fn send_ctrl_v() -> bool {
     send(&[key(VK_CONTROL, false), key(b'V' as u16, false), key(b'V' as u16, true), key(VK_CONTROL, true)])
 }

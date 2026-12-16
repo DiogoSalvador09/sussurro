@@ -14,6 +14,7 @@
 mod app;
 mod audio;
 mod bench;
+mod carry;
 mod config;
 mod context;
 mod duck;
