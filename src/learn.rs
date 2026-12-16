@@ -324,14 +324,43 @@ fn judge(a: &[&str], b: &[&str], sentence_start: bool) -> Vec<Learned> {
 /// The corrections in `later` to the dictation at `region` of `snapshot`, or
 /// None when the dictation is gone from the box or mostly rewritten (or the
 /// box changed too much to tell).
+#[cfg(test)]
 pub fn corrections(snapshot: &str, region: (usize, usize), later: &str) -> Option<Vec<Learned>> {
     let s: Vec<&str> = snapshot.split_whitespace().collect();
     let l: Vec<&str> = later.split_whitespace().collect();
+    corrections_in(&s, region, &l)
+}
+
+/// Words of context kept on each side of the dictation.
+const CONTEXT: usize = 4;
+/// Extra words taken on each side when finding the dictation again.
+const SLACK: usize = 10;
+
+/// Where the dictation's neighbourhood `w` most likely sits in `l` now: each
+/// word of `w` votes for the shift that lines it up with every equal word in
+/// `l`, and the shift with most votes wins (the rest of the box can scroll,
+/// grow or change around it). None when nothing lines up.
+fn realign(w: &[&str], l: &[&str]) -> Option<isize> {
+    let mut votes: std::collections::HashMap<isize, usize> = std::collections::HashMap::new();
+    for (i, a) in w.iter().enumerate() {
+        for (j, b) in l.iter().enumerate() {
+            if a == b {
+                *votes.entry(j as isize - i as isize).or_default() += 1;
+            }
+        }
+    }
+    // Ties: the latest position (the box being typed in is usually last on screen).
+    let best = votes.into_iter().max_by(|x, y| x.1.cmp(&y.1).then(x.0.cmp(&y.0)))?;
+    // Half the words must still line up, or it isn't our text any more.
+    (best.1 * 2 >= w.len()).then_some(best.0)
+}
+
+fn corrections_in(s: &[&str], region: (usize, usize), l: &[&str]) -> Option<Vec<Learned>> {
     let (ra, rb) = region;
     if ra >= rb || rb > s.len() {
         return None;
     }
-    let ops = diff(&s, &l, MAX_EDITS)?;
+    let ops = diff(s, l, MAX_EDITS)?;
     let mut found: Vec<Learned> = Vec::new();
     let mut damaged = 0usize; // our words deleted or rewritten
     let mut changed = 0usize; // our words changed in any way
@@ -386,7 +415,8 @@ pub fn find_corrections(dictated: &str, snapshot: &str, later: &str) -> Vec<Lear
 
 /// Follows one dictation through several reads of its box.
 pub struct Tracker {
-    snapshot: String,
+    /// The dictation plus a few words either side, as first seen.
+    window: Vec<String>,
     region: (usize, usize),
     last: Option<Vec<Learned>>,
     prev: Option<Vec<Learned>>,
@@ -396,12 +426,24 @@ pub struct Tracker {
 impl Tracker {
     /// Starts when the dictation is found in the box; None until it is.
     pub fn start(snapshot: &str, dictated: &str) -> Option<Tracker> {
-        let region = locate(snapshot, dictated)?;
-        Some(Tracker { snapshot: snapshot.to_string(), region, last: None, prev: None, present: true })
+        let (ra, rb) = locate(snapshot, dictated)?;
+        let s: Vec<&str> = snapshot.split_whitespace().collect();
+        let (wa, wb) = (ra.saturating_sub(CONTEXT), (rb + CONTEXT).min(s.len()));
+        let window = s[wa..wb].iter().map(|t| t.to_string()).collect();
+        Some(Tracker { window, region: (ra - wa, rb - wa), last: None, prev: None, present: true })
     }
 
+    /// Compares only the dictation's neighbourhood, found again in `later`, so
+    /// a box whose other text keeps changing (a terminal, a busy chat) still works.
     pub fn read(&mut self, later: &str) {
-        match corrections(&self.snapshot, self.region, later) {
+        let w: Vec<&str> = self.window.iter().map(String::as_str).collect();
+        let l: Vec<&str> = later.split_whitespace().collect();
+        let got = realign(&w, &l).and_then(|shift| {
+            let from = (shift - SLACK as isize).max(0) as usize;
+            let to = ((shift + w.len() as isize + SLACK as isize).max(0) as usize).min(l.len());
+            (from < to).then(|| corrections_in(&w, self.region, &l[from..to])).flatten()
+        });
+        match got {
             Some(v) => {
                 self.prev = self.last.replace(v);
                 self.present = true;
@@ -426,6 +468,31 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learns_in_a_busy_terminal() {
+        let mut noise_a = String::new();
+        let mut noise_b = String::new();
+        for i in 0..900 {
+            noise_a.push_str(&format!("line{i} spinner {} ", i % 7));
+            noise_b.push_str(&format!("other{i} output {} ", i % 5));
+        }
+        let dictated = "I generated the video with Higsfield yesterday.";
+        let snap = format!("{noise_a} > {dictated} ? for shortcuts");
+        let mut t = Tracker::start(&snap, dictated).unwrap();
+        // The screen scrolled, the spinner moved and the status line changed.
+        let later = format!("{noise_b} more text > I generated the video with Higgsfield yesterday. ? for shortcuts 13m 41s");
+        t.read(&later);
+        assert_eq!(words(&t.result()), vec![("Higgsfield", Some("Higsfield"))]);
+    }
+
+    #[test]
+    fn gone_from_a_busy_box_learns_nothing_new() {
+        let dictated = "Send the build notes to Joao tomorrow morning please.";
+        let mut t = Tracker::start(&format!("a b c > {dictated} x"), dictated).unwrap();
+        t.read("totally different screen now with nothing of ours left in it at all");
+        assert!(t.result().is_empty());
+    }
 
     fn words(v: &[Learned]) -> Vec<(&str, Option<&str>)> {
         v.iter().map(|l| (l.word.as_str(), l.misheard.as_deref())).collect()

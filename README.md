@@ -60,6 +60,8 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Snippets** | Say a short phrase and Sussurro inserts the full text: an address, a sign-off, a link. |
 | **History with search** | Find and copy anything you dictated before. Can be turned off. |
 | **Hands-free** | Double-tap the talk key to keep recording without holding it; tap once more to stop. |
+| **Write while I talk** | Long dictations are transcribed in pieces while you speak, so a minute of talking is ready about a quarter of a second after you let go. |
+| **Start and stop sounds** | An optional soft tick when Sussurro starts and stops listening. |
 | **Insights** | Time saved compared with typing, a calendar of every day you dictated, your streak, where you talk and your speed over time. |
 | **Microphone picker** | Choose any input device and check its level live. |
 | **Start with Windows** | Runs quietly in the tray after you sign in. |

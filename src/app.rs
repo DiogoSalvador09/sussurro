@@ -31,6 +31,11 @@ const TIMER_PASTE: usize = 2;
 const TIMER_RESTORE: usize = 3;
 const TIMER_NOTICE: usize = 4;
 const TIMER_MAX_RECORD: usize = 5;
+const TIMER_START_SOUND: usize = 6;
+
+/// The start tick waits this long, so a Windows shortcut that begins like the
+/// talk key (Ctrl+Win+Right) is cancelled before it ever ticks.
+const START_SOUND_DELAY_MS: u32 = 120;
 
 /// Holds shorter than this are treated as an accidental tap.
 pub const MIN_HOLD_MS: u64 = 300;
@@ -62,6 +67,8 @@ fn copy_wide(dst: &mut [u16], s: &str) {
 
 pub enum WorkerMsg {
     Audio { rec: Recording, lang: Language, hint: Option<String> },
+    /// A piece of a long recording still going on (Write while I talk).
+    Chunk(audio::Chunk),
     /// Settings changed which processor runs the model: load it again.
     SetEngine(EnginePref),
     /// Try the model download (or load) again now (tray menu).
@@ -149,9 +156,25 @@ fn prepare(pref: EnginePref, events: &Sender<Event>, main: usize) -> Result<Engi
     Ok(engine)
 }
 
+/// Writes one piece of a long dictation; on GPU trouble switches to the CPU
+/// and tries once more, as for a whole dictation.
+fn write_piece(engine: &mut Engine, pcm: &[f32], lang: Language, terms: &str, hint: Option<&str>, before: &str, main: usize, events: &Sender<Event>) -> Result<stt::Transcript, String> {
+    let res = engine.transcribe_after(pcm, lang, terms, hint, before);
+    if res.is_err() && engine.backend == Backend::Gpu {
+        if let Ok(cpu) = Engine::load(&config::model_path(), Backend::Cpu) {
+            *engine = cpu;
+            post(main, events, Event::Ready { backend: Backend::Cpu, gpu: None });
+            return engine.transcribe_after(pcm, lang, terms, hint, before);
+        }
+    }
+    res
+}
+
 fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EnginePref) {
     let mut pref = pref;
     let mut failures = 0usize;
+    // Pieces already written, kept across an engine reload.
+    let mut streams = crate::stream::Streams::default();
     loop {
         let mut engine = match prepare(pref, &events, main) {
             Ok(e) => {
@@ -178,6 +201,8 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         Ok(WorkerMsg::Audio { .. }) => {
                             post(main, &events, Event::Failed("The speech model isn't ready yet".into()))
                         }
+                        // The final recording carries all the audio: pieces can wait.
+                        Ok(WorkerMsg::Chunk(_)) => {}
                         Ok(WorkerMsg::SetEngine(p)) => {
                             pref = p;
                             break;
@@ -203,9 +228,45 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                     drop(engine);
                     break;
                 }
+                WorkerMsg::Chunk(c) => {
+                    let take = c.tag.take;
+                    // Thrown away meanwhile: skip it, a new dictation shouldn't wait.
+                    if crate::stream::is_cancelled(take) {
+                        streams.forget(take);
+                        continue;
+                    }
+                    let terms = Words::load().prompt_terms();
+                    let app = c.tag.app.clone();
+                    let mut write = |pcm: &[f32], l: Language, h: Option<&str>, before: &str| {
+                        write_piece(&mut engine, pcm, l, &terms, h, before, main, &events)
+                    };
+                    streams.piece(take, c.index, &c.samples_16k, c.tag.lang, || history::recent_lang(&app, 15 * 60 * 1000), &mut write);
+                }
                 WorkerMsg::Audio { rec, lang, hint } => {
                     if let Some(e) = rec.error {
+                        streams.forget(rec.take);
                         post(main, &events, Event::Failed(e));
+                        continue;
+                    }
+                    if !rec.cuts.is_empty() {
+                        // Written in pieces while you talked: only the tail is left.
+                        let words = Words::load();
+                        let terms = words.prompt_terms();
+                        let mut write = |pcm: &[f32], l: Language, h: Option<&str>, before: &str| {
+                            write_piece(&mut engine, pcm, l, &terms, h, before, main, &events)
+                        };
+                        let res = streams.finish(rec.take, &rec.samples_16k, &rec.cuts, lang, hint.as_deref(), &mut write);
+                        match res {
+                            Ok(d) => {
+                                let text = if d.text.is_empty() { d.text.clone() } else { words.apply(&d.text) };
+                                let fixes = crate::words::changed_words(&d.text, &text);
+                                post(main, &events, Event::Text { text, lang: d.language.to_string(), pt_share: d.pt_share, fixes })
+                            }
+                            Err(e) => {
+                                streams.forget(rec.take);
+                                post(main, &events, Event::Failed(e))
+                            }
+                        }
                         continue;
                     }
                     if !stt::has_speech(&rec.samples_16k) {
@@ -554,6 +615,10 @@ struct App {
     failure_announced: bool,
     /// The last text written, for the tray menu when history is off.
     last_text: Option<String>,
+    /// Numbers each recording, so pieces of a cancelled one can be skipped.
+    take: u64,
+    /// The start tick played for the recording running now.
+    ticked: bool,
 }
 
 thread_local! {
@@ -727,10 +792,30 @@ impl App {
     /// Ends the recording and throws it away.
     fn drop_recording(&mut self) {
         if self.flow.stop(false) {
-            self.recorder.cancel();
+            self.cancel_recorder();
             unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
             self.settle_pill();
             self.update_tray(None);
+        }
+    }
+
+    /// Closes the microphone without keeping anything: its queued pieces are
+    /// skipped, and if it ticked when it started, the cancel sound plays.
+    fn cancel_recorder(&mut self) {
+        self.recorder.cancel();
+        crate::stream::cancel(self.take);
+        unsafe { KillTimer(self.main, TIMER_START_SOUND) };
+        if std::mem::take(&mut self.ticked) {
+            crate::sounds::play(crate::sounds::Sound::Cancel);
+        }
+    }
+
+    /// TIMER_START_SOUND: still listening, so the shortcut it might have been wasn't one.
+    fn start_sound(&mut self) {
+        unsafe { KillTimer(self.main, TIMER_START_SOUND) };
+        if self.flow.recording && self.settings.sounds && !self.ticked {
+            self.ticked = true;
+            crate::sounds::play(crate::sounds::Sound::Start);
         }
     }
 
@@ -774,11 +859,22 @@ impl App {
                 unsafe { KillTimer(self.main, TIMER_NOTICE) };
                 // Stop watching the last dictation's box before this one is written.
                 crate::uia::cancel();
-                self.recorder.start(self.settings.mic.clone());
-                self.rec_started = Instant::now();
+                self.take += 1;
+                self.ticked = false;
                 self.target_app = foreground_app();
+                // Write while I talk: the recorder hands out pieces of a long recording.
+                let tag = self.settings.stream.then(|| audio::ChunkTag {
+                    take: self.take,
+                    lang: self.settings.language,
+                    app: self.target_app.clone(),
+                });
+                self.recorder.start(self.settings.mic.clone(), tag);
+                self.rec_started = Instant::now();
                 self.flow.start();
                 unsafe { SetTimer(self.main, TIMER_MAX_RECORD, MAX_RECORD_MS, None) };
+                if self.settings.sounds {
+                    unsafe { SetTimer(self.main, TIMER_START_SOUND, START_SOUND_DELAY_MS, None) };
+                }
                 self.pill.show(PillState::Listening);
                 self.update_tray(None);
             }
@@ -792,6 +888,11 @@ impl App {
                 }
                 unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
                 self.flow.stop(true);
+                unsafe { KillTimer(self.main, TIMER_START_SOUND) };
+                // The stop tick follows a start tick (the sound thread lets the mic close first).
+                if std::mem::take(&mut self.ticked) {
+                    crate::sounds::play(crate::sounds::Sound::Stop);
+                }
                 self.takes.push_back(Take {
                     app: std::mem::take(&mut self.target_app),
                     spoke_ms: self.rec_started.elapsed().as_millis() as u64,
@@ -904,7 +1005,7 @@ impl App {
             Event::MicError(err) => {
                 // The microphone didn't open: end this recording.
                 if self.flow.stop(false) {
-                    self.recorder.cancel();
+                    self.cancel_recorder();
                     unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
                 }
                 self.notice(&short(&err));
@@ -1239,6 +1340,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             match wp {
                 TIMER_PASTE => with_app(&mut |app| app.try_paste()),
                 TIMER_RESTORE => with_app(&mut |app| app.restore_tick()),
+                TIMER_START_SOUND => with_app(&mut |app| app.start_sound()),
                 TIMER_NOTICE => with_app(&mut |app| {
                     unsafe { KillTimer(app.main, TIMER_NOTICE) };
                     app.settle_pill();
@@ -1339,16 +1441,25 @@ pub fn run() -> i32 {
     let (ev_tx, ev_rx) = channel::<Event>();
     let mic_err_tx = Arc::new(Mutex::new(ev_tx.clone()));
     let main_usize = main as usize;
-    let recorder = Recorder::spawn(move |e| {
-        if let Ok(tx) = mic_err_tx.lock() {
-            let _ = tx.send(Event::MicError(e));
-        }
-        unsafe { PostMessageW(main_usize as HWND, WM_WORKER, 0, 0) };
-    });
     let settings = Settings::load();
     let talk = Mode::from_setting(settings.talk_key);
     let events_tx = ev_tx.clone();
     let worker = spawn_worker(main, ev_tx, settings.engine);
+    // Pieces of a long recording go straight from the recorder to the engine.
+    let chunk_tx = Mutex::new(worker.clone());
+    let recorder = Recorder::spawn(
+        move |e| {
+            if let Ok(tx) = mic_err_tx.lock() {
+                let _ = tx.send(Event::MicError(e));
+            }
+            unsafe { PostMessageW(main_usize as HWND, WM_WORKER, 0, 0) };
+        },
+        move |c| {
+            if let Ok(tx) = chunk_tx.lock() {
+                let _ = tx.send(WorkerMsg::Chunk(c));
+            }
+        },
+    );
     let icon_idle = make_icon(false);
     let icon_rec = make_icon(true);
     let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
@@ -1381,6 +1492,8 @@ pub fn run() -> i32 {
         download_announced: false,
         failure_announced: false,
         last_text: None,
+        take: 0,
+        ticked: false,
     };
     tray(main, NIM_ADD, icon_idle, &app.status_line(), None);
     app.update_tray(None);

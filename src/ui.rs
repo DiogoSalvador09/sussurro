@@ -1365,6 +1365,21 @@ fn switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> bool {
     resp.clicked()
 }
 
+/// A small round play button (a drawn triangle, so it never depends on the font).
+fn play_button(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter_at(rect.expand(1.0));
+    if resp.hovered() {
+        painter.circle_filled(rect.center(), 13.0, p.line);
+    }
+    let c = rect.center() + vec2(1.0, 0.0);
+    let tri = vec![pos2(c.x - 4.0, c.y - 5.5), pos2(c.x + 5.5, c.y), pos2(c.x - 4.0, c.y + 5.5)];
+    painter.add(egui::Shape::convex_polygon(tri, p.ink, Stroke::NONE));
+    focus_ring(ui, &resp, rect, 13, p.ink);
+    resp
+}
+
 /// Keyboard focus: a thin ring just outside the control.
 fn focus_ring(ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect, radius: u8, color: Color32) {
     if resp.has_focus() {
@@ -2474,6 +2489,16 @@ impl Hub {
                     changed |= switch(ui, &p, &mut hf);
                 });
                 self.settings.hands_free = hf;
+
+                let mut snd = self.settings.sounds;
+                setting_row(ui, &p, false, "Sounds", "A soft tick when Sussurro starts and stops listening.", |ui| {
+                    changed |= switch(ui, &p, &mut snd);
+                    ui.add_space(6.0);
+                    if play_button(ui, &p).on_hover_text("Hear it").clicked() {
+                        crate::sounds::preview();
+                    }
+                });
+                self.settings.sounds = snd;
             });
 
             group(ui, &p, "Speech engine", |ui| {
@@ -2482,6 +2507,12 @@ impl Hub {
                     changed |= segmented(ui, &p, &mut eng, &[(EnginePref::Auto, "Graphics card"), (EnginePref::CpuOnly, "Processor only")]);
                 });
                 self.settings.engine = eng;
+
+                let mut stream = self.settings.stream;
+                setting_row(ui, &p, false, "Write while I talk", "Long dictations are written in pieces while you talk, so they're ready the moment you let go.", |ui| {
+                    changed |= switch(ui, &p, &mut stream);
+                });
+                self.settings.stream = stream;
             });
 
             group(ui, &p, "Privacy and startup", |ui| {
@@ -3587,6 +3618,7 @@ pub fn shots(dir: &std::path::Path) -> i32 {
             let mut queue: Vec<ShotItem> = Page::ALL.iter().map(|&pg| item(&pg.label().to_lowercase(), pg, None, false)).collect();
             queue.push(item("home-listening", Page::Home, None, true));
             queue.push(ShotItem { size: Some(vec2(980.0, 1120.0)), ..item("insights-tall", Page::Insights, None, false) });
+        queue.push(ShotItem { size: Some(vec2(980.0, 2000.0)), ..item("settings-tall", Page::Settings, None, false) });
             queue.push(ShotItem { whats_new: true, ..item("whats-new", Page::Settings, None, false) });
             // Fix a word: the tip, a word under the pointer, the popover, the notice after.
             if !first_run {

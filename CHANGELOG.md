@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-16
+
+### Added
+
+- Write while I talk: long dictations are written in pieces while you talk, so a minute of speech is ready about as fast as a short sentence when you let go. Sussurro cuts only at pauses, keeps one language for the whole dictation, and still pastes everything at once. Short dictations work exactly as before. On by default, in Settings > Speech engine.
+- Start and stop sounds: a soft tick when Sussurro starts listening, a lower one when you let go, and a gentle note when you cancel with Esc. Off by default: switch on "Sounds" in Settings > Dictation, where the play button lets you hear them first.
+
+### Fixed
+
+- Learning from your corrections now works in boxes whose other text keeps changing, like a terminal or a busy chat: Sussurro only compares the words around your dictation.
+
 ## [1.2.4] - 2026-12-16
 
 ### Fixed
@@ -127,7 +138,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.4...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.4...v1.3.0
 [1.2.4]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.1...v1.2.2

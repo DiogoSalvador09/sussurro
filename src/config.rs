@@ -135,6 +135,10 @@ pub struct Settings {
     pub hands_free: bool,
     /// The History tip "click any word to fix how it's spelled" was dismissed.
     pub tip_fix_seen: bool,
+    /// Write while I talk: long dictations are written in pieces while recording.
+    pub stream: bool,
+    /// A soft tick when listening starts and stops.
+    pub sounds: bool,
 }
 
 impl Default for Settings {
@@ -150,6 +154,8 @@ impl Default for Settings {
             learn_words: true,
             hands_free: true,
             tip_fix_seen: false,
+            stream: true,
+            sounds: false,
         }
     }
 }
@@ -196,6 +202,10 @@ impl Settings {
                 ("hands_free", "no") => s.hands_free = false,
                 ("tip_fix", "seen") => s.tip_fix_seen = true,
                 ("tip_fix", "new") => s.tip_fix_seen = false,
+                ("stream", "on") => s.stream = true,
+                ("stream", "off") => s.stream = false,
+                ("sounds", "on") => s.sounds = true,
+                ("sounds", "off") => s.sounds = false,
                 _ => {}
             }
         }
@@ -232,7 +242,9 @@ impl Settings {
         let learn = if self.learn_words { "on" } else { "off" };
         let hands_free = if self.hands_free { "yes" } else { "no" };
         let tip_fix = if self.tip_fix_seen { "seen" } else { "new" };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\n")
+        let stream = if self.stream { "on" } else { "off" };
+        let sounds = if self.sounds { "on" } else { "off" };
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\n")
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -269,6 +281,12 @@ impl Settings {
         }
         if mine.tip_fix_seen != base.tip_fix_seen {
             out.tip_fix_seen = mine.tip_fix_seen;
+        }
+        if mine.stream != base.stream {
+            out.stream = mine.stream;
+        }
+        if mine.sounds != base.sounds {
+            out.sounds = mine.sounds;
         }
         out
     }
@@ -418,6 +436,29 @@ mod tests {
         let out = Settings::merged(&base, &seen, disk);
         assert!(out.tip_fix_seen);
         assert!(!out.hands_free);
+    }
+
+    #[test]
+    fn stream_and_sounds_round_trip_and_merge() {
+        // Files from before 1.3.0 have neither line: the defaults apply.
+        let old = Settings::parse("language=en\nhands_free=no\ntip_fix=seen\n");
+        assert!(old.stream);
+        assert!(!old.sounds);
+        let mut mine = Settings::default();
+        mine.stream = false;
+        mine.sounds = true;
+        assert_eq!(Settings::parse(&mine.to_ini()), mine);
+        // Switching them here keeps a change the tray made meanwhile, and the other way round.
+        let base = Settings::default();
+        let mut disk = base.clone();
+        disk.language = Language::Portuguese;
+        let out = Settings::merged(&base, &mine, disk);
+        assert!(!out.stream && out.sounds);
+        assert_eq!(out.language, Language::Portuguese);
+        let mut disk = mine.clone();
+        disk.sounds = false;
+        let out = Settings::merged(&mine, &mine, disk);
+        assert!(!out.sounds);
     }
 
     #[test]

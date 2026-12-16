@@ -172,6 +172,12 @@ impl Engine {
     /// Like `transcribe_with`; `hint` is the language you last used in the same
     /// app a few minutes ago ("pt" / "en"), which settles close calls on Auto.
     pub fn transcribe_hinted(&self, pcm_16k: &[f32], lang: Language, terms: &str, hint: Option<&str>) -> Result<Transcript, String> {
+        self.transcribe_after(pcm_16k, lang, terms, hint, "")
+    }
+
+    /// Like `transcribe_hinted`; `before` is the text said just before this
+    /// audio (one piece of a long dictation), so Whisper carries on from it.
+    pub fn transcribe_after(&self, pcm_16k: &[f32], lang: Language, terms: &str, hint: Option<&str>, before: &str) -> Result<Transcript, String> {
         let t0 = Instant::now();
         // A short silence tail helps the last word come out whole.
         let mut pcm = pcm_16k.to_vec();
@@ -194,11 +200,11 @@ impl Engine {
             // Close call: write it both ways and keep the one Whisper is surer of.
             // Whisper sounds sure of a wrong-language version too, so the
             // check only adds to the guess: a clear guess can't be overruled.
-            let a = self.decode(&pcm, "pt", terms)?;
-            let b = self.decode(&pcm, "en", terms)?;
+            let a = self.decode(&pcm, "pt", terms, before)?;
+            let b = self.decode(&pcm, "en", terms, before)?;
             if prefer_pt(pt_share.unwrap_or(0.5), a.1, b.1) { ("pt", a) } else { ("en", b) }
         } else {
-            (language, self.decode(&pcm, language, terms)?)
+            (language, self.decode(&pcm, language, terms, before)?)
         };
         let mut out = text::tidy(&raw);
         if language == "pt" {
@@ -212,7 +218,8 @@ impl Engine {
     }
 
     /// One pass of Whisper in `language`: (raw text, mean token probability, no-speech).
-    fn decode(&self, pcm: &[f32], language: &'static str, terms: &str) -> Result<(String, f32, f32), String> {
+    /// `before`: the text just before this audio, or "" for a whole dictation.
+    fn decode(&self, pcm: &[f32], language: &'static str, terms: &str, before: &str) -> Result<(String, f32, f32), String> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_n_threads(threads() as i32);
         params.set_language(Some(language));
@@ -228,7 +235,13 @@ impl Engine {
         params.set_suppress_nst(true);
         params.set_temperature(0.0);
         let base = if language == "pt" { PT_PT_PROMPT } else { EN_PROMPT };
-        let prompt = if terms.is_empty() { base.to_string() } else { format!("{base} {terms}.") };
+        let mut prompt = if terms.is_empty() { base.to_string() } else { format!("{base} {terms}.") };
+        // Last, so it's what Whisper reads right before the audio (and what it
+        // keeps if the prompt is too long).
+        if !before.is_empty() {
+            prompt.push(' ');
+            prompt.push_str(before);
+        }
         params.set_initial_prompt(&prompt);
         params.set_audio_ctx(audio_ctx_for(pcm.len()));
 

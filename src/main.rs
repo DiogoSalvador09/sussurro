@@ -27,6 +27,8 @@ mod model;
 mod paste;
 mod render;
 mod selftest;
+mod sounds;
+mod stream;
 mod stt;
 mod text;
 mod traymenu;
