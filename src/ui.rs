@@ -377,6 +377,13 @@ struct Hub {
     /// The sidebar shows the Windows Mica backdrop through it.
     mica: bool,
     maximized: bool,
+    /// Window size last seen: Mica is set up again when it changes (after
+    /// maximise and restore Windows could leave part of the backdrop black).
+    last_size: egui::Vec2,
+    restyle_at: Option<Instant>,
+    /// Where the window is, saved a moment after it stops moving.
+    geom_pending: Option<(String, Instant)>,
+    geom_saved: String,
     settings: Settings,
     /// The settings as last read from or written to disk; saving merges only
     /// the fields changed since, so changes made from the tray survive.
@@ -617,6 +624,10 @@ impl Hub {
             hwnd,
             mica,
             maximized: false,
+            last_size: egui::Vec2::ZERO,
+            restyle_at: None,
+            geom_pending: None,
+            geom_saved: std::fs::read_to_string(config::data_dir().join("window.txt")).unwrap_or_default().trim().to_string(),
             settings_base: settings.clone(),
             settings,
             settings_seen: config::settings_modified(),
@@ -3338,6 +3349,53 @@ impl Hub {
         });
     }
 
+    /// Re-applies Mica after a size change, and remembers where the window is
+    /// (saved half a second after it stops moving) so it opens there next time.
+    fn track_geometry(&mut self, ctx: &egui::Context, maximized: bool, minimized: bool) {
+        if minimized {
+            return;
+        }
+        let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+        let Some(inner) = inner else { return };
+        if inner.size() != self.last_size {
+            if self.last_size != egui::Vec2::ZERO && self.mica {
+                // Once, a moment after the size settles (not on every frame of a drag).
+                self.restyle_at = Some(Instant::now() + Duration::from_millis(250));
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+            self.last_size = inner.size();
+        }
+        if self.restyle_at.is_some_and(|t| Instant::now() >= t) {
+            self.restyle_at = None;
+            chrome::style_window(self.hwnd, self.dark, true);
+            ctx.request_repaint();
+        }
+        let line = if maximized {
+            // Keep the last normal size and place; just note it was maximised.
+            let base = self.geom_saved.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
+            if base.is_empty() { return } else { format!("{base} max") }
+        } else {
+            let o = outer.unwrap_or(inner);
+            format!("{:.0} {:.0} {:.0} {:.0}", o.min.x, o.min.y, inner.width(), inner.height())
+        };
+        if line == self.geom_saved {
+            self.geom_pending = None;
+            return;
+        }
+        match &self.geom_pending {
+            Some((l, at)) if *l == line && at.elapsed() >= Duration::from_millis(500) => {
+                let _ = std::fs::write(config::data_dir().join("window.txt"), &line);
+                self.geom_saved = line;
+                self.geom_pending = None;
+            }
+            Some((l, _)) if *l == line => ctx.request_repaint_after(Duration::from_millis(200)),
+            _ => {
+                self.geom_pending = Some((line, Instant::now()));
+                ctx.request_repaint_after(Duration::from_millis(600));
+            }
+        }
+    }
+
     /// Dragging a title area moves the window; double-clicking it maximises or restores.
     fn drag_window(&self, ui: &egui::Ui, resp: &egui::Response) {
         if resp.double_clicked() {
@@ -3437,6 +3495,9 @@ impl eframe::App for Hub {
         }
         self.focused = focused;
         self.maximized = maximized;
+        if self.shot.is_none() {
+            self.track_geometry(&ctx, maximized, minimized);
+        }
         self.background = self.shot.is_none() && (minimized || !focused);
         self.minimized_now = self.shot.is_none() && minimized;
         self.poll(&ctx, false);
@@ -3893,6 +3954,7 @@ mod chrome {
     }
 
     /// The Windows build number (22621 = Windows 11 22H2, the first with Mica for apps).
+    #[allow(dead_code)]
     pub fn windows_build() -> u32 {
         use windows_sys::Win32::System::Registry::*;
         let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion".encode_utf16().chain(Some(0)).collect();
@@ -3908,6 +3970,7 @@ mod chrome {
     }
 
     /// Whether to ask for Mica: Windows 11 22H2 or later, unless SUSSURRO_NO_MICA is set.
+    #[allow(dead_code)]
     pub fn mica_supported() -> bool {
         std::env::var_os("SUSSURRO_NO_MICA").is_none() && windows_build() >= 22621
     }
@@ -4035,24 +4098,43 @@ pub fn run() -> i32 {
     // Mica needs a see-through window, and wgpu only gives one on Windows through
     // DX12 drawing into a DirectComposition visual. If that can't start, open the
     // window the usual way with a solid sidebar.
-    let mica = chrome::mica_supported();
-    if mica && open_window(true) {
-        return 0;
-    }
+    // Solid window, no Mica: Windows drops the Mica backdrop from part (or all) of
+    // a frameless window after maximise and restore, which left the sidebar in two
+    // greys. The solid sidebar uses the grey it had over Mica, so it looks the same.
     if open_window(false) { 0 } else { 1 }
 }
 
+/// Where the window was last time ("x y w h" and "max" if maximised), if that
+/// spot is still on a screen.
+fn saved_geometry() -> Option<(egui::Pos2, egui::Vec2, bool)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    let s = std::fs::read_to_string(config::data_dir().join("window.txt")).ok()?;
+    let v: Vec<f32> = s.split_whitespace().take(4).filter_map(|x| x.parse().ok()).collect();
+    let [x, y, w, h] = v[..] else { return None };
+    if w < 300.0 || h < 200.0 {
+        return None;
+    }
+    // The title strip must be on a screen (a monitor may have been unplugged).
+    let probe = POINT { x: (x + w / 2.0) as i32, y: (y + 20.0) as i32 };
+    if unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) }.is_null() {
+        return None;
+    }
+    Some((egui::pos2(x, y), egui::vec2(w, h), s.contains("max")))
+}
+
 fn open_window(mica: bool) -> bool {
-    let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(config::WINDOW_TITLE)
-            .with_inner_size([980.0, 660.0])
-            .with_min_inner_size([760.0, 500.0])
-            .with_decorations(false)
-            .with_transparent(mica)
-            .with_icon(Arc::new(window_icon())),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(config::WINDOW_TITLE)
+        .with_inner_size([980.0, 660.0])
+        .with_min_inner_size([760.0, 500.0])
+        .with_decorations(false)
+        .with_transparent(mica)
+        .with_icon(Arc::new(window_icon()));
+    if let Some((pos, size, max)) = saved_geometry() {
+        viewport = viewport.with_position(pos).with_inner_size(size).with_maximized(max);
+    }
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
     if mica {
         use eframe::{egui_wgpu, wgpu};
         let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();

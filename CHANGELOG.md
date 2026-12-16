@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-16
+
+### Fixed
+
+- After maximising and restoring the window, the sidebar could show in two greys. Windows dropped the Mica backdrop from part of the window; the window is now drawn solid, in the same grey.
+
+### Added
+
+- The window opens where you left it, at the same size (or maximised, if it was). If that screen is gone, it opens in the default spot.
+
 ## [1.6.2] - 2026-12-16
 
 ### Added
@@ -251,7 +261,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.2...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.3...HEAD
+[1.6.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.2...v1.6.3
 [1.6.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.5.3...v1.6.0
