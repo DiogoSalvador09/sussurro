@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-16
+
+### Fixed
+
+- On PCs without the Windows 11 see-through backdrop, the dark sidebar is now the same soft grey as everywhere else instead of near-black.
+
 ## [1.2.1] - 2026-12-16
 
 ### Added
@@ -109,7 +115,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.0...v1.1.1

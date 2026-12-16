@@ -3286,7 +3286,12 @@ impl eframe::App for Hub {
             full.left()
         } else {
             // With Mica the rail is partly see-through so the backdrop shows; otherwise solid.
-            let rail = if self.mica { Color32::from_rgba_unmultiplied(p.rail.r(), p.rail.g(), p.rail.b(), if self.dark { 228 } else { 214 }) } else { p.rail };
+            let rail = if self.mica { Color32::from_rgba_unmultiplied(p.rail.r(), p.rail.g(), p.rail.b(), if self.dark { 228 } else { 214 }) } else if self.dark {
+                // Without Mica: the grey the dark sidebar shows over Mica, so every PC looks the same.
+                Color32::from_rgb(0x25, 0x25, 0x25)
+            } else {
+                p.rail
+            };
             egui::Panel::left("nav")
                 .exact_size(RAIL_W)
                 .resizable(false)
