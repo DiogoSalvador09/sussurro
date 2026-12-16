@@ -80,7 +80,7 @@ fn core(tok: &str) -> &str {
 
 /// 2-40 characters, at least one letter, only letters/digits plus a hyphen,
 /// apostrophe or dot inside the word ("Node.js", "O'Neil").
-fn valid_word(w: &str) -> bool {
+pub(crate) fn valid_word(w: &str) -> bool {
     let n = w.chars().count();
     (2..=40).contains(&n)
         && w.chars().any(|c| c.is_alphabetic())

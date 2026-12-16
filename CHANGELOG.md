@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-16
+
+### Added
+
+- Fix a word from History: click any word Sussurro got wrong and type the right spelling. The dictation is corrected in place, and the word goes into your Dictionary so Sussurro spells it that way from now on (a misheard word like "Higsfield" is also swapped for "Higgsfield" by itself next time, except everyday words). Drag across two or three words, or Shift+click a neighbour, to fix "git hub" into "GitHub". The notice offers Undo, and "Fix all" when other dictations have the same mistake. Works in Home's Recent list too, and clicking anywhere else on a line still copies it.
+
+### Changed
+
+- Insights redesigned: time saved up top, a calendar of the last six months, where you talk and your speed over time.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added
@@ -99,7 +109,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.0.2...v1.1.0

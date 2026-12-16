@@ -4,6 +4,7 @@
 
 use crate::audio::BackgroundMeter;
 use crate::config::{self, EnginePref, InsertMode, Language, Settings, TalkKey};
+use crate::fix;
 use crate::history::{self, Entry, Stats};
 use crate::update::{self, Available};
 use crate::words::{Snippet, Word, Words};
@@ -402,6 +403,52 @@ struct Hub {
     /// Why the last update failed; shown in the banner until it works or you try again.
     update_error: Option<String>,
     job: Arc<std::sync::Mutex<Job>>,
+    // Fix a word from History (or Home's Recent)
+    fixing: Option<FixPop>,
+    fix_drag: Option<FixDrag>,
+    /// Screenshots: draw this word (row time, word) as if the pointer were on it.
+    shot_hover: Option<(i64, usize)>,
+}
+
+/// The small popover that fixes a word of a dictation.
+struct FixPop {
+    t: i64,
+    /// The dictation's text when it opened (if it changes, the popover closes).
+    text: String,
+    /// Opened from History (true) or Home's Recent (false).
+    deletable: bool,
+    /// The words being fixed, first and last (at most 3).
+    a: usize,
+    b: usize,
+    /// What you typed.
+    field: String,
+    /// The words on screen this frame (the popover hangs under them); None when
+    /// the row wasn't drawn, which closes it.
+    anchor: Option<egui::Rect>,
+    /// The row's text, where Shift+click adds a neighbouring word.
+    row: egui::Rect,
+    /// Frames left to put the focus in the field with all of it selected (a new
+    /// popover can't hold focus in the very first frame, while egui sizes it).
+    fresh: u8,
+}
+
+/// Dragging across words to fix several at once ("git hub" -> "GitHub").
+struct FixDrag {
+    t: i64,
+    deletable: bool,
+    anchor: usize,
+    cur: usize,
+}
+
+/// What a fix changed, so its notice can offer "Fix all" and Undo.
+#[derive(Clone)]
+struct FixUndo {
+    /// (time, text before, text after) of every dictation changed.
+    changed: Vec<(i64, String, String)>,
+    /// The dictionary entry added, if any.
+    added: Option<Word>,
+    /// Other dictations with the same mistake, until "Fix all" fixes them.
+    others: Vec<(i64, String, String)>,
 }
 
 /// The message at the bottom right. Info fades after 1.8 s; errors stay until dismissed.
@@ -412,10 +459,17 @@ struct Notice {
     error: bool,
     /// Learned words this notice can take back ("Undo").
     undo: Vec<String>,
+    /// A word fixed from History: "Fix all" and Undo.
+    fix: Option<Box<FixUndo>>,
 }
 
 /// How long a "Learned" notice with Undo stays.
 const UNDO_SECS: f32 = 6.0;
+/// How long a "fixed" notice stays (it may offer "Fix all" too).
+const FIX_SECS: f32 = 8.0;
+/// The most words fixed in one go (drag or Shift+click).
+const FIX_MAX_WORDS: usize = 3;
+const FOCUS_TRIES: u8 = 6;
 
 /// The History page's filtered list, grouped by day, rebuilt only when its key changes.
 #[derive(Default)]
@@ -462,6 +516,19 @@ struct ShotItem {
     welcome: Option<u8>,
     listening: bool,
     whats_new: bool,
+    fix: FixShot,
+    /// Window size for this picture (None: the default).
+    size: Option<egui::Vec2>,
+}
+
+/// History pictures for "fix a word".
+#[derive(Clone, Copy, PartialEq)]
+enum FixShot {
+    None,
+    Hover,
+    Popover,
+    Toast,
+    Tip,
 }
 
 const WAVE_N: usize = 30;
@@ -547,6 +614,9 @@ impl Hub {
             update_polled: Instant::now() - Duration::from_secs(60),
             update_error: None,
             job: Default::default(),
+            fixing: None,
+            fix_drag: None,
+            shot_hover: None,
         };
         h.poll(&cc.egui_ctx, true);
         // First run: nothing dictated yet and the welcome never finished.
@@ -664,7 +734,7 @@ impl Hub {
                 .map(|w| if w.replacement.is_empty() { w.phrase.as_str() } else { w.replacement.as_str() })
                 .collect();
             let text = format!("Learned: {}", shown.join(", "));
-            self.notice = Some(Notice { text, at: Instant::now(), error: false, undo: new });
+            self.notice = Some(Notice { text, at: Instant::now(), error: false, undo: new, fix: None });
         }
         self.words = fresh;
     }
@@ -715,12 +785,12 @@ impl Hub {
     }
 
     fn flash(&mut self, s: &str) {
-        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: false, undo: Vec::new() });
+        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: false, undo: Vec::new(), fix: None });
     }
 
     /// An error message: stays until you dismiss it.
     fn flash_error(&mut self, s: &str) {
-        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: true, undo: Vec::new() });
+        self.notice = Some(Notice { text: s.to_string(), at: Instant::now(), error: true, undo: Vec::new(), fix: None });
     }
 
     fn talk_hint(&self) -> String {
@@ -959,6 +1029,58 @@ fn learned_tag(ui: &mut egui::Ui, p: &Palette) {
         })
         .response
         .on_hover_text("Added by Sussurro after you corrected it");
+}
+
+/// Where each word of `spans` sits in a laid-out text (offset by `origin`): one
+/// box per line it covers (two only when a long word breaks). None when the
+/// layout doesn't line up with the text, so the row just shows it plainly.
+fn word_boxes(galley: &egui::Galley, origin: egui::Pos2, spans: &[fix::Span]) -> Option<Vec<Vec<egui::Rect>>> {
+    let mut out: Vec<Vec<egui::Rect>> = vec![Vec::new(); spans.len()];
+    let mut ci = 0usize;
+    let mut w = 0usize;
+    for row in &galley.rows {
+        for g in &row.glyphs {
+            while w < spans.len() && spans[w].chars.end <= ci {
+                w += 1;
+            }
+            if w < spans.len() && spans[w].chars.contains(&ci) {
+                let x = origin.x + row.pos.x + g.pos.x;
+                let top = origin.y + row.pos.y;
+                let r = egui::Rect::from_min_max(pos2(x, top), pos2(x + g.advance_width, top + row.size.y));
+                match out[w].last_mut() {
+                    Some(last) if (last.top() - r.top()).abs() < 0.5 => *last = last.union(r),
+                    _ => out[w].push(r),
+                }
+            }
+            ci += 1;
+        }
+        if row.ends_with_newline {
+            ci += 1;
+        }
+    }
+    (ci == galley.job.text.chars().count()).then_some(out)
+}
+
+/// The boxes of words `a..=b` joined line by line (with the spaces between them).
+fn line_boxes(boxes: &[Vec<egui::Rect>], a: usize, b: usize) -> Vec<egui::Rect> {
+    let mut out: Vec<egui::Rect> = Vec::new();
+    for r in boxes.iter().take(b + 1).skip(a).flatten() {
+        match out.last_mut() {
+            Some(last) if (last.top() - r.top()).abs() < 0.5 => *last = last.union(*r),
+            _ => out.push(*r),
+        }
+    }
+    out
+}
+
+/// The notice after a fix: what was added, how many other dictations have the
+/// same mistake, then "Fix all" and Undo.
+fn fix_notice(added: Option<&str>, rec: FixUndo) -> Notice {
+    let text = match added {
+        Some(w) => format!("Added {w} to your Dictionary"),
+        None => "Fixed".to_string(),
+    };
+    Notice { text, at: Instant::now(), error: false, undo: Vec::new(), fix: Some(Box::new(rec)) }
 }
 
 fn hover_fade(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f32 {
@@ -1525,9 +1647,9 @@ impl Hub {
         }
     }
 
-    /// One dictation. Click (or Enter on) the row to copy it. The app it went to sits
-    /// on the right; Copy (and Delete) take its place while the pointer is over the
-    /// row or one of them has keyboard focus.
+    /// One dictation. Click (or Enter on) the row to copy it; click a word to fix
+    /// it. The app it went to sits on the right; Copy (and Delete) take its place
+    /// while the pointer is over the row or one of them has keyboard focus.
     fn history_row(&mut self, ui: &mut egui::Ui, e: &Entry, deletable: bool, first: bool) {
         let p = self.p;
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1535,7 +1657,7 @@ impl Hub {
             hairline(ui, &p);
         }
         let row_id = egui::Id::NULL.with(("history-row", e.t, deletable));
-        let show = row_active(ui, row_id);
+        let show = row_active(ui, row_id) || self.shot_hover.is_some_and(|(t, _)| t == e.t);
         let mut copy = false;
         let mut delete = false;
         let mut focus = false;
@@ -1553,7 +1675,7 @@ impl Hub {
                     ui.vertical(|ui| {
                         ui.set_width(w);
                         ui.add_space(12.0);
-                        ui.add(egui::Label::new(RichText::new(&e.text).font(body(14.0)).color(p.ink)).wrap().selectable(false));
+                        self.row_text(ui, e, deletable, row_id, w);
                         ui.add_space(12.0);
                     });
                     ui.vertical(|ui| {
@@ -1595,6 +1717,306 @@ impl Hub {
             let ctx = ui.ctx().clone();
             self.poll(&ctx, true);
             self.flash("Deleted");
+        }
+    }
+
+    /// A dictation's text, each word clickable without changing how it looks or
+    /// wraps: the word under the pointer gets a soft rounded mark, a click opens
+    /// the fix popover under it, and dragging across words (or Shift+click with
+    /// the popover open) takes in up to three neighbours. Space around the words
+    /// stays the row's, so clicking it still copies.
+    fn row_text(&mut self, ui: &mut egui::Ui, e: &Entry, deletable: bool, row_id: egui::Id, width: f32) {
+        let p = self.p;
+        let galley = ui.painter().layout_job(egui::text::LayoutJob::simple(e.text.clone(), body(14.0), p.ink, width));
+        let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+        let open = self.fixing.as_ref().filter(|f| f.t == e.t && f.deletable == deletable && f.text == e.text).map(|f| (f.a, f.b));
+        let drag = self.fix_drag.as_ref().filter(|d| d.t == e.t && d.deletable == deletable).map(|d| (d.anchor, d.cur));
+        let shot_word = self.shot_hover.filter(|(t, _)| *t == e.t).map(|(_, w)| w);
+        // Words are measured only for the row under the pointer (or one being fixed).
+        let busy = open.is_some() || drag.is_some() || shot_word.is_some();
+        let boxes = if ui.is_rect_visible(rect) && (busy || ui.rect_contains_pointer(rect.expand(4.0))) { word_boxes(&galley, rect.min, &fix::spans(&e.text)) } else { None };
+        let Some(boxes) = boxes else {
+            ui.painter().galley(rect.min, galley, p.ink);
+            return;
+        };
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let under = pointer.and_then(|q| boxes.iter().position(|b| b.iter().any(|r| r.expand2(vec2(2.0, 0.0)).contains(q))));
+        // Interactive only where needed: the word under the pointer and, while
+        // dragging, the word it started on (so the press stays with it).
+        let mut live: Vec<usize> = under.into_iter().collect();
+        if let Some((anchor, _)) = drag {
+            if !live.contains(&anchor) {
+                live.push(anchor);
+            }
+        }
+        let mut hovered = shot_word;
+        let mut clicked = None;
+        let mut pressed_on = None;
+        for &k in &live {
+            for (j, r) in boxes[k].iter().enumerate() {
+                let resp = ui.interact(r.expand2(vec2(2.0, 0.0)), row_id.with(("word", k, j)), Sense::CLICK | Sense::DRAG);
+                if resp.hovered() {
+                    hovered = Some(k);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    clicked = Some(k);
+                }
+                if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                    pressed_on = Some(k);
+                }
+            }
+        }
+        let (down, released, shift) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.modifiers.shift));
+        let reach = FIX_MAX_WORDS - 1;
+        // Dragging: the selection runs from where it started to the word under the pointer.
+        let mut dragged = None;
+        if let Some(k) = pressed_on {
+            self.fix_drag = Some(FixDrag { t: e.t, deletable, anchor: k, cur: k });
+        } else if let Some((anchor, _)) = drag {
+            let cur = under.map(|u| u.clamp(anchor.saturating_sub(reach), anchor + reach)).unwrap_or(drag.map(|d| d.1).unwrap_or(anchor));
+            if down {
+                if let Some(d) = self.fix_drag.as_mut() {
+                    d.cur = cur;
+                }
+            } else if released {
+                self.fix_drag = None;
+                if cur != anchor {
+                    dragged = Some((anchor.min(cur), anchor.max(cur)));
+                }
+            }
+        }
+        // Marks under the text: the words being fixed, then the one under the pointer.
+        let card = p.card;
+        let sel_fill = lerp_color(card, p.ink, if self.dark { 0.17 } else { 0.12 });
+        let hover_fill = lerp_color(card, p.ink, if self.dark { 0.10 } else { 0.07 });
+        let live_drag = self.fix_drag.as_ref().filter(|d| d.t == e.t && d.deletable == deletable && d.cur != d.anchor).map(|d| (d.anchor.min(d.cur), d.anchor.max(d.cur)));
+        let selected = live_drag.or(open);
+        if let Some((a, b)) = selected {
+            for r in line_boxes(&boxes, a, b) {
+                ui.painter().rect_filled(r.expand2(vec2(3.0, 0.0)), CornerRadius::same(5), sel_fill);
+            }
+        }
+        let fade_id = row_id.with("word-hover");
+        let t = ui.ctx().animate_bool_with_time(fade_id, hovered.is_some(), 0.12);
+        if let Some(k) = hovered.or(ui.ctx().data(|d| d.get_temp::<usize>(fade_id))) {
+            if hovered.is_some() {
+                ui.ctx().data_mut(|d| d.insert_temp(fade_id, k));
+            }
+            let in_sel = selected.is_some_and(|(a, b)| (a..=b).contains(&k));
+            if !in_sel && k < boxes.len() && t > 0.0 {
+                for r in &boxes[k] {
+                    ui.painter().rect_filled(r.expand2(vec2(3.0, 0.0)), CornerRadius::same(5), lerp_color(card, hover_fill, t));
+                }
+            }
+        }
+        ui.painter().galley(rect.min, galley, p.ink);
+        // Keep the popover under its words while the page scrolls.
+        if let (Some((a, b)), Some(f)) = (open, self.fixing.as_mut()) {
+            f.anchor = line_boxes(&boxes, a, b).last().copied();
+            f.row = rect;
+        }
+        let words = fix::spans(&e.text);
+        if let Some(k) = clicked {
+            match (open, shift) {
+                // Shift+click a neighbour: fix it together with the words already picked.
+                (Some((a, b)), true) => {
+                    let (a, b) = if k < a { (k, b.min(k + reach)) } else { (a.max(k.saturating_sub(reach)), b.max(k)) };
+                    self.open_fix(e, deletable, &words, a, b, rect);
+                }
+                _ => self.open_fix(e, deletable, &words, k, k, rect),
+            }
+        } else if let Some((a, b)) = dragged {
+            self.open_fix(e, deletable, &words, a, b, rect);
+        }
+    }
+
+    fn open_fix(&mut self, e: &Entry, deletable: bool, words: &[fix::Span], a: usize, b: usize, row: egui::Rect) {
+        let Some(range) = fix::selection(words, a, b) else { return };
+        self.fixing = Some(FixPop { t: e.t, text: e.text.clone(), deletable, a, b, field: e.text[range].to_string(), anchor: None, row, fresh: FOCUS_TRIES });
+    }
+
+    /// The popover that fixes the picked words: a field holding them, selected,
+    /// so you just type the right spelling; Enter or "Fix" applies it, Esc or a
+    /// click elsewhere closes it.
+    fn fix_popover(&mut self, ctx: &egui::Context, page_rect: egui::Rect) {
+        let p = self.p;
+        let dark = self.dark;
+        let Some(f) = self.fixing.as_mut() else { return };
+        // The row wasn't drawn (another page) or scrolled out of sight: close.
+        let anchor = match f.anchor.take() {
+            Some(a) if page_rect.intersects(a) => a,
+            _ => {
+                self.fixing = None;
+                return;
+            }
+        };
+        let field_id = egui::Id::NULL.with("fix-field");
+        if f.fresh > 0 {
+            let mut st = egui::text_edit::TextEditState::load(ctx, field_id).unwrap_or_default();
+            let n = f.field.chars().count();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            st.store(ctx, field_id);
+            if ctx.memory(|m| m.has_focus(field_id)) && f.fresh < FOCUS_TRIES {
+                f.fresh = 0;
+            } else {
+                f.fresh -= 1;
+                ctx.memory_mut(|m| m.request_focus(field_id));
+            }
+        }
+        let words = fix::spans(&f.text);
+        let misheard = fix::selection(&words, f.a, f.b).map(|r| f.text[r].to_string()).unwrap_or_default();
+        let correct = fix::clean(&f.field);
+        let changed = !correct.is_empty() && correct != misheard;
+        let known = self.words.words.iter().any(|w| w.phrase.eq_ignore_ascii_case(&correct) || w.replacement.eq_ignore_ascii_case(&correct));
+        let hint = if !changed || known || fix::dictionary_entry(&misheard, &correct, &self.words).is_some() {
+            "Sussurro will spell it this way from now on."
+        } else {
+            "Fixes this dictation only: it's an everyday word."
+        };
+        // Under the words, or above them when there's no room below.
+        let size_id = egui::Id::NULL.with("fix-pop-size");
+        let size: egui::Vec2 = ctx.data(|d| d.get_temp(size_id)).unwrap_or(vec2(322.0, 96.0));
+        let screen = ctx.content_rect();
+        let below = anchor.bottom() + 8.0;
+        let above = anchor.top() - 8.0 - size.y;
+        let y = if below + size.y > screen.bottom() - 10.0 && above > page_rect.top() { above } else { below };
+        // The typed text starts right under the word (frame margin + field margin + the mark's pad).
+        let x = (anchor.left() - 25.0).min(screen.right() - size.x - 12.0).max(page_rect.left() + 8.0);
+        let mut apply = false;
+        let field_w = 296.0;
+        let area = egui::Area::new(egui::Id::NULL.with("fix-pop"))
+            .order(egui::Order::Foreground)
+            // Opens at full strength: a half-faded card would let the list show through it.
+            .fade_in(false)
+            .fixed_pos(pos2(x, y))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(if dark { 110 } else { 30 }) })
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(field_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let button_w = ui.painter().layout_no_wrap("Fix".into(), semi(13.5), p.bg).size().x + 28.0;
+                            let resp = ui.add(
+                                TextEdit::singleline(&mut f.field)
+                                    .id(field_id)
+                                    .desired_width(field_w - button_w - 8.0 - 20.0)
+                                    .margin(Margin::symmetric(10, 7))
+                                    .font(body(14.0)),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                apply = true;
+                            }
+                            if primary(ui, &p, "Fix", changed) {
+                                apply = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.add(egui::Label::new(RichText::new(hint).font(body(12.5)).color(p.muted)).wrap());
+                    });
+            });
+        let pop = area.response.rect;
+        ctx.data_mut(|d| d.insert_temp(size_id, pop.size()));
+        let row = f.row;
+        let (escape, pressed, at, shift) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.pointer.any_pressed(), i.pointer.interact_pos(), i.modifiers.shift));
+        // A press outside closes it, except Shift on the same text (adds a word).
+        let outside = pressed && at.is_some_and(|q| !pop.contains(q) && !(shift && row.contains(q)));
+        if apply && changed {
+            self.apply_fix(ctx);
+        } else if apply || escape || outside {
+            self.fixing = None;
+        }
+    }
+
+    /// Fixes the words in the dictation (in place), adds the right spelling to the
+    /// dictionary when the rules allow, and says so with Undo (and "Fix all" when
+    /// other dictations have the same mistake).
+    fn apply_fix(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.fixing.take() else { return };
+        let words = fix::spans(&f.text);
+        let Some(range) = fix::selection(&words, f.a, f.b) else { return };
+        let misheard = f.text[range.clone()].to_string();
+        let correct = fix::clean(&f.field);
+        if correct.is_empty() || correct == misheard {
+            return;
+        }
+        let new_text = fix::apply(&f.text, range, &correct);
+        if history::replace_texts(&[(f.t, f.text.clone(), new_text.clone())]) == 0 {
+            self.poll(ctx, true);
+            self.flash_error("Couldn't fix it: that dictation changed meanwhile. Try again.");
+            return;
+        }
+        // From disk first: the engine may have learned a word since.
+        let mut dict = Words::load();
+        let added = fix::dictionary_entry(&misheard, &correct, &dict);
+        if let Some(w) = &added {
+            dict.words.insert(0, w.clone());
+            dict.save();
+            self.words_seen = Words::modified();
+        }
+        self.words = dict;
+        self.poll(ctx, true);
+        let others = fix::others(self.history.iter().map(|e| (e.t, e.text.as_str())), f.t, &misheard, &correct);
+        if !self.settings.tip_fix_seen {
+            self.settings.tip_fix_seen = true;
+            self.save_settings_quietly();
+        }
+        let shown = added.as_ref().map(|_| correct.clone());
+        self.notice = Some(fix_notice(shown.as_deref(), FixUndo { changed: vec![(f.t, f.text, new_text)], added, others }));
+    }
+
+    /// "Fix all": the same fix in the other dictations that have the mistake.
+    fn fix_all(&mut self, ctx: &egui::Context, mut rec: FixUndo) {
+        let n = history::replace_texts(&rec.others);
+        rec.changed.append(&mut rec.others);
+        self.poll(ctx, true);
+        let text = if n == 1 { "Fixed 1 more dictation".to_string() } else { format!("Fixed {n} more dictations") };
+        self.notice = Some(Notice { text, at: Instant::now(), error: false, undo: Vec::new(), fix: Some(Box::new(rec)) });
+    }
+
+    /// Undo: the dictations get their old text back and the dictionary entry goes.
+    fn undo_fix(&mut self, ctx: &egui::Context, rec: &FixUndo) {
+        let back: Vec<(i64, String, String)> = rec.changed.iter().map(|(t, before, after)| (*t, after.clone(), before.clone())).collect();
+        history::replace_texts(&back);
+        if let Some(w) = &rec.added {
+            let mut dict = Words::load();
+            if let Some(i) = dict.words.iter().position(|x| x == w) {
+                dict.words.remove(i);
+                dict.save();
+                self.words_seen = Words::modified();
+            }
+            self.words = dict;
+        }
+        self.poll(ctx, true);
+        self.flash("Undone");
+    }
+
+    /// The one-time tip above the History list.
+    fn fix_tip(&mut self, ui: &mut egui::Ui) {
+        let p = self.p;
+        let mut dismiss = false;
+        Frame::new()
+            .stroke(Stroke::new(1.0, p.line))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin { left: 14, right: 6, top: 4, bottom: 4 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Tip: click any word to fix how it's spelled.").font(body(13.0)).color(p.muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dismiss = text_button(ui, &p, "Got it", p.ink);
+                    });
+                });
+            });
+        ui.add_space(18.0);
+        if dismiss {
+            self.settings.tip_fix_seen = true;
+            self.save_settings_quietly();
         }
     }
 
@@ -1657,6 +2079,9 @@ impl Hub {
             });
         });
         ui.add_space(20.0);
+        if !self.settings.tip_fix_seen {
+            self.fix_tip(ui);
+        }
         // The filtered, day-grouped list is rebuilt only when the history, the
         // search, the day or the page size changes.
         let q = self.search.trim().to_lowercase();
@@ -2344,6 +2769,10 @@ impl Hub {
             if item.welcome == Some(2) {
                 self.welcome_base = self.history.len();
             }
+            if let Some(size) = item.size {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
+            self.shot_fix(item.fix);
         }
         let shot = self.shot.as_mut().unwrap();
         shot.frames += 1;
@@ -2374,6 +2803,41 @@ impl Hub {
             shot.queue.remove(0);
             shot.frames = 0;
             shot.requested = false;
+        }
+    }
+
+    /// Sets up a "fix a word" picture on the newest dictation with a misheard
+    /// word ("Higsfield" in the sample data, else its longest word).
+    fn shot_fix(&mut self, what: FixShot) {
+        self.shot_hover = None;
+        self.fixing = None;
+        if what == FixShot::None {
+            return;
+        }
+        self.notice = None;
+        self.settings.tip_fix_seen = what != FixShot::Tip;
+        let Some(e) = self.history.last().cloned() else { return };
+        let words = fix::spans(&e.text);
+        let k = words
+            .iter()
+            .position(|s| e.text[s.bytes.clone()].eq_ignore_ascii_case("higsfield"))
+            .or_else(|| (0..words.len()).max_by_key(|&i| words[i].bytes.len()))
+            .unwrap_or(0);
+        match what {
+            FixShot::Hover => self.shot_hover = Some((e.t, k)),
+            FixShot::Popover => {
+                let field = words.get(k).map(|s| e.text[s.bytes.clone()].to_string()).unwrap_or_default();
+                self.fixing = Some(FixPop { t: e.t, text: e.text.clone(), deletable: true, a: k, b: k, field, anchor: None, row: egui::Rect::NOTHING, fresh: FOCUS_TRIES });
+            }
+            FixShot::Toast => {
+                let rec = FixUndo {
+                    changed: Vec::new(),
+                    added: Some(Word { phrase: "Higsfield".into(), replacement: "Higgsfield".into(), ..Default::default() }),
+                    others: vec![(0, String::new(), String::new()); 3],
+                };
+                self.notice = Some(fix_notice(Some("Higgsfield"), rec));
+            }
+            FixShot::Tip | FixShot::None => {}
         }
     }
 
@@ -2870,8 +3334,12 @@ impl eframe::App for Hub {
                     });
                 });
             });
+            self.fix_popover(&ctx, page_rect);
             area.left()
         };
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.fix_drag = None;
+        }
 
         // The top strip: drag it to move the window, double-click to maximise; the
         // window buttons sit at its right end.
@@ -2889,7 +3357,8 @@ impl eframe::App for Hub {
         // until dismissed with their x.
         if let Some(n) = self.notice.clone() {
             let age = n.at.elapsed().as_secs_f32();
-            let life = if n.undo.is_empty() { 1.8 } else { UNDO_SECS };
+            let life = if n.fix.is_some() { FIX_SECS } else if n.undo.is_empty() { 1.8 } else { UNDO_SECS };
+            let actions = n.error || !n.undo.is_empty() || n.fix.is_some();
             if !n.error && age > life {
                 self.notice = None;
             } else {
@@ -2897,10 +3366,13 @@ impl eframe::App for Hub {
                 let inv = p.inverted();
                 let mut close = false;
                 let mut undo = false;
-                egui::Area::new(egui::Id::NULL.with("notice"))
+                let mut fix_all = false;
+                let others = n.fix.as_ref().map_or(0, |f| f.others.len());
+                let shown = egui::Area::new(egui::Id::NULL.with("notice"))
                     .order(egui::Order::Foreground)
                     .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-24.0, -24.0))
-                    .interactable(n.error || !n.undo.is_empty())
+                    .fade_in(self.shot.is_none())
+                    .interactable(actions)
                     .show(&ctx, |ui| {
                         let right = if n.error { 6 } else { 14 };
                         Frame::new()
@@ -2916,20 +3388,45 @@ impl eframe::App for Hub {
                                         ui.add(label.wrap());
                                         close = text_button_ex(ui, &inv, "\u{00D7}", p.pill_ink, 15.0, true).on_hover_text("Dismiss").clicked();
                                     } else {
-                                        ui.add(label.extend());
-                                        if !n.undo.is_empty() {
+                                        if others > 0 {
+                                            // "Added X to your Dictionary. Also in 3 other dictations", the second part quieter.
+                                            let more = if others == 1 { ". Also in 1 other dictation".to_string() } else { format!(". Also in {others} other dictations") };
+                                            let mut job = egui::text::LayoutJob::default();
+                                            job.append(&n.text, 0.0, egui::TextFormat::simple(semi(13.0), p.pill_ink.gamma_multiply(alpha)));
+                                            job.append(&more, 0.0, egui::TextFormat::simple(body(13.0), p.pill_ink.gamma_multiply(alpha * 0.62)));
+                                            ui.add(egui::Label::new(job).extend());
                                             ui.add_space(8.0);
+                                            fix_all = text_button_ex(ui, &inv, "Fix all", p.pill_ink.gamma_multiply(alpha), 13.0, true).clicked();
+                                        }
+                                        else {
+                                            ui.add(label.extend());
+                                        }
+                                        if !n.undo.is_empty() || n.fix.is_some() {
+                                            ui.add_space(if others > 0 { 0.0 } else { 8.0 });
                                             undo = text_button_ex(ui, &inv, "Undo", p.pill_ink.gamma_multiply(alpha), 13.0, true).clicked();
                                         }
                                     }
                                 });
                             });
                     });
+                // Hovering keeps it from fading while you decide.
+                if actions && !n.error && shown.response.contains_pointer() && age > life - 2.0 {
+                    if let Some(m) = self.notice.as_mut() {
+                        m.at = Instant::now() - Duration::from_secs_f32(life - 2.0);
+                    }
+                }
                 if close {
                     self.notice = None;
                 }
-                if undo {
-                    self.undo_learned(&n.undo);
+                if fix_all {
+                    if let Some(rec) = n.fix.clone() {
+                        self.fix_all(&ctx, *rec);
+                    }
+                } else if undo {
+                    match &n.fix {
+                        Some(rec) => self.undo_fix(&ctx, rec),
+                        None => self.undo_learned(&n.undo),
+                    }
                 }
             }
         }
@@ -3070,10 +3567,18 @@ pub fn shots(dir: &std::path::Path) -> i32 {
         Box::new(move |cc| {
             let mut h = Hub::new(cc, false);
             let first_run = h.welcome.is_some();
-            let item = |name: &str, page: Page, welcome: Option<u8>, listening: bool| ShotItem { name: name.into(), page, welcome, listening, whats_new: false };
+            let item = |name: &str, page: Page, welcome: Option<u8>, listening: bool| ShotItem { name: name.into(), page, welcome, listening, whats_new: false, fix: FixShot::None, size: None };
             let mut queue: Vec<ShotItem> = Page::ALL.iter().map(|&pg| item(&pg.label().to_lowercase(), pg, None, false)).collect();
             queue.push(item("home-listening", Page::Home, None, true));
+            queue.push(ShotItem { size: Some(vec2(980.0, 1120.0)), ..item("insights-tall", Page::Insights, None, false) });
             queue.push(ShotItem { whats_new: true, ..item("whats-new", Page::Settings, None, false) });
+            // Fix a word: the tip, a word under the pointer, the popover, the notice after.
+            if !first_run {
+                for (name, fix) in [("history-tip", FixShot::Tip), ("history-hover", FixShot::Hover), ("history-popover", FixShot::Popover), ("history-toast", FixShot::Toast)] {
+                    queue.push(ShotItem { fix, ..item(name, Page::History, None, false) });
+                }
+                queue.push(ShotItem { fix: FixShot::Popover, size: Some(vec2(700.0, 560.0)), ..item("history-popover-narrow", Page::History, None, false) });
+            }
             if first_run {
                 for step in 0..3 {
                     queue.push(item(&format!("welcome-{}", step + 1), Page::Home, Some(step), false));

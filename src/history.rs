@@ -154,6 +154,38 @@ fn delete_in(path: &Path, t: i64, text: &str) {
     }
 }
 
+/// Changes the text of entries in place: each `(t, old, new)` turns the entry
+/// with time `t` and text `old` into `new`. Same safe rewrite as `delete` (a
+/// dictation that lands meanwhile is kept). Returns how many entries changed.
+pub fn replace_texts(changes: &[(i64, String, String)]) -> usize {
+    replace_in(&config::history_path(), changes)
+}
+
+fn replace_in(path: &Path, changes: &[(i64, String, String)]) -> usize {
+    for _ in 0..5 {
+        let Ok(bytes) = std::fs::read(path) else { return 0 };
+        let mut all = parse(&bytes);
+        let mut n = 0;
+        for e in &mut all {
+            if let Some((_, _, new)) = changes.iter().find(|(t, old, _)| e.t == *t && e.text == *old) {
+                e.text = new.clone();
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return 0;
+        }
+        let now = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if now != bytes.len() as u64 {
+            continue;
+        }
+        if write_all(path, &all) {
+            return n;
+        }
+    }
+    0
+}
+
 pub fn clear() {
     let _ = std::fs::remove_file(config::history_path());
 }
@@ -237,6 +269,29 @@ mod tests {
         let left = parse(&std::fs::read(&path).unwrap());
         assert_eq!(left.iter().map(|x| x.text.as_str()).collect::<Vec<_>>(), vec!["a", "c"]);
         assert!(read_from_path(&path, at2 + 10).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replaces_text_in_place() {
+        let dir = std::env::temp_dir().join(format!("sussurro-hist-fix-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("history.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let e = |t, text: &str| Entry { t, text: text.into(), lang: "en".into(), app: "Code".into(), audio_ms: 9, lang_p: Some(0.2), fixes: 1 };
+        append_to(&path, &e(1, "ask Higsfield"));
+        append_to(&path, &e(2, "Higsfield, again"));
+        append_to(&path, &e(3, "untouched"));
+        let n = replace_in(&path, &[(1, "ask Higsfield".into(), "ask Higgsfield".into()), (2, "Higsfield, again".into(), "Higgsfield, again".into())]);
+        assert_eq!(n, 2);
+        let all = parse(&std::fs::read(&path).unwrap());
+        assert_eq!(all, vec![e(1, "ask Higgsfield"), e(2, "Higgsfield, again"), e(3, "untouched")]);
+        // The old text no longer matches: nothing changes (an undo after another edit).
+        assert_eq!(replace_in(&path, &[(1, "ask Higsfield".into(), "x".into())]), 0);
+        // And back (Undo).
+        assert_eq!(replace_in(&path, &[(1, "ask Higgsfield".into(), "ask Higsfield".into())]), 1);
+        assert_eq!(parse(&std::fs::read(&path).unwrap())[0].text, "ask Higsfield");
+        assert!(!path.with_extension("jsonl.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

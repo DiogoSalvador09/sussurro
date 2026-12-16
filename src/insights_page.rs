@@ -1,10 +1,11 @@
-//! The Insights page: speed, fixes, words and milestones, which kinds of app you
-//! dictate into, and a day-by-day grid with your streak. Draws an [`Insights`]
-//! (worked out once per history change in `insights::compute`) inside the
-//! window's page scroll area; it has no scroll area of its own.
+//! The Insights page: time saved up top, a calendar of the last six months,
+//! where you talk and your speed over time. Draws an [`Insights`] (worked out
+//! once per history change in `insights::compute`) inside the window's page
+//! scroll area; it has no scroll area of its own.
 
-use crate::insights::{self, Badge, Category, CategoryStat, Glyph, Insights, thousands};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use crate::insights::{self, CategoryStat, Figures, Insights, duration_text, thousands};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Margin, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
+use std::sync::Arc;
 
 /// The window's colours, handed in by `ui.rs` (its palette is private there).
 #[derive(Clone, Copy)]
@@ -18,19 +19,40 @@ pub struct Look {
     pub hover: Color32,
 }
 
+/// Which numbers the page shows.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Span {
+    Recent,
+    #[default]
+    All,
+}
+
 /// What the page remembers between frames.
 #[derive(Default, Clone, Copy)]
 pub struct InsightsState {
-    /// Day grid: 0 = the four weeks ending this week, 1 = the four before, ...
+    /// Calendar: 0 = the weeks ending this week, 1 = the page before, ...
     pub grid_page: u32,
+    pub span: Span,
 }
 
 /// Below this content width the cards stack in one column.
 const NARROW: f32 = 720.0;
-const GAP: f32 = 12.0;
+const GAP: f32 = 14.0;
 const RADIUS: u8 = 16;
-const PAD: f32 = 18.0;
-const ROW_H: f32 = 34.0;
+const PAD_X: f32 = 22.0;
+const PAD_Y: f32 = 20.0;
+/// Calendar cells: between these sizes, rounded 3, at least 4 apart.
+const CELL_MIN: f32 = 10.0;
+const CELL_MAX: f32 = 22.0;
+const CELL_GAP: f32 = 4.0;
+/// Width of the M / W / F column left of the calendar, and the space after it.
+const DAYS_W: f32 = 14.0;
+const DAYS_GAP: f32 = 8.0;
+const TODAY: Color32 = Color32::from_rgb(0xE5, 0x48, 0x4D);
+/// Rows in "Where you talk".
+const TOP_CATEGORIES: usize = 5;
+const ROW_H: f32 = 26.0;
+const SPARK_H: f32 = 70.0;
 
 // The window registers these families (Segoe UI Semibold / Bold).
 fn semi(size: f32) -> FontId {
@@ -43,408 +65,275 @@ fn body(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
+fn dark(l: &Look) -> bool {
+    l.ink.r() as u32 + l.ink.g() as u32 + l.ink.b() as u32 > 384
+}
+
+/// The calendar's five shades, empty to busiest.
+fn heat(l: &Look, band: u8) -> Color32 {
+    let hex = if dark(l) { [0x20, 0x3A, 0x6A, 0xA6, 0xF2] } else { [0xED, 0xCF, 0x9C, 0x5E, 0x11] };
+    let v = hex[band.min(4) as usize];
+    // The light ramp is very slightly warm, like the mockup's.
+    if dark(l) { Color32::from_gray(v) } else { Color32::from_rgb(v, v, v.saturating_sub(if v > 0x20 { 2 } else { 0 })) }
+}
+
+/// Category colours for the stacked bar, most words first.
+fn cat_shade(l: &Look, i: usize) -> Color32 {
+    let rest: [u8; 5] = if dark(l) { [0x9A, 0x6A, 0x4A, 0x36, 0x2A] } else { [0x5E, 0x8C, 0xB4, 0xCF, 0xE2] };
+    if i == 0 { l.ink } else { Color32::from_gray(rest[(i - 1).min(4)]) }
+}
+
 fn card_bg(p: &Painter, l: &Look, r: Rect) {
     p.rect(r, CornerRadius::same(RADIUS), l.card, Stroke::new(1.0, l.line), StrokeKind::Inside);
 }
 
+/// Space between two allocated blocks, net of the layout's own item spacing.
+fn gap(ui: &mut egui::Ui, g: f32) {
+    ui.add_space(g - ui.spacing().item_spacing.y);
+}
+
 /// A number that counts to its new value (like the stats on Home).
-fn counted(ui: &egui::Ui, key: &str, n: u64) -> u64 {
-    ui.ctx().animate_value_with_time(egui::Id::NULL.with(("insights-count", key)), n as f32, 0.25).round().max(0.0) as u64
+fn counted(ui: &egui::Ui, key: &str, n: f64) -> f64 {
+    ui.ctx().animate_value_with_time(egui::Id::NULL.with(("insights-count", key)), n as f32, 0.25).max(0.0) as f64
+}
+
+/// Big numbers sit tighter than body text.
+fn tight(p: &Painter, text: String, font: FontId, color: Color32) -> Arc<Galley> {
+    let spacing = -0.025 * font.size;
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&text, 0.0, egui::TextFormat { font_id: font, color, extra_letter_spacing: spacing, ..Default::default() });
+    p.layout_job(job)
 }
 
 pub fn draw(ui: &mut egui::Ui, l: &Look, ins: &Insights, state: &mut InsightsState) {
-    ui.label(RichText::new("Insights").font(bold(28.0)).color(l.ink));
-    ui.add(egui::Label::new(RichText::new("How you use Sussurro, worked out on this PC from your history.").font(body(14.0)).color(l.muted)).wrap());
-    ui.add_space(20.0);
-
     let w = ui.available_width();
-    let wide = w >= NARROW;
-    let col = (w - GAP * 3.0) / 4.0;
-
-    // Row 1: speed | fixes | words (wide).
-    let h1 = 176.0;
-    if wide {
-        let (row, _) = ui.allocate_exact_size(vec2(w, h1), Sense::hover());
-        let a = Rect::from_min_size(row.min, vec2(col, h1));
-        let b = Rect::from_min_size(row.min + vec2(col + GAP, 0.0), vec2(col, h1));
-        let c = Rect::from_min_max(row.min + vec2(2.0 * (col + GAP), 0.0), row.max);
-        speed_card(ui, l, a, ins);
-        fixes_card(ui, l, b, ins);
-        words_card(ui, l, c, ins);
-    } else {
-        for i in 0..3 {
-            let (r, _) = ui.allocate_exact_size(vec2(w, h1), Sense::hover());
-            match i {
-                0 => speed_card(ui, l, r, ins),
-                1 => fixes_card(ui, l, r, ins),
-                _ => words_card(ui, l, r, ins),
-            }
-            ui.add_space(GAP - ui.spacing().item_spacing.y);
-        }
+    let empty = ins.all.dictations == 0;
+    header(ui, l, w, state, !empty);
+    gap(ui, 18.0);
+    if empty {
+        empty_card(ui, l, w);
+        ui.add_space(8.0);
+        return;
     }
-    if wide {
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
-    }
-
-    // Row 2: desktop usage (wide) | apps used over the day grid.
-    let rows = usage_rows(ins);
-    let usage_h = 64.0 + rows.len() as f32 * ROW_H + PAD;
-    let apps_h = 58.0;
-    let half = if wide { col * 2.0 + GAP } else { w };
-    let cell = grid_cell(half);
-    let streak_h = streak_height(cell);
-    if wide {
-        let h = usage_h.max(apps_h + GAP + streak_h);
+    let f = match state.span {
+        Span::Recent => &ins.recent,
+        Span::All => &ins.all,
+    };
+    hero(ui, l, w, f, state.span);
+    gap(ui, GAP);
+    calendar_card(ui, l, w, ins, state);
+    gap(ui, GAP);
+    if w >= NARROW {
+        let half = (w - GAP) / 2.0;
+        let h = where_height(f).max(speed_height());
         let (row, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        let a = Rect::from_min_size(row.min, vec2(half, h));
-        let apps = Rect::from_min_size(pos2(row.right() - half, row.top()), vec2(half, apps_h));
-        let streak = Rect::from_min_max(pos2(row.right() - half, row.top() + apps_h + GAP), row.max);
-        usage_card(ui, l, a, &rows, ins);
-        apps_card(ui, l, apps, ins);
-        streak_card(ui, l, streak, cell, ins, state);
+        where_card(ui, l, Rect::from_min_size(row.min, vec2(half, h)), f, state.span);
+        speed_card(ui, l, Rect::from_min_max(pos2(row.right() - half, row.top()), row.max), ins);
     } else {
-        let (a, _) = ui.allocate_exact_size(vec2(w, usage_h), Sense::hover());
-        usage_card(ui, l, a, &rows, ins);
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
-        let (apps, _) = ui.allocate_exact_size(vec2(w, apps_h), Sense::hover());
-        apps_card(ui, l, apps, ins);
-        ui.add_space(GAP - ui.spacing().item_spacing.y);
-        let (streak, _) = ui.allocate_exact_size(vec2(w, streak_h), Sense::hover());
-        streak_card(ui, l, streak, cell, ins, state);
+        let (a, _) = ui.allocate_exact_size(vec2(w, where_height(f)), Sense::hover());
+        where_card(ui, l, a, f, state.span);
+        gap(ui, GAP);
+        let (b, _) = ui.allocate_exact_size(vec2(w, speed_height()), Sense::hover());
+        speed_card(ui, l, b, ins);
     }
     ui.add_space(8.0);
 }
 
-// ---------------------------------------------------------------- row 1 ----
+// --------------------------------------------------------------- header ----
 
-fn speed_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
-    let p = ui.painter();
-    card_bg(p, l, r);
-    let x = r.left() + PAD;
-    p.text(pos2(x, r.top() + PAD), Align2::LEFT_TOP, "Speed", semi(13.0), l.muted);
-    let num = match ins.wpm {
-        Some(n) => thousands(counted(ui, "wpm", n as u64)),
-        None => "—".into(),
-    };
-    let nr = p.text(pos2(x, r.top() + 44.0), Align2::LEFT_TOP, num, semi(40.0), l.ink);
-    p.text(pos2(x, nr.bottom() + 2.0), Align2::LEFT_TOP, "words per minute", body(13.0), l.muted);
-    let foot = if ins.wpm.is_some() { "Last 30 days" } else { "Dictate to measure" };
-    p.text(pos2(x, r.bottom() - PAD), Align2::LEFT_BOTTOM, foot, body(12.0), l.faint);
-}
-
-fn fixes_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
-    let p = ui.painter();
-    card_bg(p, l, r);
-    let x = r.left() + PAD;
-    p.text(pos2(x, r.top() + PAD), Align2::LEFT_TOP, "Fixes", semi(13.0), l.muted);
-    let n = ins.fixes.total();
-    let nr = p.text(pos2(x, r.top() + 44.0), Align2::LEFT_TOP, thousands(counted(ui, "fixes", n)), semi(40.0), l.ink);
-    let label = if n == 1 { "fix made by Sussurro" } else { "fixes made by Sussurro" };
-    p.text(pos2(x, nr.bottom() + 2.0), Align2::LEFT_TOP, label, body(13.0), l.muted);
-    // Only the kinds that happened, at the bottom.
-    let mut y = r.bottom() - PAD;
-    for (name, v) in [("Words corrected", ins.fixes.corrected), ("Dictionary fixes", ins.fixes.dictionary)] {
-        if v == 0 {
-            continue;
-        }
-        p.text(pos2(x, y), Align2::LEFT_BOTTOM, name, body(12.0), l.muted);
-        p.text(pos2(r.right() - PAD, y), Align2::RIGHT_BOTTOM, thousands(v), semi(12.0), l.ink);
-        y -= 18.0;
-    }
-}
-
-fn words_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
-    let p = ui.painter();
-    card_bg(p, l, r);
-    let x = r.left() + PAD;
-    p.text(pos2(x, r.top() + PAD), Align2::LEFT_TOP, "Words dictated", semi(13.0), l.muted);
-    if let Some(b) = &ins.total_badge {
-        badge(p, l, pos2(r.right() - PAD, r.top() + PAD - 3.0), b);
-    }
-    let nr = p.text(pos2(x, r.top() + 44.0), Align2::LEFT_TOP, thousands(counted(ui, "total", ins.total_words)), semi(40.0), l.ink);
-    p.text(pos2(x, nr.bottom() + 2.0), Align2::LEFT_TOP, "words in total", body(13.0), l.muted);
-    // The milestone picture on the right, the sentence along the bottom.
-    let g = Rect::from_center_size(pos2(r.right() - PAD - 34.0, r.center().y + 2.0), vec2(60.0, 60.0));
-    glyph(p, g, ins.glyph.unwrap_or(Glyph::Paper), if ins.glyph.is_some() { l.ink } else { l.subtle });
-    let line = if ins.total_words == 0 { "Your first dictation starts the count.".to_string() } else { ins.milestone.clone() };
-    let galley = p.layout(line, body(14.0), l.ink, (g.left() - x - 12.0).max(80.0));
-    p.galley(pos2(x, r.bottom() - PAD - galley.size().y), galley, l.ink);
-}
-
-/// A small rounded tag, right-aligned at `right_top`.
-fn badge(p: &Painter, l: &Look, right_top: Pos2, b: &Badge) {
-    let color = if b.up { l.ink } else { l.muted };
-    let g = p.layout_no_wrap(b.text.clone(), semi(12.0), color);
-    let r = Rect::from_min_size(pos2(right_top.x - g.size().x - 16.0, right_top.y), vec2(g.size().x + 16.0, g.size().y + 6.0));
-    p.rect(r, CornerRadius::same(10), Color32::TRANSPARENT, Stroke::new(1.0, l.line), StrokeKind::Inside);
-    p.galley(r.min + vec2(8.0, 3.0), g, color);
-}
-
-/// Simple line drawings for the milestone tiers: a page, an envelope, a book, a
-/// stack of books.
-fn glyph(p: &Painter, r: Rect, g: Glyph, ink: Color32) {
-    let s = Stroke::new(1.5, ink);
-    let c = r.center();
-    let line = |a: Pos2, b: Pos2| p.line_segment([a, b], s);
-    match g {
-        Glyph::Paper => {
-            let (w, h, fold) = (38.0, 48.0, 10.0);
-            let tl = pos2(c.x - w / 2.0, c.y - h / 2.0);
-            let pts = vec![
-                tl,
-                pos2(tl.x + w - fold, tl.y),
-                pos2(tl.x + w, tl.y + fold),
-                pos2(tl.x + w, tl.y + h),
-                pos2(tl.x, tl.y + h),
-                tl,
-            ];
-            p.add(egui::Shape::line(pts, s));
-            p.add(egui::Shape::line(vec![pos2(tl.x + w - fold, tl.y), pos2(tl.x + w - fold, tl.y + fold), pos2(tl.x + w, tl.y + fold)], s));
-            for (i, len) in [24.0f32, 28.0, 20.0, 26.0].into_iter().enumerate() {
-                let y = tl.y + 18.0 + i as f32 * 7.0;
-                line(pos2(tl.x + 6.0, y), pos2(tl.x + 6.0 + len.min(w - 12.0), y));
-            }
-        }
-        Glyph::Envelope => {
-            let e = Rect::from_center_size(c, vec2(52.0, 36.0));
-            p.rect_stroke(e, CornerRadius::same(3), s, StrokeKind::Middle);
-            p.add(egui::Shape::line(vec![e.left_top() + vec2(2.0, 2.0), pos2(c.x, c.y + 4.0), e.right_top() + vec2(-2.0, 2.0)], s));
-            line(e.left_bottom() + vec2(3.0, -3.0), pos2(c.x - 8.0, c.y));
-            line(e.right_bottom() + vec2(-3.0, -3.0), pos2(c.x + 8.0, c.y));
-        }
-        Glyph::Book => {
-            let b = Rect::from_center_size(c, vec2(38.0, 48.0));
-            p.rect_stroke(b, CornerRadius::same(3), s, StrokeKind::Middle);
-            line(pos2(b.left() + 7.0, b.top()), pos2(b.left() + 7.0, b.bottom()));
-            // Title block on the cover.
-            p.rect_stroke(Rect::from_min_size(pos2(b.left() + 13.0, b.top() + 10.0), vec2(19.0, 9.0)), CornerRadius::same(1), Stroke::new(1.0, ink), StrokeKind::Middle);
-        }
-        Glyph::Stack => {
-            // Three books lying flat, slightly offset.
-            for (i, (w, dx)) in [(52.0, 0.0), (46.0, 4.0), (50.0, -2.0)].iter().enumerate() {
-                let h = 13.0;
-                let top = c.y + 20.0 - (i as f32 + 1.0) * (h + 2.0) + 2.0;
-                let b = Rect::from_min_size(pos2(c.x - w / 2.0 + dx, top), vec2(*w, h));
-                p.rect_stroke(b, CornerRadius::same(2), s, StrokeKind::Middle);
-                line(pos2(b.left() + 6.0, b.top()), pos2(b.left() + 6.0, b.bottom()));
-                line(pos2(b.right() - 14.0, b.center().y), pos2(b.right() - 6.0, b.center().y));
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- usage ----
-
-/// The categories shown: used ones by words, then the ones to try. "Other"
-/// isn't something to try, so it's left out while empty.
-fn usage_rows(ins: &Insights) -> Vec<&CategoryStat> {
-    ins.categories.iter().filter(|c| c.words > 0 || c.cat != Category::Other).collect()
-}
-
-fn usage_card(ui: &mut egui::Ui, l: &Look, r: Rect, rows: &[&CategoryStat], ins: &Insights) {
+fn header(ui: &mut egui::Ui, l: &Look, w: f32, state: &mut InsightsState, with_switch: bool) {
+    let (row, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     let p = ui.painter().clone();
-    card_bg(&p, l, r);
-    let x = r.left() + PAD;
-    p.text(pos2(x, r.top() + PAD), Align2::LEFT_TOP, "Desktop usage", semi(15.0), l.ink);
-    p.text(pos2(x, r.top() + PAD + 22.0), Align2::LEFT_TOP, "Share of your words by kind of app", body(12.5), l.muted);
-    let label_w = 132.0_f32.min((r.width() - 2.0 * PAD) * 0.4);
-    let pct_w = 44.0;
-    let mut y = r.top() + 64.0;
-    for (i, c) in rows.iter().enumerate() {
-        let row = Rect::from_min_size(pos2(r.left() + 8.0, y), vec2(r.width() - 16.0, ROW_H));
-        let mid = row.center().y;
-        if c.words == 0 {
-            p.text(pos2(x, mid), Align2::LEFT_CENTER, c.cat.label(), body(14.0), l.muted);
-            p.text(pos2(r.right() - PAD, mid), Align2::RIGHT_CENTER, "Try ›", body(13.0), l.faint);
-        } else {
-            let resp = ui.interact(row, egui::Id::NULL.with(("insights-usage", i)), Sense::hover());
-            if resp.hovered() {
-                p.rect_filled(row, CornerRadius::same(8), l.hover);
-            }
-            p.text(pos2(x, mid), Align2::LEFT_CENTER, c.cat.label(), body(14.0), l.ink);
-            let track = Rect::from_min_max(pos2(x + label_w, mid - 4.0), pos2(r.right() - PAD - pct_w, mid + 4.0));
-            p.rect_filled(track, CornerRadius::same(4), l.line);
-            let share = ui.ctx().animate_value_with_time(egui::Id::NULL.with(("insights-share", c.cat)), c.share, 0.3);
-            let fill_w = (track.width() * share.clamp(0.0, 1.0)).max(8.0);
-            p.rect_filled(Rect::from_min_size(track.min, vec2(fill_w, track.height())), CornerRadius::same(4), l.ink);
-            let pct = (c.share * 100.0).round() as u32;
-            let pct = if pct == 0 { "<1%".to_string() } else { format!("{pct}%") };
-            p.text(pos2(r.right() - PAD, mid), Align2::RIGHT_CENTER, pct, semi(13.0), l.ink);
-            if resp.hovered() {
-                usage_details(ui, l, c, ins);
-            }
+    p.text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, "Insights", bold(28.0), l.ink);
+    if !with_switch {
+        return;
+    }
+    // "30 days | All time": a small segmented control on the right.
+    let opts = [(Span::Recent, "30 days"), (Span::All, "All time")];
+    let galleys: Vec<_> = opts
+        .iter()
+        .map(|&(s, t)| if s == state.span { p.layout_no_wrap(t.into(), semi(13.0), l.ink) } else { p.layout_no_wrap(t.into(), body(13.0), l.muted) })
+        .collect();
+    let pill_h = 26.0;
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + 24.0).collect();
+    let outer_w = widths.iter().sum::<f32>() + 2.0 + 6.0;
+    let outer = Rect::from_min_size(pos2(row.right() - outer_w, row.center().y - (pill_h + 6.0) / 2.0), vec2(outer_w, pill_h + 6.0));
+    p.rect(outer, CornerRadius::same(10), Color32::TRANSPARENT, Stroke::new(1.0, l.line), StrokeKind::Inside);
+    let mut x = outer.left() + 3.0;
+    for (i, (&(span, _), g)) in opts.iter().zip(galleys).enumerate() {
+        let r = Rect::from_min_size(pos2(x, outer.top() + 3.0), vec2(widths[i], pill_h));
+        let on = span == state.span;
+        let resp = ui.interact(r, egui::Id::NULL.with(("insights-span", i)), Sense::click());
+        if on {
+            p.rect_filled(r, CornerRadius::same(7), l.hover);
+        } else if resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(7), l.hover.gamma_multiply(0.5));
         }
-        y += ROW_H;
+        p.galley(r.center() - g.size() / 2.0, g, l.ink);
+        if !on && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            state.span = span;
+        }
+        x += widths[i] + 2.0;
     }
 }
 
-fn usage_details(ui: &egui::Ui, l: &Look, c: &CategoryStat, _ins: &Insights) {
-    let Some(at) = ui.ctx().pointer_hover_pos() else { return };
-    tooltip(ui, l, "insights-usage-tip", at, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(c.cat.label()).font(semi(14.0)).color(l.ink));
-            ui.add_space(4.0);
-            ui.label(RichText::new(c.level.label()).font(semi(11.5)).color(l.muted));
-        });
-        ui.label(RichText::new(format!("{} words", thousands(c.words))).font(body(13.0)).color(l.ink));
-        ui.add_space(4.0);
-        let month = c.badge.as_ref().map(|b| b.text.clone()).unwrap_or_else(|| "—".into());
-        let rows = [
-            ("Time saved", minutes_text(c.minutes_saved)),
-            ("This month", month),
-            ("Dictations", thousands(c.dictations)),
-            ("Average", format!("{} words each", thousands(c.avg_words))),
-        ];
-        for (k, v) in rows {
-            detail_row(ui, l, k, &v);
-        }
-    });
-}
+// ----------------------------------------------------------------- hero ----
 
-fn minutes_text(m: f64) -> String {
-    if m < 1.0 {
-        "under a minute".into()
-    } else if m < 90.0 {
-        format!("{:.0} minutes", m)
+fn hero(ui: &mut egui::Ui, l: &Look, w: f32, f: &Figures, span: Span) {
+    let (pad_x, pad_y) = (26.0, 24.0);
+    let inner_w = w - 2.0 * pad_x;
+    let p = ui.painter().clone();
+    let key = if span == Span::All { "saved-all" } else { "saved-30" };
+    let label = p.layout_no_wrap("Time saved by talking".into(), semi(13.0), l.muted);
+    let big = tight(&p, duration_text(counted(ui, key, f.minutes_saved)), bold(52.0), l.ink);
+    let figs: Vec<(Arc<Galley>, Arc<Galley>)> = [
+        (f.wpm.map_or("—".to_string(), |n| thousands(n as u64)), "words a minute"),
+        (thousands(f.words), "words in total"),
+        (thousands(f.fixes), "fixes made"),
+    ]
+    .into_iter()
+    .map(|(n, t)| (tight(&p, n, bold(24.0), l.ink), p.layout_no_wrap(t.into(), body(12.0), l.muted)))
+    .collect();
+    let fig_w: Vec<f32> = figs.iter().map(|(a, b)| a.size().x.max(b.size().x)).collect();
+    let figs_w = fig_w.iter().sum::<f32>() + 28.0 * (figs.len() - 1) as f32;
+    let fig_h = figs[0].0.size().y + 2.0 + figs[0].1.size().y;
+    let side = inner_w - figs_w - 28.0 >= 300.0;
+    let left_w = if side { inner_w - figs_w - 28.0 } else { inner_w };
+    let sub = if f.words == 0 {
+        "Nothing dictated in the last 30 days.".to_string()
     } else {
-        format!("{:.1} hours", m / 60.0)
+        format!(
+            "Typing the same {} {} at 40 a minute would have taken {}.",
+            thousands(f.words),
+            if f.words == 1 { "word" } else { "words" },
+            // Keep "6 h 7 min" on one line.
+            duration_text(f.typing_minutes).replace(' ', "\u{A0}")
+        )
+    };
+    let sub = p.layout(sub, body(14.0), l.muted, left_w);
+    // The big number's line box is tall: pull the text around it in.
+    let big_top = label.size().y + 2.0;
+    let sub_top = big_top + big.size().y + 2.0;
+    let left_h = sub_top + sub.size().y;
+    let h = pad_y * 2.0 + if side { left_h } else { left_h + 22.0 + fig_h };
+
+    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    card_bg(&p, l, r);
+    let o = r.min + vec2(pad_x, pad_y);
+    p.galley(o, label, l.muted);
+    p.galley(o + vec2(-2.0, big_top), big, l.ink);
+    p.galley(o + vec2(0.0, sub_top), sub, l.muted);
+    // The three figures: bottom right, or under the rest when there's no room.
+    let (mut x, bottom) = if side { (r.right() - pad_x - figs_w, o.y + left_h - 2.0) } else { (o.x, r.bottom() - pad_y) };
+    for ((num, lab), fw) in figs.into_iter().zip(fig_w) {
+        let lab_top = bottom - lab.size().y;
+        p.galley(pos2(x, lab_top - 2.0 - num.size().y), num, l.ink);
+        p.galley(pos2(x, lab_top), lab, l.muted);
+        x += fw + 28.0;
     }
 }
 
-fn detail_row(ui: &mut egui::Ui, l: &Look, k: &str, v: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(k).font(body(12.5)).color(l.muted));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(v).font(semi(12.5)).color(l.ink));
-        });
-    });
+// ------------------------------------------------------------- calendar ----
+
+/// Columns, cell size and gap for a calendar `avail` wide: 26 weeks whenever
+/// cells of the minimum size fit, otherwise as many of the latest as do.
+fn calendar_fit(avail: f32) -> (i64, f32, f32) {
+    let max_weeks = insights::GRID_WEEKS;
+    let weeks = (((avail + CELL_GAP) / (CELL_MIN + CELL_GAP)).floor() as i64).clamp(1, max_weeks);
+    let n = weeks as f32;
+    let cell = ((avail - (n - 1.0) * CELL_GAP) / n).clamp(CELL_MIN, CELL_MAX);
+    // Spread any leftover into the gaps so the calendar fills the card.
+    let g = if weeks > 1 { ((avail - n * cell) / (n - 1.0)).clamp(CELL_GAP, 7.0) } else { CELL_GAP };
+    (weeks, cell, g)
 }
 
-/// A details card next to the pointer, above everything.
-fn tooltip(ui: &egui::Ui, l: &Look, id: &str, at: Pos2, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Area::new(egui::Id::NULL.with(id))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(at + vec2(14.0, 14.0))
-        .constrain(true)
-        .interactable(false)
-        .show(ui.ctx(), |ui| {
-            Frame::new()
-                .fill(l.card)
-                .stroke(Stroke::new(1.0, l.line))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(14))
-                .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(40) })
-                .show(ui, |ui| {
-                    ui.set_width(220.0);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    add(ui);
-                });
-        });
+fn streak_title(ins: &Insights) -> String {
+    match ins.streak {
+        0 => "Start a streak today".into(),
+        1 => "1 day so far".into(),
+        n => format!("{n} days in a row"),
+    }
 }
 
-// ------------------------------------------------------- apps and streak ----
-
-fn apps_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
-    let p = ui.painter();
-    card_bg(p, l, r);
-    p.text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Total apps used", body(14.0), l.muted);
-    p.text(pos2(r.right() - PAD, r.center().y), Align2::RIGHT_CENTER, thousands(ins.apps_used), semi(18.0), l.ink);
-}
-
-const CELL_GAP: f32 = 6.0;
-
-fn grid_cell(card_w: f32) -> f32 {
-    ((card_w - 2.0 * PAD - 6.0 * CELL_GAP) / 7.0).clamp(18.0, 34.0)
-}
-
-fn streak_height(cell: f32) -> f32 {
-    // title, longest, month + arrows, weekday letters, 4 rows of cells
-    PAD + 24.0 + 26.0 + 30.0 + 18.0 + insights::GRID_WEEKS as f32 * (cell + CELL_GAP) - CELL_GAP + PAD
-}
-
-fn streak_card(ui: &mut egui::Ui, l: &Look, r: Rect, cell: f32, ins: &Insights, state: &mut InsightsState) {
+fn calendar_card(ui: &mut egui::Ui, l: &Look, w: f32, ins: &Insights, state: &mut InsightsState) {
+    let inner_w = w - 2.0 * PAD_X;
+    let (weeks, cell, cg) = calendar_fit(inner_w - DAYS_W - DAYS_GAP);
+    let title_h = 24.0;
+    let months_h = 20.0;
+    let grid_h = 7.0 * cell + 6.0 * cg;
+    let h = PAD_Y + title_h + 12.0 + months_h + grid_h + PAD_Y + 2.0;
+    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter().clone();
     card_bg(&p, l, r);
-    let x = r.left() + PAD;
-    let right = r.right() - PAD;
-    let mut y = r.top() + PAD;
-    let title = if ins.streak > 1 { format!("{} day streak", ins.streak) } else { "Your days".to_string() };
-    p.text(pos2(x, y), Align2::LEFT_TOP, title, semi(15.0), l.ink);
-    y += 24.0;
-    p.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, "Longest streak", body(13.0), l.muted);
-    let longest = match ins.longest_streak {
-        0 => "—".to_string(),
-        1 => "1 day".to_string(),
-        n => format!("{} days", n),
-    };
-    p.text(pos2(right, y + 9.0), Align2::RIGHT_CENTER, longest, semi(13.0), l.ink);
-    y += 26.0;
+    let x = r.left() + PAD_X;
+    let right = r.right() - PAD_X;
+    let base = r.top() + PAD_Y + 20.0;
 
-    // Month label and the arrows that page four weeks at a time.
-    let max_page = insights::max_page(ins.today, ins.first_day);
+    // "32 days in a row  Longest 32", the legend on the right.
+    let t = p.text(pos2(x, base), Align2::LEFT_BOTTOM, streak_title(ins), semi(17.0), l.ink);
+    if ins.longest_streak > 0 {
+        p.text(pos2(t.right() + 10.0, base - 1.0), Align2::LEFT_BOTTOM, format!("Longest {}", ins.longest_streak), body(13.0), l.muted);
+    }
+    let mid = base - 10.0;
+    let more = p.text(pos2(right, mid), Align2::RIGHT_CENTER, "More", body(11.0), l.muted);
+    let mut lx = more.left() - 4.0;
+    for b in (0..5u8).rev() {
+        p.rect_filled(Rect::from_min_size(pos2(lx - 10.0, mid - 5.0), vec2(10.0, 10.0)), CornerRadius::same(2), heat(l, b));
+        lx -= 14.0;
+    }
+    let less = p.text(pos2(lx, mid), Align2::RIGHT_CENTER, "Less", body(11.0), l.muted);
+
+    // Paging back, six months at a time, once there's history to page to.
+    let max_page = insights::max_page(ins.today, ins.first_day, weeks);
     state.grid_page = state.grid_page.min(max_page);
-    let start = insights::grid_start(ins.today, state.grid_page);
-    let end = start + insights::GRID_WEEKS * 7 - 1;
-    let label = if insights::month_title(start) == insights::month_title(end) {
-        insights::month_title(end)
-    } else {
-        format!("{} – {}", insights::month_title(start), insights::month_title(end))
-    };
-    p.text(pos2(x, y + 12.0), Align2::LEFT_CENTER, label, semi(13.0), l.ink);
-    let next = Rect::from_center_size(pos2(right - 12.0, y + 12.0), vec2(24.0, 24.0));
-    let prev = Rect::from_center_size(pos2(right - 40.0, y + 12.0), vec2(24.0, 24.0));
-    if arrow(ui, l, prev, "insights-prev", "‹", state.grid_page < max_page) {
-        state.grid_page += 1;
+    if max_page > 0 {
+        let next = Rect::from_center_size(pos2(less.left() - 22.0, mid), vec2(24.0, 24.0));
+        let prev = Rect::from_center_size(pos2(next.center().x - 26.0, mid), vec2(24.0, 24.0));
+        if arrow(ui, l, prev, "insights-prev", "‹", state.grid_page < max_page) {
+            state.grid_page += 1;
+        }
+        if arrow(ui, l, next, "insights-next", "›", state.grid_page > 0) {
+            state.grid_page -= 1;
+        }
     }
-    if arrow(ui, l, next, "insights-next", "›", state.grid_page > 0) {
-        state.grid_page -= 1;
-    }
-    y += 30.0;
 
-    // Sun..Sat, centred over a grid as wide as its cells.
-    let grid_w = 7.0 * cell + 6.0 * CELL_GAP;
-    let gx = x + ((right - x) - grid_w).max(0.0) / 2.0;
-    for (i, d) in ["S", "M", "T", "W", "T", "F", "S"].iter().enumerate() {
-        let cx = gx + i as f32 * (cell + CELL_GAP) + cell / 2.0;
-        p.text(pos2(cx, y + 6.0), Align2::CENTER_CENTER, *d, body(11.5), l.faint);
+    let start = insights::grid_start(ins.today, state.grid_page, weeks);
+    let gx = x + DAYS_W + DAYS_GAP;
+    let my = r.top() + PAD_Y + title_h + 12.0;
+    for (col, name) in insights::month_labels(start, weeks) {
+        p.text(pos2(gx + col as f32 * (cell + cg), my), Align2::LEFT_TOP, name, body(11.0), l.muted);
     }
-    y += 18.0;
-    let mut hovered: Option<i64> = None;
-    for week in 0..insights::GRID_WEEKS {
+    let gy = my + months_h;
+    for (row, d) in [(1, "M"), (3, "W"), (5, "F")] {
+        p.text(pos2(x, gy + row as f32 * (cell + cg) + cell / 2.0), Align2::LEFT_CENTER, d, body(10.0), l.faint);
+    }
+    let mut hovered: Option<(i64, Rect)> = None;
+    for col in 0..weeks {
         for wd in 0..7 {
-            let day = start + week * 7 + wd;
-            let cr = Rect::from_min_size(pos2(gx + wd as f32 * (cell + CELL_GAP), y + week as f32 * (cell + CELL_GAP)), vec2(cell, cell));
+            let day = start + col * 7 + wd;
             if day > ins.today {
                 continue; // the rest of this week hasn't happened
             }
+            let cr = Rect::from_min_size(pos2(gx + col as f32 * (cell + cg), gy + wd as f32 * (cell + cg)), vec2(cell, cell));
             let words = ins.days.get(&day).map_or(0, |d| d.words);
-            let shade = match insights::band(words) {
-                0 => None,
-                1 => Some(0.18),
-                2 => Some(0.40),
-                3 => Some(0.65),
-                _ => Some(1.0),
-            };
-            match shade {
-                Some(a) => p.rect_filled(cr, CornerRadius::same(6), l.ink.gamma_multiply(a)),
-                None => p.rect(cr, CornerRadius::same(6), Color32::TRANSPARENT, Stroke::new(1.0, l.line), StrokeKind::Inside),
-            };
+            p.rect_filled(cr, CornerRadius::same(3), heat(l, insights::band(words)));
             if day == ins.today {
-                p.rect_stroke(cr.expand(2.0), CornerRadius::same(8), Stroke::new(1.0, l.muted), StrokeKind::Inside);
+                p.rect_stroke(cr, CornerRadius::same(3), Stroke::new(1.5, TODAY), StrokeKind::Outside);
             }
             if ui.interact(cr, egui::Id::NULL.with(("insights-day", day)), Sense::hover()).hovered() {
-                hovered = Some(day);
+                hovered = Some((day, cr));
             }
         }
     }
-    if let (Some(day), Some(at)) = (hovered, ui.ctx().pointer_hover_pos()) {
+    if let Some((day, cr)) = hovered {
+        p.rect_stroke(cr, CornerRadius::same(3), Stroke::new(1.0, l.muted), StrokeKind::Outside);
         let d = ins.days.get(&day).cloned().unwrap_or_default();
-        tooltip(ui, l, "insights-day-tip", at, |ui| {
-            ui.label(RichText::new(insights::day_title(day)).font(semi(13.5)).color(l.ink));
+        tooltip(ui, l, "insights-day-tip", cr.center_top() - vec2(0.0, 8.0), Align2::CENTER_BOTTOM, 170.0, |ui| {
+            ui.label(RichText::new(insights::day_title(day, ins.today)).font(semi(13.0)).color(l.ink));
             ui.add_space(4.0);
             detail_row(ui, l, "Words", &thousands(d.words));
-            detail_row(ui, l, "Apps used", &thousands(d.apps.len() as u64));
-            detail_row(ui, l, "Top app", d.top_app().unwrap_or("—"));
+            detail_row(ui, l, "Apps", &thousands(d.apps.len() as u64));
+            detail_row(ui, l, "Most in", d.top_app().unwrap_or("—"));
         });
     }
 }
@@ -457,7 +346,239 @@ fn arrow(ui: &mut egui::Ui, l: &Look, r: Rect, id: &str, glyph: &str, enabled: b
     if enabled && resp.hovered() {
         p.rect_filled(r, CornerRadius::same(12), l.hover);
     }
-    p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, glyph, semi(18.0), if enabled { l.ink } else { l.subtle });
+    p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, glyph, semi(16.0), if enabled { l.ink } else { l.subtle });
     let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
     enabled && resp.clicked()
+}
+
+// -------------------------------------------------------- where you talk ----
+
+fn where_height(f: &Figures) -> f32 {
+    let rows = f.categories.len().clamp(1, TOP_CATEGORIES) as f32;
+    PAD_Y + 20.0 + 14.0 + 10.0 + 16.0 + rows * ROW_H + 6.0 + 16.0 + PAD_Y
+}
+
+fn where_card(ui: &mut egui::Ui, l: &Look, r: Rect, f: &Figures, span: Span) {
+    let p = ui.painter().clone();
+    card_bg(&p, l, r);
+    let x = r.left() + PAD_X;
+    let right = r.right() - PAD_X;
+    let mut y = r.top() + PAD_Y;
+    p.text(pos2(x, y), Align2::LEFT_TOP, "Where you talk", semi(15.0), l.ink);
+    y += 20.0 + 14.0;
+
+    if f.categories.is_empty() {
+        p.text(pos2(x, y), Align2::LEFT_TOP, "Nothing in the last 30 days.", body(13.0), l.muted);
+        return;
+    }
+    // One bar split by category, 2 px apart, round at the ends.
+    let n = f.categories.len();
+    let bar_w = right - x - 2.0 * (n - 1) as f32;
+    let mut bx = x;
+    for (i, c) in f.categories.iter().enumerate() {
+        let sw = if i == n - 1 { right - bx } else { (bar_w * c.share).max(2.0) };
+        let (lft, rgt) = (if i == 0 { 5 } else { 0 }, if i == n - 1 { 5 } else { 0 });
+        let cr = CornerRadius { nw: lft, sw: lft, ne: rgt, se: rgt };
+        p.rect_filled(Rect::from_min_size(pos2(bx, y), vec2(sw.max(1.0), 10.0)), cr, cat_shade(l, i));
+        bx += sw + 2.0;
+    }
+    y += 10.0 + 16.0;
+
+    for (i, c) in f.categories.iter().take(TOP_CATEGORIES).enumerate() {
+        let row = Rect::from_min_size(pos2(x - 8.0, y - 4.0), vec2(right - x + 16.0, ROW_H - 2.0));
+        let resp = ui.interact(row, egui::Id::NULL.with(("insights-usage", span == Span::All, i)), Sense::hover());
+        if resp.hovered() {
+            p.rect_filled(row, CornerRadius::same(6), l.hover);
+        }
+        let mid = row.center().y;
+        p.rect_filled(Rect::from_center_size(pos2(x + 4.0, mid), vec2(8.0, 8.0)), CornerRadius::same(2), cat_shade(l, i));
+        p.text(pos2(x + 18.0, mid), Align2::LEFT_CENTER, c.cat.label(), body(13.0), l.ink);
+        let pct = (c.share * 100.0).round() as u32;
+        let pct = if pct == 0 { "<1%".to_string() } else { format!("{pct}%") };
+        p.text(pos2(right, mid), Align2::RIGHT_CENTER, pct, body(13.0), l.ink);
+        p.text(pos2(right - 44.0, mid), Align2::RIGHT_CENTER, thousands(c.words), body(13.0), l.muted);
+        if resp.hovered() {
+            usage_details(ui, l, c, row);
+        }
+        y += ROW_H;
+    }
+    let apps = if f.apps == 1 { "1 app in total".to_string() } else { format!("{} apps in total", thousands(f.apps)) };
+    p.text(pos2(x, y + 6.0), Align2::LEFT_TOP, apps, body(12.0), l.muted);
+}
+
+fn usage_details(ui: &egui::Ui, l: &Look, c: &CategoryStat, row: Rect) {
+    let at = ui.ctx().pointer_hover_pos().map_or(row.right_top(), |p| pos2(p.x + 14.0, row.bottom() + 4.0));
+    tooltip(ui, l, "insights-usage-tip", at, Align2::LEFT_TOP, 220.0, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(c.cat.label()).font(semi(14.0)).color(l.ink));
+            ui.add_space(4.0);
+            ui.label(RichText::new(c.level.label()).font(semi(11.5)).color(l.muted));
+        });
+        ui.label(RichText::new(format!("{} words", thousands(c.words))).font(body(13.0)).color(l.ink));
+        ui.add_space(4.0);
+        let month = c.badge.as_ref().map_or_else(|| "—".to_string(), |b| b.text.clone());
+        detail_row(ui, l, "Time saved", &duration_text(c.minutes_saved));
+        detail_row(ui, l, "This month", &month);
+        detail_row(ui, l, "Dictations", &thousands(c.dictations));
+        detail_row(ui, l, "Average", &format!("{} words each", thousands(c.avg_words)));
+    });
+}
+
+fn detail_row(ui: &mut egui::Ui, l: &Look, k: &str, v: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(k).font(body(12.5)).color(l.muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(v).font(semi(12.5)).color(l.ink));
+        });
+    });
+}
+
+/// A details card with its `pivot` corner at `at`, above everything.
+fn tooltip(ui: &egui::Ui, l: &Look, id: &str, at: Pos2, pivot: Align2, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Area::new(egui::Id::NULL.with(id))
+        .order(egui::Order::Tooltip)
+        .pivot(pivot)
+        .fixed_pos(at)
+        .constrain(true)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(l.card)
+                .stroke(Stroke::new(1.0, l.line))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(14, 12))
+                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(60) })
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    add(ui);
+                });
+        });
+}
+
+// ---------------------------------------------------------------- speed ----
+
+fn speed_height() -> f32 {
+    PAD_Y + 20.0 + 12.0 + 40.0 + 12.0 + SPARK_H + 12.0 + 15.0 + PAD_Y
+}
+
+fn speed_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
+    let p = ui.painter();
+    card_bg(p, l, r);
+    let x = r.left() + PAD_X;
+    let right = r.right() - PAD_X;
+    let mut y = r.top() + PAD_Y;
+    // The last 30 days; your all-time speed when you haven't dictated lately.
+    let (wpm, range) = match (ins.recent.wpm, ins.all.wpm) {
+        (Some(n), _) => (Some(n), "Last 30 days"),
+        (None, Some(n)) => (Some(n), "All time"),
+        _ => (None, "Last 30 days"),
+    };
+    p.text(pos2(x, y), Align2::LEFT_TOP, "Speed", semi(15.0), l.ink);
+    p.text(pos2(right, y + 2.0), Align2::RIGHT_TOP, range, body(12.0), l.muted);
+    y += 20.0 + 12.0;
+
+    let num = tight(p, wpm.map_or("—".to_string(), |n| thousands(counted(ui, "wpm", n as f64).round() as u64)), bold(30.0), l.ink);
+    let num_size = num.size();
+    p.galley(pos2(x, y), num, l.ink);
+    let words = match wpm {
+        Some(n) => format!("words a minute · {} typing", insights::times_typing(n)),
+        None => "words a minute".into(),
+    };
+    // Share the number's baseline.
+    p.text(pos2(x + num_size.x + 8.0, y + num_size.y * 0.8), Align2::LEFT_BOTTOM, words, body(13.0), l.muted);
+    y += 40.0 + 12.0;
+
+    let chart = Rect::from_min_size(pos2(x, y), vec2(right - x, SPARK_H));
+    if ins.speed.len() < 3 || ins.recent.wpm.is_none() {
+        let g = p.layout("Dictate on a few more days to see your speed over time.".into(), body(13.0), l.muted, chart.width());
+        p.galley(pos2(x, chart.center().y - g.size().y / 2.0), g, l.muted);
+        return;
+    }
+    sparkline(p, l, chart, &ins.speed, ins.recent.wpm.unwrap_or(0) as f32);
+    p.text(pos2(x, chart.bottom() + 12.0), Align2::LEFT_TOP, "Dashed line: your average", body(11.0), l.faint);
+}
+
+/// Daily speed as a line (days without a timed dictation are skipped, so the
+/// line runs straight across them), a faint fill under it, the average dashed,
+/// and a dot on the latest day.
+fn sparkline(p: &Painter, l: &Look, r: Rect, series: &[(i64, f32)], avg: f32) {
+    let (d0, d1) = (series[0].0, series[series.len() - 1].0);
+    let lo = series.iter().map(|s| s.1).fold(avg, f32::min);
+    let hi = series.iter().map(|s| s.1).fold(avg, f32::max);
+    let pad = ((hi - lo) * 0.15).max(5.0);
+    let (lo, hi) = (lo - pad, hi + pad);
+    let y_of = |v: f32| r.bottom() - (v - lo) / (hi - lo) * r.height();
+    let x_of = |d: i64| r.left() + (d - d0) as f32 / (d1 - d0).max(1) as f32 * r.width();
+    let pts: Vec<Pos2> = series.iter().map(|&(d, v)| pos2(x_of(d), y_of(v))).collect();
+
+    let mut mesh = egui::Mesh::default();
+    let fill = l.ink.gamma_multiply(0.07);
+    for w in pts.windows(2) {
+        let i = mesh.vertices.len() as u32;
+        for v in [w[0], w[1], pos2(w[1].x, r.bottom()), pos2(w[0].x, r.bottom())] {
+            mesh.colored_vertex(v, fill);
+        }
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i, i + 2, i + 3);
+    }
+    p.add(Shape::mesh(mesh));
+    let ay = y_of(avg);
+    p.extend(Shape::dashed_line(&[pos2(r.left(), ay), pos2(r.right(), ay)], Stroke::new(1.0, l.muted), 3.0, 4.0));
+    let last = *pts.last().unwrap_or(&r.right_center());
+    p.add(Shape::line(pts, Stroke::new(1.75, l.ink)));
+    p.circle_filled(last, 3.5, l.ink);
+}
+
+// ---------------------------------------------------------------- empty ----
+
+fn empty_card(ui: &mut egui::Ui, l: &Look, w: f32) {
+    let p = ui.painter().clone();
+    let text_w = (w - 60.0).min(380.0);
+    let mut job = egui::text::LayoutJob::simple(
+        "Dictate a few times and Sussurro works out your speed, time saved and streak. It all stays on this PC.".into(),
+        body(13.0),
+        l.muted,
+        text_w,
+    );
+    job.halign = egui::Align::Center;
+    let text = p.layout_job(job);
+    let (weeks, cell, cg) = (8, 10.0, 3.0);
+    let grid = vec2(weeks as f32 * cell + (weeks - 1) as f32 * cg, 7.0 * cell + 6.0 * cg);
+    let h = 36.0 + grid.y + 18.0 + 24.0 + 8.0 + text.size().y + 36.0;
+    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    card_bg(&p, l, r);
+    let cx = r.center().x;
+    let gy = r.top() + 36.0;
+    let gx = cx - grid.x / 2.0;
+    for c in 0..weeks {
+        for d in 0..7 {
+            let cr = Rect::from_min_size(pos2(gx + c as f32 * (cell + cg), gy + d as f32 * (cell + cg)), vec2(cell, cell));
+            p.rect_filled(cr, CornerRadius::same(2), heat(l, 0));
+        }
+    }
+    let ty = gy + grid.y + 18.0;
+    p.text(pos2(cx, ty), Align2::CENTER_TOP, "Your numbers show up here", semi(17.0), l.ink);
+    p.galley(pos2(cx, ty + 24.0 + 8.0), text, l.muted);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_fits_the_card() {
+        // Wide: all 26 weeks, cells as big as they go, the gaps take the rest.
+        let (weeks, cell, g) = calendar_fit(694.0);
+        assert_eq!((weeks, cell), (26, 22.0));
+        assert!((26.0 * cell + 25.0 * g - 694.0).abs() < 0.01);
+        // Narrow: smaller cells, still 26 weeks.
+        let (weeks, cell, _) = calendar_fit(430.0);
+        assert_eq!(weeks, 26);
+        assert!((CELL_MIN..CELL_MAX).contains(&cell));
+        // Too narrow for 26 minimum cells: the latest weeks that fit.
+        let (weeks, cell, _) = calendar_fit(200.0);
+        assert_eq!(weeks, 14);
+        assert!(cell >= CELL_MIN && 14.0 * cell + 13.0 * CELL_GAP <= 200.0);
+    }
 }

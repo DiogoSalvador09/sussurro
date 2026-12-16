@@ -7,3 +7,6 @@
 MECHANICS.md
 mechanics.json
 __pycache__/
+
+# Local agent markers
+.claude/

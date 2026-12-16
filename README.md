@@ -55,19 +55,26 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 |---|---|
 | **Hold to talk, anywhere** | Works in every app that accepts text. A small pill above the taskbar shows when Sussurro is listening. |
 | **English and European Portuguese** | Picks the language automatically for each dictation, or set one in Settings. Portuguese is always written the European way. |
-| **Dictionary** | Names, slang and uncommon words, spelled exactly the way you want them. |
+| **Dictionary that learns** | Names, slang and uncommon words, spelled exactly the way you want them. Fix a misheard word right after dictating and Sussurro adds it by itself. |
+| **Fix from History** | Click any word in a past dictation, type the right spelling, and it goes into your Dictionary. |
 | **Snippets** | Say a short phrase and Sussurro inserts the full text: an address, a sign-off, a link. |
 | **History with search** | Find and copy anything you dictated before. Can be turned off. |
-| **Stats** | Words today, this week and in total, your speaking speed and the time saved compared with typing. |
+| **Hands-free** | Double-tap the talk key to keep recording without holding it; tap once more to stop. |
+| **Insights** | Time saved compared with typing, a calendar of every day you dictated, your streak, where you talk and your speed over time. |
 | **Microphone picker** | Choose any input device and check its level live. |
 | **Start with Windows** | Runs quietly in the tray after you sign in. |
 | **Updates** | Tells you when a new version is out and installs it only when you say yes, after checking its SHA-256. |
 | **Light and dark** | Follows your Windows appearance setting. |
 
+<p align="center">
+  <img src="docs/screenshots/pill-demo.gif" width="560" alt="The floating pill: listening, hands-free, transcribing, then Learned: Higgsfield">
+  <br><sub>The pill above your taskbar while you talk.</sub>
+</p>
+
 <table>
   <tr>
-    <td><img src="docs/screenshots/history-dark.png" alt="History page"></td>
-    <td><img src="docs/screenshots/dictionary-light.png" alt="Dictionary page"></td>
+    <td width="50%"><img src="docs/screenshots/insights-dark.png" alt="Insights: time saved, a calendar of every day you dictated, where you talk and your speed"></td>
+    <td width="50%"><img src="docs/screenshots/history-fix-light.png" alt="History: click a word to fix how it is spelled"><br><br><img src="docs/screenshots/dictionary-light.png" alt="Dictionary with a learned word"></td>
   </tr>
   <tr>
     <td><img src="docs/screenshots/snippets-dark.png" alt="Snippets page"></td>
@@ -136,6 +143,7 @@ Hold the talk key, speak, and let go. The text appears where your cursor is.
 | Key | Action |
 |---|---|
 | <kbd>Left Ctrl</kbd> + <kbd>Win</kbd> | Hold to talk (default) |
+| Double-tap the talk key | Hands-free: keeps recording until you tap again |
 | <kbd>Right Ctrl</kbd> | Hold to talk (optional) |
 | <kbd>Caps Lock</kbd> | Hold to talk (optional; Caps Lock then no longer toggles capitals) |
 | <kbd>Esc</kbd> | Cancel the current dictation |
@@ -148,6 +156,8 @@ Everything happens on your PC. Sussurro only uses the network for two things:
 
 - **The speech model**, downloaded once from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) on first run.
 - **An update check**, every 30 minutes while Sussurro runs and when you open its window, against this repository's [GitHub Releases](https://github.com/DiogoSalvador09/sussurro/releases).
+
+To learn from your corrections, Sussurro reads back the text box it just typed into for a few seconds after a dictation (never password fields or apps running as administrator), keeps only the corrected words, and can be switched off in Settings.
 
 No audio, text, usage data or crash reports are ever sent. Your settings, history, dictionary, snippets and the model are stored in `%LOCALAPPDATA%\sussurro` and never leave your computer. History can be turned off in Settings.
 

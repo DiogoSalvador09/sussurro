@@ -6,11 +6,10 @@
 use crate::history::{Entry, TYPING_WPM};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub const DAY_MS: i64 = 86_400_000;
-/// Words per minute is measured over this many recent days.
-pub const WPM_WINDOW_DAYS: i64 = 30;
-/// The day grid shows this many weeks per page.
-pub const GRID_WEEKS: i64 = 4;
+/// "30 days" on the page: today and the 29 days before it.
+pub const RECENT_DAYS: i64 = 30;
+/// The calendar shows this many weeks per page.
+pub const GRID_WEEKS: i64 = 26;
 
 // ------------------------------------------------------------- calendar ----
 
@@ -43,24 +42,20 @@ pub fn weekday(day: i64) -> i64 {
     (day + 4).rem_euclid(7)
 }
 
+#[cfg(test)]
 fn days_in_month(y: i64, m: i64) -> i64 {
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     day_number(ny, nm, 1) - day_number(y, m, 1)
 }
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-/// "Tuesday 3 Mar 2026".
-pub fn day_title(day: i64) -> String {
+/// "Wed 9 Dec", with the year when it isn't this year's ("Wed 10 Dec 2025").
+pub fn day_title(day: i64, today: i64) -> String {
     let (y, m, d) = civil(day);
-    format!("{} {} {} {}", WEEKDAYS[weekday(day) as usize], d, MONTHS[(m - 1) as usize], y)
-}
-
-/// "Mar 2026" for the month a day falls in.
-pub fn month_title(day: i64) -> String {
-    let (y, m, _) = civil(day);
-    format!("{} {}", MONTHS[(m - 1) as usize], y)
+    let short = format!("{} {} {}", WEEKDAYS[weekday(day) as usize], d, MONTHS[(m - 1) as usize]);
+    if y == civil(today).0 { short } else { format!("{short} {y}") }
 }
 
 /// This month so far (1st .. today) and the same days of last month (1st .. the
@@ -70,7 +65,8 @@ pub fn month_windows(today: i64) -> ((i64, i64), (i64, i64)) {
     let this_start = day_number(y, m, 1);
     let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
     let last_start = day_number(py, pm, 1);
-    let last_end = last_start + d.min(days_in_month(py, pm)) - 1;
+    let next = day_number(y, m, 1);
+    let last_end = (last_start + d - 1).min(next - 1);
     ((this_start, today), (last_start, last_end))
 }
 
@@ -87,13 +83,30 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
+/// "4 h 34 min", "12 min", "2 h", or "under a minute".
+pub fn duration_text(minutes: f64) -> String {
+    let m = minutes.max(0.0).round() as u64;
+    if minutes < 1.0 || m == 0 {
+        return "under a minute".into();
+    }
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// How many times faster than typing: "4×", "2.5×".
+pub fn times_typing(wpm: u32) -> String {
+    let r = (wpm as f64 / TYPING_WPM * 10.0).round() / 10.0;
+    if r.fract() == 0.0 || r >= 10.0 { format!("{:.0}×", r.round()) } else { format!("{r:.1}×") }
+}
+
 // --------------------------------------------------------------- badges ----
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Badge {
     pub text: String,
-    /// Up (or level) vs down: the page may draw them differently.
-    pub up: bool,
 }
 
 /// This month against the same days of last month. None when last month had
@@ -104,12 +117,11 @@ pub fn badge(this: u64, last: u64) -> Option<Badge> {
         return None;
     }
     if this == last {
-        return Some(Badge { text: "Same as last month".into(), up: true });
+        return Some(Badge { text: "Same as last month".into() });
     }
     let r = this as f64 / last as f64;
     let text = if r < 1.0 {
-        let pct = ((1.0 - r) * 100.0).round().max(1.0);
-        return Some(Badge { text: format!("↓ {pct:.0}% this month"), up: false });
+        format!("↓ {:.0}% this month", ((1.0 - r) * 100.0).round().max(1.0))
     } else if r < 2.0 {
         format!("↑ {:.0}% this month", ((r - 1.0) * 100.0).round().clamp(1.0, 99.0))
     } else if r <= 20.0 {
@@ -117,7 +129,7 @@ pub fn badge(this: u64, last: u64) -> Option<Badge> {
     } else {
         "↑ 20×+ this month".to_string()
     };
-    Some(Badge { text, up: true })
+    Some(Badge { text })
 }
 
 // ----------------------------------------------------------- categories ----
@@ -134,8 +146,6 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [Category::Personal, Category::Work, Category::Email, Category::Ai, Category::Code, Category::Documents, Category::Other];
-
     pub fn label(self) -> &'static str {
         match self {
             Category::Personal => "Personal messages",
@@ -145,20 +155,6 @@ impl Category {
             Category::Code => "Code & terminal",
             Category::Documents => "Documents",
             Category::Other => "Other",
-        }
-    }
-
-    /// Where to try it, for a category you haven't dictated into yet.
-    #[allow(dead_code)]
-    pub fn try_in(self) -> &'static str {
-        match self {
-            Category::Personal => "WhatsApp, Telegram or Discord",
-            Category::Work => "Slack or Teams",
-            Category::Email => "Outlook or Thunderbird",
-            Category::Ai => "ChatGPT, Claude or Copilot",
-            Category::Code => "your editor or terminal",
-            Category::Documents => "Word, Notion or Obsidian",
-            Category::Other => "any app",
         }
     }
 }
@@ -234,78 +230,15 @@ impl Level {
 pub struct CategoryStat {
     pub cat: Category,
     pub words: u64,
-    /// Share of all words, 0..1.
+    /// Share of the range's words, 0..1.
     pub share: f32,
     pub dictations: u64,
     pub avg_words: u64,
     /// Typing at TYPING_WPM minus the time spent speaking.
     pub minutes_saved: f64,
+    /// This month against the same days of last month (whatever the range).
     pub badge: Option<Badge>,
     pub level: Level,
-}
-
-// ------------------------------------------------------------ milestones ----
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Glyph {
-    Paper,
-    Envelope,
-    Book,
-    Stack,
-}
-
-pub struct Milestone {
-    pub words: u64,
-    pub one: &'static str,
-    pub many: &'static str,
-    pub glyph: Glyph,
-}
-
-const fn ms(words: u64, one: &'static str, many: &'static str, glyph: Glyph) -> Milestone {
-    Milestone { words, one, many, glyph }
-}
-
-/// Rough lengths of familiar pieces of writing, shortest first.
-pub const MILESTONES: [Milestone; 20] = [
-    ms(20, "a text message", "text messages", Glyph::Paper),
-    ms(50, "a tweet", "tweets", Glyph::Paper),
-    ms(150, "an email", "emails", Glyph::Envelope),
-    ms(250, "a diary page", "diary pages", Glyph::Paper),
-    ms(400, "a cover letter", "cover letters", Glyph::Envelope),
-    ms(600, "a newspaper column", "newspaper columns", Glyph::Paper),
-    ms(800, "a blog post", "blog posts", Glyph::Paper),
-    ms(1_000, "a school essay", "school essays", Glyph::Paper),
-    ms(1_500, "a wedding speech", "wedding speeches", Glyph::Paper),
-    ms(2_500, "a magazine feature", "magazine features", Glyph::Paper),
-    ms(4_000, "a long-read article", "long-read articles", Glyph::Paper),
-    ms(5_000, "a research paper", "research papers", Glyph::Paper),
-    ms(7_500, "a short story", "short stories", Glyph::Book),
-    ms(10_000, "a dissertation", "dissertations", Glyph::Book),
-    ms(15_000, "a children's chapter book", "children's chapter books", Glyph::Book),
-    ms(20_000, "a stage play", "stage plays", Glyph::Book),
-    ms(30_000, "a novella", "novellas", Glyph::Book),
-    ms(50_000, "a short novel", "short novels", Glyph::Book),
-    ms(60_000, "a self-help book", "self-help books", Glyph::Book),
-    ms(80_000, "a novel", "novels", Glyph::Book),
-];
-
-/// Words in a book once you're past a novel.
-pub const BOOK_WORDS: u64 = 80_000;
-
-/// The picture and the sentence for a lifetime word count.
-pub fn milestone_line(total: u64) -> (Glyph, String) {
-    if total >= 2 * BOOK_WORDS {
-        return (Glyph::Stack, format!("You've written {} books.", thousands(total / BOOK_WORDS)));
-    }
-    let first = &MILESTONES[0];
-    if total < first.words {
-        let left = first.words - total;
-        return (Glyph::Paper, format!("{left} more {} to {}.", if left == 1 { "word" } else { "words" }, first.one));
-    }
-    let m = MILESTONES.iter().rev().find(|m| total >= m.words).unwrap_or(first);
-    let n = total / m.words;
-    let line = if n == 1 { format!("That's about {}.", m.one) } else { format!("That's about {} {}.", n, m.many) };
-    (m.glyph, line)
 }
 
 // ------------------------------------------------------------------ days ----
@@ -313,7 +246,6 @@ pub fn milestone_line(total: u64) -> (Glyph, String) {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DayStat {
     pub words: u64,
-    pub dictations: u64,
     /// Apps by words, most first.
     pub apps: Vec<(String, u64)>,
 }
@@ -324,7 +256,7 @@ impl DayStat {
     }
 }
 
-/// The day grid's five shades: 0, 1-249, 250-499, 500-749, 750+ words.
+/// The calendar's five shades: 0, 1-249, 250-499, 500-749, 750+ words.
 pub fn band(words: u64) -> u8 {
     match words {
         0 => 0,
@@ -340,23 +272,35 @@ pub fn week_start(day: i64) -> i64 {
     day - weekday(day)
 }
 
-/// The first day (a Sunday) of grid page `page`: 0 is the four weeks ending
-/// with this week, 1 the four before, and so on.
-pub fn grid_start(today: i64, page: u32) -> i64 {
-    week_start(today) - 7 * (GRID_WEEKS * (page as i64 + 1) - 1)
+/// The first day (a Sunday) of calendar page `page`, `weeks` columns wide: 0
+/// ends with this week, 1 is the `weeks` before, and so on.
+pub fn grid_start(today: i64, page: u32, weeks: i64) -> i64 {
+    week_start(today) - 7 * (weeks * (page as i64 + 1) - 1)
 }
 
-/// How far back the grid can page: until the page holding your first day.
-pub fn max_page(today: i64, first_day: Option<i64>) -> u32 {
+/// How far back the calendar can page: until the page holding your first day.
+pub fn max_page(today: i64, first_day: Option<i64>, weeks: i64) -> u32 {
     match first_day {
-        Some(f) if f < today => (((week_start(today) - week_start(f)) / 7) / GRID_WEEKS) as u32,
+        Some(f) if f < today => (((week_start(today) - week_start(f)) / 7) / weeks.max(1)) as u32,
         _ => 0,
     }
 }
 
-/// Current streak (consecutive active days ending at the last active day) and
-/// the longest ever. `days` is sorted and has no duplicates.
-pub fn streaks(days: &[i64]) -> (u32, u32) {
+/// Month names over a calendar of `weeks` columns starting on Sunday `start`:
+/// (column, name) at the column holding each month's 1st. The first column is
+/// named too when the next name is at least three columns away.
+pub fn month_labels(start: i64, weeks: i64) -> Vec<(i64, &'static str)> {
+    let name = |day: i64| MONTHS[(civil(day).1 - 1) as usize];
+    let mut v: Vec<(i64, &'static str)> = (0..weeks).filter(|c| civil(start + 7 * c + 6).2 <= 7).map(|c| (c, name(start + 7 * c + 6))).collect();
+    if v.first().is_none_or(|&(c, _)| c >= 3) {
+        v.insert(0, (0, name(start)));
+    }
+    v
+}
+
+/// Current streak (consecutive active days ending today or yesterday; 0 when
+/// it has lapsed) and the longest ever. `days` is sorted and has no duplicates.
+pub fn streaks(days: &[i64], today: i64) -> (u32, u32) {
     let (mut run, mut longest) = (0u32, 0u32);
     let mut prev: Option<i64> = None;
     for &d in days {
@@ -364,7 +308,8 @@ pub fn streaks(days: &[i64]) -> (u32, u32) {
         longest = longest.max(run);
         prev = Some(d);
     }
-    (run, longest)
+    let current = if prev.is_some_and(|p| p >= today - 1) { run } else { 0 };
+    (current, longest)
 }
 
 // ---------------------------------------------------------------- totals ----
@@ -383,22 +328,37 @@ impl Fixes {
     }
 }
 
+/// The numbers for one range (the last 30 days, or all time).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Figures {
+    pub words: u64,
+    pub dictations: u64,
+    /// Speaking speed over the timed dictations. None without any.
+    pub wpm: Option<u32>,
+    /// What typing the same words at TYPING_WPM would have taken.
+    pub typing_minutes: f64,
+    /// Typing minutes minus speaking minutes, never below zero.
+    pub minutes_saved: f64,
+    pub fixes: u64,
+    /// Used categories only, most words first.
+    pub categories: Vec<CategoryStat>,
+    pub apps: u64,
+}
+
+/// Typing `words` at TYPING_WPM minus `speak_ms` of talking, floored at zero.
+pub fn time_saved(words: u64, speak_ms: u64) -> f64 {
+    (words as f64 / TYPING_WPM - speak_ms as f64 / 60_000.0).max(0.0)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Insights {
-    /// Speaking speed over the last 30 days (or the 30 days up to your last
-    /// dictation when there's none lately). None before any timed dictation.
-    pub wpm: Option<u32>,
-    pub fixes: Fixes,
-    pub total_words: u64,
-    pub dictations: u64,
-    /// This month against the same days last month, all apps.
-    pub total_badge: Option<Badge>,
-    pub glyph: Option<Glyph>,
-    pub milestone: String,
-    /// All seven categories: used ones by words (most first), then unused ones.
-    pub categories: Vec<CategoryStat>,
-    pub apps_used: u64,
-    /// Current streak in days (ends at the last active day, not necessarily today).
+    /// The last RECENT_DAYS days (today included).
+    pub recent: Figures,
+    pub all: Figures,
+    /// Speaking speed per day over the last RECENT_DAYS days: (day, wpm), only
+    /// days with a timed dictation, oldest first.
+    pub speed: Vec<(i64, f32)>,
+    /// Current streak in days (ends today or yesterday).
     pub streak: u32,
     pub longest_streak: u32,
     /// Local day number -> what you dictated that day.
@@ -409,67 +369,47 @@ pub struct Insights {
 
 /// Everything on the Insights page. `day_of` turns a Unix-ms time into a local
 /// day number (`day_number` of the local date); `fixes_of` reads how many words
-/// Sussurro fixed in an entry (zero until the history records it).
+/// Sussurro fixed in an entry.
 pub fn compute(entries: &[Entry], now_ms: i64, day_of: impl Fn(i64) -> i64, fixes_of: impl Fn(&Entry) -> Fixes) -> Insights {
     let today = day_of(now_ms);
     let ((this_a, this_b), (last_a, last_b)) = month_windows(today);
+    let recent_from = today - (RECENT_DAYS - 1);
     let mut ins = Insights { today, ..Insights::default() };
 
-    struct Acc {
-        words: u64,
-        dictations: u64,
-        audio_ms: u64,
-        this_month: u64,
-        last_month: u64,
-    }
-    let mut cats: HashMap<Category, Acc> = HashMap::new();
+    // This month vs the same days last month, per category (shown in both ranges).
+    let mut months: HashMap<Category, (u64, u64)> = HashMap::new();
     let mut day_apps: HashMap<i64, HashMap<&str, u64>> = HashMap::new();
-    let mut apps: HashSet<&str> = HashSet::new();
-    let (mut this_total, mut last_total) = (0u64, 0u64);
+    let mut speed: BTreeMap<i64, (u64, u64)> = BTreeMap::new();
+    let mut recent: Vec<&Entry> = Vec::new();
 
     for e in entries {
         let w = e.words() as u64;
         let day = day_of(e.t);
-        ins.total_words += w;
-        ins.dictations += 1;
-        let f = fixes_of(e);
-        ins.fixes.dictionary += f.dictionary;
-        ins.fixes.corrected += f.corrected;
-        let in_this = (this_a..=this_b).contains(&day);
-        let in_last = (last_a..=last_b).contains(&day);
-        if in_this {
-            this_total += w;
+        let m = months.entry(classify(&e.app)).or_default();
+        if (this_a..=this_b).contains(&day) {
+            m.0 += w;
         }
-        if in_last {
-            last_total += w;
+        if (last_a..=last_b).contains(&day) {
+            m.1 += w;
         }
-        let a = cats.entry(classify(&e.app)).or_insert(Acc { words: 0, dictations: 0, audio_ms: 0, this_month: 0, last_month: 0 });
-        a.words += w;
-        a.dictations += 1;
-        a.audio_ms += e.audio_ms;
-        if in_this {
-            a.this_month += w;
-        }
-        if in_last {
-            a.last_month += w;
-        }
-        let ds = ins.days.entry(day).or_default();
-        ds.words += w;
-        ds.dictations += 1;
+        ins.days.entry(day).or_default().words += w;
         if !e.app.is_empty() {
-            apps.insert(&e.app);
             *day_apps.entry(day).or_default().entry(&e.app).or_default() += w;
+        }
+        if day >= recent_from {
+            recent.push(e);
+            if e.audio_ms > 0 && day <= today {
+                let s = speed.entry(day).or_default();
+                s.0 += w;
+                s.1 += e.audio_ms;
+            }
         }
     }
 
-    ins.wpm = wpm(entries, now_ms);
-    ins.total_badge = badge(this_total, last_total);
-    if ins.total_words > 0 {
-        let (g, line) = milestone_line(ins.total_words);
-        ins.glyph = Some(g);
-        ins.milestone = line;
-    }
-    ins.apps_used = apps.len() as u64;
+    let badges: HashMap<Category, Option<Badge>> = months.into_iter().map(|(c, (this, last))| (c, badge(this, last))).collect();
+    ins.all = figures(entries.iter(), &fixes_of, &badges);
+    ins.recent = figures(recent.into_iter(), &fixes_of, &badges);
+    ins.speed = speed.into_iter().map(|(d, (w, ms))| (d, (w as f64 / (ms as f64 / 60_000.0)) as f32)).collect();
 
     for (day, m) in day_apps {
         let mut v: Vec<(String, u64)> = m.into_iter().map(|(a, w)| (a.to_string(), w)).collect();
@@ -479,57 +419,68 @@ pub fn compute(entries: &[Entry], now_ms: i64, day_of: impl Fn(i64) -> i64, fixe
         }
     }
     let active: Vec<i64> = ins.days.keys().copied().collect();
-    (ins.streak, ins.longest_streak) = streaks(&active);
+    (ins.streak, ins.longest_streak) = streaks(&active, today);
     ins.first_day = active.first().copied();
-
-    let total = ins.total_words.max(1) as f32;
-    let mut stats: Vec<CategoryStat> = Category::ALL
-        .iter()
-        .map(|&cat| {
-            let a = cats.get(&cat);
-            let words = a.map_or(0, |a| a.words);
-            let dictations = a.map_or(0, |a| a.dictations);
-            let speak_min = a.map_or(0, |a| a.audio_ms) as f64 / 60_000.0;
-            CategoryStat {
-                cat,
-                words,
-                share: words as f32 / total,
-                dictations,
-                avg_words: if dictations > 0 { (words as f64 / dictations as f64).round() as u64 } else { 0 },
-                minutes_saved: (words as f64 / TYPING_WPM - speak_min).max(0.0),
-                badge: a.and_then(|a| badge(a.this_month, a.last_month)),
-                level: Level::of(words),
-            }
-        })
-        .collect();
-    // Most words first; unused ones keep their fixed order at the end.
-    stats.sort_by(|a, b| b.words.cmp(&a.words).then_with(|| a.cat.cmp(&b.cat)));
-    ins.categories = stats;
     ins
 }
 
-/// Words per minute over the 30 days up to now; if you dictated nothing timed
-/// in that time, the 30 days up to your last timed dictation (so the number
-/// stays put rather than vanishing).
-pub fn wpm(entries: &[Entry], now_ms: i64) -> Option<u32> {
-    let over = |end: i64| {
-        let start = end - WPM_WINDOW_DAYS * DAY_MS;
-        let (mut words, mut ms) = (0u64, 0u64);
-        for e in entries.iter().filter(|e| e.t > start && e.t <= end && e.audio_ms > 0) {
-            words += e.words() as u64;
-            ms += e.audio_ms;
+fn figures<'a>(entries: impl Iterator<Item = &'a Entry>, fixes_of: &impl Fn(&Entry) -> Fixes, badges: &HashMap<Category, Option<Badge>>) -> Figures {
+    #[derive(Default)]
+    struct Acc {
+        words: u64,
+        dictations: u64,
+        audio_ms: u64,
+    }
+    let mut f = Figures::default();
+    let mut cats: HashMap<Category, Acc> = HashMap::new();
+    let mut apps: HashSet<&str> = HashSet::new();
+    let (mut audio_ms, mut timed_words, mut timed_ms) = (0u64, 0u64, 0u64);
+    for e in entries {
+        let w = e.words() as u64;
+        f.words += w;
+        f.dictations += 1;
+        f.fixes += fixes_of(e).total();
+        audio_ms += e.audio_ms;
+        if e.audio_ms > 0 {
+            timed_words += w;
+            timed_ms += e.audio_ms;
         }
-        (ms > 0).then(|| (words as f64 / (ms as f64 / 60_000.0)).round() as u32)
-    };
-    over(now_ms).or_else(|| {
-        let last = entries.iter().filter(|e| e.audio_ms > 0 && e.t <= now_ms).map(|e| e.t).max()?;
-        over(last)
-    })
+        if !e.app.is_empty() {
+            apps.insert(&e.app);
+        }
+        let a = cats.entry(classify(&e.app)).or_default();
+        a.words += w;
+        a.dictations += 1;
+        a.audio_ms += e.audio_ms;
+    }
+    f.wpm = (timed_ms > 0).then(|| (timed_words as f64 / (timed_ms as f64 / 60_000.0)).round() as u32);
+    f.typing_minutes = f.words as f64 / TYPING_WPM;
+    f.minutes_saved = time_saved(f.words, audio_ms);
+    f.apps = apps.len() as u64;
+    let total = f.words.max(1) as f32;
+    f.categories = cats
+        .into_iter()
+        .filter(|(_, a)| a.words > 0)
+        .map(|(cat, a)| CategoryStat {
+            cat,
+            words: a.words,
+            share: a.words as f32 / total,
+            dictations: a.dictations,
+            avg_words: (a.words as f64 / a.dictations as f64).round() as u64,
+            minutes_saved: time_saved(a.words, a.audio_ms),
+            badge: badges.get(&cat).cloned().flatten(),
+            level: Level::of(a.words),
+        })
+        .collect();
+    f.categories.sort_by(|a, b| b.words.cmp(&a.words).then_with(|| a.cat.cmp(&b.cat)));
+    f
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY_MS: i64 = 86_400_000;
 
     fn e(t: i64, words: usize, app: &str, audio_ms: u64) -> Entry {
         Entry { t, text: vec!["w"; words].join(" "), lang: "en".into(), app: app.into(), audio_ms, lang_p: None, fixes: 0 }
@@ -557,7 +508,9 @@ mod tests {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(weekday(0), 4); // a Thursday
         assert_eq!(weekday(day_number(2026, 12, 16)), 3); // a Wednesday
-        assert_eq!(day_title(day_number(2026, 3, 3)), "Tuesday 3 Mar 2026");
+        let today = day_number(2026, 12, 16);
+        assert_eq!(day_title(day_number(2026, 12, 9), today), "Wed 9 Dec");
+        assert_eq!(day_title(day_number(2025, 12, 10), today), "Wed 10 Dec 2025");
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2026, 2), 28);
     }
@@ -588,9 +541,7 @@ mod tests {
         assert_eq!(badge(390, 100).unwrap().text, "↑ 3× this month");
         assert_eq!(badge(2000, 100).unwrap().text, "↑ 20× this month");
         assert_eq!(badge(2001, 100).unwrap().text, "↑ 20×+ this month");
-        let down = badge(60, 100).unwrap();
-        assert_eq!(down.text, "↓ 40% this month");
-        assert!(!down.up);
+        assert_eq!(badge(60, 100).unwrap().text, "↓ 40% this month");
         assert_eq!(badge(0, 100).unwrap().text, "↓ 100% this month");
         assert_eq!(badge(999, 1000).unwrap().text, "↓ 1% this month");
     }
@@ -632,104 +583,111 @@ mod tests {
     }
 
     #[test]
-    fn milestones() {
-        assert_eq!(milestone_line(5), (Glyph::Paper, "15 more words to a text message.".into()));
-        assert_eq!(milestone_line(19).1, "1 more word to a text message.");
-        assert_eq!(milestone_line(20).1, "That's about a text message.");
-        assert_eq!(milestone_line(149).1, "That's about 2 tweets.");
-        assert_eq!(milestone_line(150), (Glyph::Envelope, "That's about an email.".into()));
-        assert_eq!(milestone_line(9_999), (Glyph::Book, "That's about a short story.".into()));
-        assert_eq!(milestone_line(80_000).1, "That's about a novel.");
-        assert_eq!(milestone_line(159_999).1, "That's about a novel.");
-        assert_eq!(milestone_line(160_000), (Glyph::Stack, "You've written 2 books.".into()));
-        assert_eq!(milestone_line(1_000_000).1, "You've written 12 books.");
-        assert!(MILESTONES.windows(2).all(|w| w[0].words < w[1].words));
+    fn durations_and_ratios() {
+        assert_eq!(duration_text(0.0), "under a minute");
+        assert_eq!(duration_text(0.6), "under a minute");
+        assert_eq!(duration_text(1.0), "1 min");
+        assert_eq!(duration_text(59.4), "59 min");
+        assert_eq!(duration_text(59.6), "1 h");
+        assert_eq!(duration_text(274.0), "4 h 34 min");
+        assert_eq!(duration_text(367.0), "6 h 7 min");
+        assert_eq!(times_typing(158), "4×");
+        assert_eq!(times_typing(100), "2.5×");
+        assert_eq!(times_typing(40), "1×");
+        assert_eq!(times_typing(30), "0.8×");
+        assert_eq!(times_typing(410), "10×");
+    }
+
+    #[test]
+    fn time_saved_floors_at_zero() {
+        // 400 words = 10 min typing; 4 min talking saves 6.
+        assert!((time_saved(400, 240_000) - 6.0).abs() < 1e-9);
+        // Talking longer than typing would take saves nothing, not a negative.
+        assert_eq!(time_saved(10, 600_000), 0.0);
+        assert_eq!(time_saved(0, 0), 0.0);
+        let ins = compute(&[e(at(2026, 12, 16), 10, "x", 600_000)], at(2026, 12, 16), utc_day, no_fixes);
+        assert_eq!(ins.all.minutes_saved, 0.0);
+        assert!((ins.all.typing_minutes - 0.25).abs() < 1e-9);
     }
 
     #[test]
     fn streaks_across_gaps() {
-        assert_eq!(streaks(&[]), (0, 0));
-        assert_eq!(streaks(&[5]), (1, 1));
-        assert_eq!(streaks(&[1, 2, 3, 7, 8]), (2, 3));
-        assert_eq!(streaks(&[1, 3, 5]), (1, 1));
-        assert_eq!(streaks(&[1, 2, 4, 5, 6, 7]), (4, 4));
+        assert_eq!(streaks(&[], 10), (0, 0));
+        assert_eq!(streaks(&[5], 5), (1, 1));
+        assert_eq!(streaks(&[1, 2, 3, 7, 8], 8), (2, 3));
+        assert_eq!(streaks(&[1, 2, 3, 7, 8], 9), (2, 3)); // yesterday still counts
+        assert_eq!(streaks(&[1, 2, 3, 7, 8], 10), (0, 3)); // lapsed
+        assert_eq!(streaks(&[1, 3, 5], 5), (1, 1));
+        assert_eq!(streaks(&[1, 2, 4, 5, 6, 7], 7), (4, 4));
     }
 
     #[test]
-    fn streak_ends_at_last_active_day_not_today() {
-        let now = at(2026, 12, 16);
-        let all = vec![e(at(2026, 12, 10), 5, "Discord", 1000), e(at(2026, 12, 11), 5, "Discord", 1000), e(at(2026, 12, 12), 5, "Discord", 1000)];
-        let ins = compute(&all, now, utc_day, no_fixes);
-        assert_eq!(ins.streak, 3);
-        assert_eq!(ins.longest_streak, 3);
-    }
-
-    #[test]
-    fn grid_paging() {
+    fn calendar_pages_and_months() {
         let today = day_number(2026, 12, 16); // Wednesday
         assert_eq!(week_start(today), day_number(2026, 12, 13));
-        assert_eq!(grid_start(today, 0), day_number(2026, 11, 22));
-        assert_eq!(grid_start(today, 1), day_number(2026, 10, 25));
-        assert_eq!(max_page(today, None), 0);
-        assert_eq!(max_page(today, Some(today)), 0);
-        assert_eq!(max_page(today, Some(day_number(2026, 11, 22))), 0);
-        assert_eq!(max_page(today, Some(day_number(2026, 11, 21))), 1);
-        assert_eq!(max_page(today, Some(day_number(2026, 10, 25))), 1);
-        assert_eq!(max_page(today, Some(day_number(2026, 10, 24))), 2);
+        let start = grid_start(today, 0, GRID_WEEKS);
+        assert_eq!(start, day_number(2026, 6, 21));
+        assert_eq!(grid_start(today, 1, GRID_WEEKS), start - 7 * GRID_WEEKS);
+        assert_eq!(max_page(today, None, GRID_WEEKS), 0);
+        assert_eq!(max_page(today, Some(today), GRID_WEEKS), 0);
+        assert_eq!(max_page(today, Some(start), GRID_WEEKS), 0);
+        assert_eq!(max_page(today, Some(start - 1), GRID_WEEKS), 1);
+        // Each name sits on the column holding the 1st: 1 Aug 2026 is a
+        // Saturday (column 5), 1 Nov a Sunday (column 19). Column 0 (21-27 Jun)
+        // goes unnamed: July starts in the very next column.
+        assert_eq!(month_labels(start, GRID_WEEKS), vec![(1, "Jul"), (5, "Aug"), (10, "Sep"), (14, "Oct"), (19, "Nov"), (23, "Dec")]);
+        // A first column far enough from the next month gets its own name.
+        assert_eq!(month_labels(day_number(2026, 6, 7), 8), vec![(0, "Jun"), (3, "Jul"), (7, "Aug")]);
         assert_eq!([band(0), band(1), band(249), band(250), band(499), band(500), band(749), band(750), band(9000)], [0, 1, 1, 2, 2, 3, 3, 4, 4]);
     }
 
     #[test]
     fn empty_history() {
         let ins = compute(&[], at(2026, 12, 16), utc_day, no_fixes);
-        assert_eq!(ins.total_words, 0);
-        assert_eq!(ins.wpm, None);
-        assert_eq!(ins.total_badge, None);
-        assert_eq!(ins.glyph, None);
-        assert_eq!((ins.streak, ins.longest_streak, ins.apps_used), (0, 0, 0));
-        assert_eq!(ins.categories.len(), 7);
-        assert!(ins.categories.iter().all(|c| c.words == 0 && c.share == 0.0 && c.badge.is_none()));
-        assert_eq!(ins.categories[0].cat, Category::Personal);
+        assert_eq!(ins.all, Figures::default());
+        assert_eq!(ins.recent, Figures::default());
+        assert!(ins.speed.is_empty());
+        assert_eq!((ins.streak, ins.longest_streak), (0, 0));
         assert_eq!(ins.first_day, None);
-        assert_eq!(ins.fixes.total(), 0);
     }
 
     #[test]
-    fn full_picture() {
+    fn recent_vs_all_time() {
         let now = at(2026, 12, 16);
         let all = vec![
             // Last month, inside the comparable window (1-16 Nov) and outside it.
             e(at(2026, 11, 3), 100, "WindowsTerminal", 60_000),
-            e(at(2026, 11, 25), 500, "WindowsTerminal", 60_000),
+            // 17 Nov is day 30 back: the first day of "30 days".
+            e(at(2026, 11, 16), 40, "Slack", 0),
+            e(at(2026, 11, 17), 500, "WindowsTerminal", 60_000),
             // This month.
             e(at(2026, 12, 14), 150, "WindowsTerminal", 60_000),
             e(at(2026, 12, 15), 30, "Discord", 15_000),
             e(at(2026, 12, 16), 20, "Brave", 0),
         ];
         let ins = compute(&all, now, utc_day, |e| Fixes { dictionary: (e.app == "Discord") as u64 * 2, corrected: 1 });
-        assert_eq!(ins.total_words, 800);
-        assert_eq!(ins.dictations, 5);
-        assert_eq!(ins.apps_used, 3);
-        assert_eq!(ins.fixes, Fixes { dictionary: 2, corrected: 5 });
-        // 200 words this month vs 100 in 1-16 Nov.
-        assert_eq!(ins.total_badge.as_ref().unwrap().text, "↑ 2× this month");
-        // WPM: only timed entries in the last 30 days (25 Nov .. 16 Dec): 680 words / 2.25 min.
-        assert_eq!(ins.wpm, Some(302));
-        assert_eq!(ins.milestone, "That's about a blog post.");
-        let c = &ins.categories;
-        assert_eq!(c[0].cat, Category::Code);
-        assert_eq!(c[0].words, 750);
-        assert!((c[0].share - 0.9375).abs() < 1e-6);
-        assert_eq!(c[0].dictations, 3);
-        assert_eq!(c[0].avg_words, 250);
-        assert!((c[0].minutes_saved - (750.0 / 40.0 - 3.0)).abs() < 1e-9);
-        assert_eq!(c[0].badge.as_ref().unwrap().text, "↑ 50% this month");
-        assert_eq!(c[0].level, Level::Light);
-        assert_eq!(c[1].cat, Category::Personal);
-        assert_eq!(c[1].badge, None); // nothing last month
-        assert_eq!(c[2].cat, Category::Other);
-        assert_eq!(c[3].words, 0);
-        // Days: streak 14-15-16, longest 3; top app per day.
+        let a = &ins.all;
+        assert_eq!((a.words, a.dictations, a.apps, a.fixes), (840, 6, 4, 8));
+        // Timed only: 780 words / 3.25 min.
+        assert_eq!(a.wpm, Some(240));
+        assert!((a.typing_minutes - 21.0).abs() < 1e-9);
+        assert!((a.minutes_saved - (21.0 - 3.25)).abs() < 1e-9);
+        let r = &ins.recent;
+        assert_eq!((r.words, r.dictations, r.apps, r.fixes), (700, 4, 3, 6));
+        assert_eq!(r.wpm, Some(302)); // 680 / 2.25
+        // Categories: used ones only, most first; the month badge is shared.
+        assert_eq!(a.categories.iter().map(|c| c.cat).collect::<Vec<_>>(), [Category::Code, Category::Work, Category::Personal, Category::Other]);
+        assert_eq!(r.categories.iter().map(|c| c.cat).collect::<Vec<_>>(), [Category::Code, Category::Personal, Category::Other]);
+        let code = &a.categories[0];
+        assert_eq!((code.words, code.dictations, code.avg_words), (750, 3, 250));
+        assert!((code.share - 750.0 / 840.0).abs() < 1e-6);
+        assert!((code.minutes_saved - (750.0 / 40.0 - 3.0)).abs() < 1e-9);
+        // 150 this month vs 100 in 1-16 Nov (17 Nov is outside the window).
+        assert_eq!(code.badge.as_ref().unwrap().text, "↑ 50% this month");
+        assert_eq!(r.categories[0].badge, code.badge);
+        assert!((r.categories[0].share - 650.0 / 700.0).abs() < 1e-6);
+        assert_eq!(a.categories[2].badge, None); // nothing last month
+        // Days: streak 14-15-16; top app per day.
         assert_eq!((ins.streak, ins.longest_streak), (3, 3));
         let d = &ins.days[&day_number(2026, 12, 15)];
         assert_eq!((d.words, d.top_app()), (30, Some("Discord")));
@@ -737,14 +695,18 @@ mod tests {
     }
 
     #[test]
-    fn wpm_keeps_the_last_value_when_idle() {
+    fn speed_series_skips_untimed_and_old_days() {
         let now = at(2026, 12, 16);
-        // Nothing in the last 30 days: use the 30 days before the last dictation.
-        let all = vec![e(at(2026, 6, 1), 120, "x", 60_000), e(at(2026, 6, 20), 60, "x", 60_000), e(at(2026, 1, 1), 999, "x", 1_000)];
-        assert_eq!(wpm(&all, now), Some(90));
-        // Untimed entries don't count.
-        assert_eq!(wpm(&[e(now, 50, "x", 0)], now), None);
-        assert_eq!(wpm(&[], now), None);
+        let all = vec![
+            e(at(2026, 11, 10), 100, "x", 60_000), // older than 30 days
+            e(at(2026, 12, 1), 60, "x", 30_000),
+            e(at(2026, 12, 1), 60, "x", 30_000),
+            e(at(2026, 12, 5), 50, "x", 0), // untimed: no point
+            e(at(2026, 12, 9), 150, "x", 60_000),
+        ];
+        let ins = compute(&all, now, utc_day, no_fixes);
+        assert_eq!(ins.speed, vec![(day_number(2026, 12, 1), 120.0), (day_number(2026, 12, 9), 150.0)]);
+        assert_eq!(ins.recent.wpm, Some(135)); // 270 words / 2 min
     }
 
     #[test]

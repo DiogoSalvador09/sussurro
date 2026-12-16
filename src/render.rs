@@ -368,3 +368,36 @@ pub fn save_png(c: &Canvas, path: &std::path::Path) -> Result<(), String> {
     wr.write_image_data(&c.to_rgba_straight()).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+/// `--pill-frames`: the pill going through Listening, Hands-free, Transcribing and a
+/// "Learned" notice, at 25 frames a second, drawn off screen into numbered PNGs.
+pub fn pill_frames(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let states = [
+        (PillState::Listening, 2.4f32),
+        (PillState::HandsFree, 2.0),
+        (PillState::Transcribing, 1.0),
+        (PillState::Notice("Learned: Higgsfield".into()), 1.8),
+    ];
+    const SHAPE: [f32; BARS] = [0.55, 0.85, 1.0, 0.8, 0.6];
+    let mut bars = [0.0f32; BARS];
+    let mut n = 0;
+    for (state, secs) in states.iter() {
+        let frames = (secs * 25.0) as usize;
+        for f in 0..frames {
+            let t = f as f32 / 25.0;
+            let live = matches!(state, PillState::Listening | PillState::HandsFree);
+            let lvl = if live { (0.5 + 0.45 * (t * 5.3).sin() * (t * 1.7 + n as f32 * 0.01).cos()).clamp(0.0, 1.0) } else { 0.0 };
+            for i in 0..BARS {
+                let wob = 0.72 + 0.28 * (t * (7.0 + i as f32 * 1.7) + i as f32 * 1.3).sin();
+                let target = lvl * SHAPE[i] * wob;
+                let k = if target > bars[i] { 0.45 } else { 0.18 };
+                bars[i] += (target - bars[i]) * k;
+            }
+            let c = draw_pill(&PillFrame { state, scale: 2.0, t, bars: &bars });
+            save_png(&c, &dir.join(format!("frame_{n:04}.png")))?;
+            n += 1;
+        }
+    }
+    Ok(())
+}

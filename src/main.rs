@@ -15,6 +15,7 @@ mod app;
 mod audio;
 mod bench;
 mod config;
+mod fix;
 mod learn;
 mod history;
 mod hotkey;
@@ -87,6 +88,14 @@ fn main() {
         }
         Some("--screenshot") => match args.get(1) {
             Some(p) => match app::screenshot(std::path::Path::new(p)) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            },
+            None => 2,
+        },
+        // Hidden: the pill's states as numbered PNG frames, drawn off screen (README demo).
+        Some("--pill-frames") => match args.get(1) {
+            Some(dir) => match render::pill_frames(std::path::Path::new(dir)) {
                 Ok(()) => 0,
                 Err(_) => 1,
             },

@@ -133,6 +133,8 @@ pub struct Settings {
     pub learn_words: bool,
     /// Double-tap the talk key to keep recording without holding it.
     pub hands_free: bool,
+    /// The History tip "click any word to fix how it's spelled" was dismissed.
+    pub tip_fix_seen: bool,
 }
 
 impl Default for Settings {
@@ -147,6 +149,7 @@ impl Default for Settings {
             welcomed: false,
             learn_words: true,
             hands_free: true,
+            tip_fix_seen: false,
         }
     }
 }
@@ -162,39 +165,49 @@ pub fn settings_modified() -> Option<std::time::SystemTime> {
 
 impl Settings {
     pub fn load() -> Settings {
+        Settings::parse(&std::fs::read_to_string(settings_path()).unwrap_or_default())
+    }
+
+    /// Reads settings.ini's text; unknown or missing lines keep their defaults.
+    fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        if let Ok(text) = std::fs::read_to_string(settings_path()) {
-            for line in text.lines() {
-                let Some((k, v)) = line.split_once('=') else { continue };
-                match (k.trim(), v.trim()) {
-                    ("language", "auto") => s.language = Language::Auto,
-                    ("language", "en") => s.language = Language::English,
-                    ("language", "pt") => s.language = Language::Portuguese,
-                    ("insert", "paste") => s.insert = InsertMode::Paste,
-                    ("insert", "type") => s.insert = InsertMode::Type,
-                    ("talk_key", "ctrl_win") => s.talk_key = TalkKey::CtrlWin,
-                    ("talk_key", "right_ctrl") => s.talk_key = TalkKey::RightCtrl,
-                    ("talk_key", "caps_lock") => s.talk_key = TalkKey::CapsLock,
-                    ("mic", "") => s.mic = None,
-                    ("mic", name) => s.mic = Some(name.to_string()),
-                    ("engine", "auto") => s.engine = EnginePref::Auto,
-                    ("engine", "cpu") => s.engine = EnginePref::CpuOnly,
-                    ("history", "on") => s.keep_history = true,
-                    ("history", "off") => s.keep_history = false,
-                    ("welcomed", "yes") => s.welcomed = true,
-                    ("welcomed", "no") => s.welcomed = false,
-                    ("learn", "on") => s.learn_words = true,
-                    ("learn", "off") => s.learn_words = false,
-                    ("hands_free", "yes") => s.hands_free = true,
-                    ("hands_free", "no") => s.hands_free = false,
-                    _ => {}
-                }
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match (k.trim(), v.trim()) {
+                ("language", "auto") => s.language = Language::Auto,
+                ("language", "en") => s.language = Language::English,
+                ("language", "pt") => s.language = Language::Portuguese,
+                ("insert", "paste") => s.insert = InsertMode::Paste,
+                ("insert", "type") => s.insert = InsertMode::Type,
+                ("talk_key", "ctrl_win") => s.talk_key = TalkKey::CtrlWin,
+                ("talk_key", "right_ctrl") => s.talk_key = TalkKey::RightCtrl,
+                ("talk_key", "caps_lock") => s.talk_key = TalkKey::CapsLock,
+                ("mic", "") => s.mic = None,
+                ("mic", name) => s.mic = Some(name.to_string()),
+                ("engine", "auto") => s.engine = EnginePref::Auto,
+                ("engine", "cpu") => s.engine = EnginePref::CpuOnly,
+                ("history", "on") => s.keep_history = true,
+                ("history", "off") => s.keep_history = false,
+                ("welcomed", "yes") => s.welcomed = true,
+                ("welcomed", "no") => s.welcomed = false,
+                ("learn", "on") => s.learn_words = true,
+                ("learn", "off") => s.learn_words = false,
+                ("hands_free", "yes") => s.hands_free = true,
+                ("hands_free", "no") => s.hands_free = false,
+                ("tip_fix", "seen") => s.tip_fix_seen = true,
+                ("tip_fix", "new") => s.tip_fix_seen = false,
+                _ => {}
             }
         }
         s
     }
 
     pub fn save(&self) {
+        let _ = std::fs::create_dir_all(data_dir());
+        let _ = std::fs::write(settings_path(), self.to_ini());
+    }
+
+    fn to_ini(&self) -> String {
         let lang = match self.language {
             Language::Auto => "auto",
             Language::English => "en",
@@ -218,11 +231,8 @@ impl Settings {
         let welcomed = if self.welcomed { "yes" } else { "no" };
         let learn = if self.learn_words { "on" } else { "off" };
         let hands_free = if self.hands_free { "yes" } else { "no" };
-        let _ = std::fs::create_dir_all(data_dir());
-        let _ = std::fs::write(
-            settings_path(),
-            format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\n"),
-        );
+        let tip_fix = if self.tip_fix_seen { "seen" } else { "new" };
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\n")
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -256,6 +266,9 @@ impl Settings {
         }
         if mine.hands_free != base.hands_free {
             out.hands_free = mine.hands_free;
+        }
+        if mine.tip_fix_seen != base.tip_fix_seen {
+            out.tip_fix_seen = mine.tip_fix_seen;
         }
         out
     }
@@ -388,6 +401,23 @@ mod tests {
         let out = Settings::merged(&base, &mine, disk);
         assert!(!out.learn_words);
         assert!(!out.keep_history);
+    }
+
+    #[test]
+    fn fix_tip_round_trip_and_merge() {
+        // Files from before 1.2.1 have no tip_fix line: the tip shows.
+        assert!(!Settings::parse("language=en\nhands_free=no\n").tip_fix_seen);
+        let mut seen = Settings::default();
+        seen.tip_fix_seen = true;
+        assert_eq!(Settings::parse(&seen.to_ini()), seen);
+        assert_eq!(Settings::parse(&Settings::default().to_ini()), Settings::default());
+        // Dismissing the tip here keeps a change the tray made meanwhile.
+        let base = Settings::default();
+        let mut disk = base.clone();
+        disk.hands_free = false;
+        let out = Settings::merged(&base, &seen, disk);
+        assert!(out.tip_fix_seen);
+        assert!(!out.hands_free);
     }
 
     #[test]
