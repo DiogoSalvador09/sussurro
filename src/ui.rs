@@ -3220,6 +3220,11 @@ impl eframe::App for Hub {
         // Back in the window: the startup switch may have been changed in Task Manager.
         if focused && !self.focused {
             self.autostart = config::autostart_enabled();
+            // Brought back to the front (the window process stays alive when hidden):
+            // look for a new version too, at most every 5 minutes.
+            if self.shot.is_none() {
+                std::thread::spawn(|| update::check_if_older_than(5 * 60));
+            }
         }
         self.focused = focused;
         self.maximized = maximized;
