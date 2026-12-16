@@ -2598,6 +2598,14 @@ impl Hub {
                 self.settings.stream = stream;
             });
 
+            group(ui, &p, t("Experimental"), |ui| {
+                let mut beam = self.settings.beam;
+                setting_row(ui, &p, true, t("More accurate"), t("Weighs five possible sentences instead of one and keeps the best. Can help with names, noise and mumbling. Each dictation takes a bit longer."), |ui| {
+                    changed |= switch(ui, &p, &mut beam);
+                });
+                self.settings.beam = beam;
+            });
+
             let mut look = false;
             group(ui, &p, t("Window"), |ui| {
                 let mut theme = self.settings.theme;

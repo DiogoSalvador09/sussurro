@@ -107,9 +107,9 @@ fn post(main: usize, events: &Sender<Event>, e: Event) {
     unsafe { PostMessageW(main as HWND, WM_WORKER, 0, 0) };
 }
 
-/// How often the engine looks for an update (update::check_if_due itself only
-/// asks GitHub at most every 30 minutes; this keeps a PC left on checking).
-const UPDATE_LOOP: Duration = Duration::from_secs(15 * 60);
+/// How often the engine looks for an update (update::check_if_due asks GitHub
+/// at most every 5 minutes, and an unchanged answer costs nothing).
+const UPDATE_LOOP: Duration = Duration::from_secs(5 * 60);
 
 /// Starts the background update checker once per engine, after the model is ready.
 fn spawn_update_checker(main: usize, events: Sender<Event>) {
@@ -1120,6 +1120,7 @@ impl App {
         }
         hotkey::set_mode(Mode::from_setting(new.talk_key));
         hotkey::set_hands_free(new.hands_free);
+        crate::stt::BEAM.store(new.beam, std::sync::atomic::Ordering::Relaxed);
         self.settings = new;
         self.update_tray(None);
     }
@@ -1469,6 +1470,7 @@ pub fn run() -> i32 {
     let mic_err_tx = Arc::new(Mutex::new(ev_tx.clone()));
     let main_usize = main as usize;
     let settings = Settings::load();
+    crate::stt::BEAM.store(settings.beam, std::sync::atomic::Ordering::Relaxed);
     let talk = Mode::from_setting(settings.talk_key);
     let events_tx = ev_tx.clone();
     let worker = spawn_worker(main, ev_tx, settings.engine);

@@ -160,7 +160,7 @@ Choose the talk key, microphone, language and the rest in **Settings**. Click th
 Everything happens on your PC. Sussurro only uses the network for two things:
 
 - **The speech model**, downloaded once from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) on first run.
-- **An update check**, every 30 minutes while Sussurro runs and when you open its window, against this repository's [GitHub Releases](https://github.com/DiogoSalvador09/sussurro/releases).
+- **An update check**, every 5 minutes while Sussurro runs (an unchanged answer is a tiny "not modified" reply) and when you open its window, against this repository's [GitHub Releases](https://github.com/DiogoSalvador09/sussurro/releases).
 
 To learn from your corrections, Sussurro reads back the text box it just typed into for a few seconds after a dictation (never password fields or apps running as administrator), keeps only the corrected words, and can be switched off in Settings.
 

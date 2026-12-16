@@ -1,6 +1,6 @@
 //! Update check and self-update from GitHub Releases.
 //!
-//! The engine calls [`check_if_due`] in the background (at most every 30 minutes); it
+//! The engine calls [`check_if_due`] in the background (at most every 5 minutes); it
 //! asks GitHub for the latest release and remembers the answer in
 //! `%LOCALAPPDATA%\sussurro\update.json`. The window reads that file through
 //! [`available`] and, when you say yes, calls [`apply`], which downloads the new
@@ -30,9 +30,10 @@ pub const OLD_EXE: &str = "sussurro.old.exe";
 /// Download in progress, next to the installed exe.
 const PART_EXE: &str = "sussurro.new.exe.part";
 
-/// Automatic checks happen at most this often.
-/// How often the engine asks GitHub (GitHub allows 60 unauthenticated requests an hour).
-const CHECK_EVERY_SECS: u64 = 30 * 60;
+/// Automatic checks happen at most this often. Each one sends the ETag of the
+/// last answer, so "nothing new" comes back as 304, which GitHub doesn't count
+/// against its 60-an-hour limit for unauthenticated requests.
+const CHECK_EVERY_SECS: u64 = 5 * 60;
 const USER_AGENT: &str = "sussurro-updater";
 
 /// "Later" hides the banner for this long.
@@ -78,6 +79,8 @@ struct State {
     notified: String,
     /// Short reason the last check failed (offline, rate limit, ...). Empty on success.
     last_error: String,
+    /// GitHub's ETag for the last full answer: sent back so an unchanged release costs nothing.
+    etag: String,
 }
 
 fn state_path() -> PathBuf {
@@ -222,9 +225,10 @@ pub fn remind_later(version: &str) {
     save(&s);
 }
 
-/// Blocking. Asks GitHub at most once every 30 minutes; every failure is silent.
+/// Blocking. Asks GitHub at most once every 5 minutes; every failure is silent.
 pub fn check_if_due() {
-    check_if_older_than(CHECK_EVERY_SECS);
+    // A little early, so a loop that wakes every CHECK_EVERY_SECS never skips a turn.
+    check_if_older_than(CHECK_EVERY_SECS - 30);
 }
 
 /// Blocking. Asks GitHub unless the last check is younger than `secs`
@@ -253,7 +257,9 @@ pub fn check_detailed() -> (Result<Option<Available>, String>, String) {
 
 /// Asks GitHub and records the answer. `by_hand` clears "Skip" and "Later".
 fn check(by_hand: bool) -> (Result<Option<Available>, String>, String) {
-    let fetched = fetch_latest();
+    // A check by hand always gets the full answer; automatic ones may get "not modified".
+    let etag = if by_hand { String::new() } else { load().etag };
+    let fetched = fetch_latest(&etag);
     // Read the file again after the network call: the window may have saved a
     // "Later" or "Skip" while GitHub was answering, and that must not be lost.
     let mut s = load();
@@ -262,7 +268,20 @@ fn check(by_hand: bool) -> (Result<Option<Available>, String>, String) {
         clear_choices(&mut s);
     }
     match fetched {
-        Ok(Some(r)) => {
+        Ok(Fetched::NotModified) if !s.version.is_empty() => {
+            s.last_error.clear();
+            save(&s);
+            let detail = format!("latest release on GitHub: {} (unchanged; this is {})", s.version, current());
+            (Ok(available_from(&s, current(), now_secs())), detail)
+        }
+        Ok(Fetched::NotModified) => {
+            // Nothing stored to fall back on: forget the tag so the next check gets the full answer.
+            s.etag.clear();
+            save(&s);
+            (Ok(None), "GitHub said unchanged, nothing stored yet".into())
+        }
+        Ok(Fetched::Release(r, etag)) => {
+            s.etag = etag;
             s.version = strip_v(&r.tag);
             s.notes = r.notes;
             s.page_url = r.page_url;
@@ -273,8 +292,9 @@ fn check(by_hand: bool) -> (Result<Option<Available>, String>, String) {
             let detail = format!("latest release on GitHub: {} (this is {})", s.version, current());
             (Ok(available_from(&s, current(), now_secs())), detail)
         }
-        Ok(None) => {
+        Ok(Fetched::NoRelease) => {
             // 404: the repository has no published release yet.
+            s.etag.clear();
             s.version.clear();
             s.notes.clear();
             s.page_url.clear();
@@ -354,20 +374,34 @@ fn agent(global_timeout: Option<Duration>) -> ureq::Agent {
         .into()
 }
 
-/// Ok(None) when the repo has no release (404).
-fn fetch_latest() -> Result<Option<Release>, String> {
+enum Fetched {
+    /// The latest release, and the ETag GitHub sent with it.
+    Release(Release, String),
+    /// 304: same as the answer with the ETag we sent.
+    NotModified,
+    /// 404: the repo has no release.
+    NoRelease,
+}
+
+/// `etag`: from the last full answer, or "" to always get the full answer.
+fn fetch_latest(etag: &str) -> Result<Fetched, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = agent(Some(Duration::from_secs(10)))
+    let mut req = agent(Some(Duration::from_secs(10)))
         .get(&url)
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .call();
-    match resp {
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if !etag.is_empty() {
+        req = req.header("If-None-Match", etag);
+    }
+    match req.call() {
+        Ok(r) if r.status().as_u16() == 304 => Ok(Fetched::NotModified),
         Ok(mut r) => {
+            let tag = r.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
             let body = r.body_mut().read_to_string().map_err(|e| format!("couldn't read GitHub's answer: {e}"))?;
-            parse_release(&body).map(Some)
+            parse_release(&body).map(|rel| Fetched::Release(rel, tag))
         }
-        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(ureq::Error::StatusCode(304)) => Ok(Fetched::NotModified),
+        Err(ureq::Error::StatusCode(404)) => Ok(Fetched::NoRelease),
         Err(ureq::Error::StatusCode(403)) | Err(ureq::Error::StatusCode(429)) => {
             Err("GitHub rate limit reached, try again later".into())
         }

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-16
+
+### Added
+
+- Experimental: More accurate (Settings › Experimental). Whisper weighs five possible sentences instead of one and keeps the best (beam search). It can help with names, noise and mumbling; each dictation takes a bit longer. Off by default.
+
+### Changed
+
+- New versions show up within about 5 minutes instead of up to 30. The check is a tiny "not modified" reply from GitHub when nothing changed, so it costs almost nothing.
+
 ## [1.4.0] - 2026-12-16
 
 ### Added
@@ -160,7 +170,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.0...v1.3.1
