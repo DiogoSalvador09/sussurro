@@ -132,6 +132,8 @@ const START_SOUND_DELAY_MS: u32 = 120;
 
 /// Holds shorter than this are treated as an accidental tap.
 pub const MIN_HOLD_MS: u64 = 300;
+/// A recording cut short after this long is kept in history (shorter ones are stray taps).
+pub const SAVE_ON_CANCEL_MS: u64 = 1000;
 /// The clipboard is put back no sooner than this after Ctrl+V...
 pub const RESTORE_MIN_MS: u64 = 600;
 /// ...and once the target app has answered twice in a row (it is pumping
@@ -804,13 +806,27 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         // Click: start talking hands-free, or stop if it's already listening.
         // Hold the mouse on the logo to talk, let go to write (like the talk key).
         WM_LBUTTONDOWN => {
+            PILL_HELD.with(|h| h.set(true));
             unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd) };
             pill_app(&mut |app| app.on_pill_press(true));
             0
         }
         WM_LBUTTONUP => {
+            PILL_HELD.with(|h| h.set(false));
             unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
             pill_app(&mut |app| app.on_pill_press(false));
+            0
+        }
+        // Something took the mouse while it was held on the pill (a popup):
+        // the mouse-up will never come, so end the recording into history.
+        WM_CAPTURECHANGED => {
+            if PILL_HELD.with(|h| h.replace(false)) {
+                pill_app(&mut |app| {
+                    if app.flow.recording {
+                        app.cut_recording();
+                    }
+                });
+            }
             0
         }
         // Right-click: the menu, with Hide for 1 hour and Turn off the pill.
@@ -917,6 +933,9 @@ impl Flow {
 struct Take {
     app: String,
     spoke_ms: u64,
+    /// Cut short (a popup, a stray key, the screen locking): written to
+    /// history only, never pasted (the box you were in may not be in front).
+    save_only: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1185,6 +1204,16 @@ impl App {
         }
     }
 
+    /// The recording was cut short (a stray key, a popup taking the mouse, the
+    /// screen locking): a real one is still written, to history only.
+    fn cut_recording(&mut self) {
+        if self.flow.recording && self.rec_started.elapsed() >= Duration::from_millis(SAVE_ON_CANCEL_MS) {
+            self.finish_recording(true);
+        } else {
+            self.drop_recording();
+        }
+    }
+
     /// Ends the recording and throws it away.
     fn drop_recording(&mut self) {
         if self.flow.stop(false) {
@@ -1321,36 +1350,42 @@ impl App {
                     self.drop_recording();
                     return;
                 }
-                unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
-                self.flow.stop(true);
-                crate::duck::end();
-                unsafe { KillTimer(self.main, TIMER_START_SOUND) };
-                // The stop tick follows a start tick (the sound thread lets the mic close first).
-                if std::mem::take(&mut self.ticked) {
-                    crate::sounds::play(crate::sounds::Sound::Stop);
-                }
-                self.takes.push_back(Take {
-                    app: std::mem::take(&mut self.target_app),
-                    spoke_ms: self.rec_started.elapsed().as_millis() as u64,
-                });
-                let lang = self.settings.language;
-                let app = self.takes.back().map(|t| t.app.clone()).unwrap_or_default();
-                let worker = self.worker.clone();
-                let rx = self.recorder.stop();
-                // Hand the recording straight to the engine without blocking the UI thread.
-                std::thread::spawn(move || {
-                    // On Auto, the language you just used in this app settles close calls.
-                    let hint = if lang == Language::Auto { history::recent_lang(&app, 15 * 60 * 1000) } else { None };
-                    if let Ok(rec) = rx.recv() {
-                        let _ = worker.send(WorkerMsg::Audio { rec, lang, hint });
-                    }
-                });
-                self.settle_pill();
-                self.update_tray(None);
+                self.finish_recording(false);
             }
-            Action::Cancel => self.drop_recording(),
+            Action::Cancel => self.cut_recording(),
             Action::None => {}
         }
+    }
+
+    /// Ends the recording and hands it to the engine. `save_only`: history, no paste.
+    fn finish_recording(&mut self, save_only: bool) {
+        unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
+        self.flow.stop(true);
+        crate::duck::end();
+        unsafe { KillTimer(self.main, TIMER_START_SOUND) };
+        // The stop tick follows a start tick (the sound thread lets the mic close first).
+        if std::mem::take(&mut self.ticked) {
+            crate::sounds::play(crate::sounds::Sound::Stop);
+        }
+        self.takes.push_back(Take {
+            app: std::mem::take(&mut self.target_app),
+            spoke_ms: self.rec_started.elapsed().as_millis() as u64,
+            save_only,
+        });
+        let lang = self.settings.language;
+        let app = self.takes.back().map(|t| t.app.clone()).unwrap_or_default();
+        let worker = self.worker.clone();
+        let rx = self.recorder.stop();
+        // Hand the recording straight to the engine without blocking the UI thread.
+        std::thread::spawn(move || {
+            // On Auto, the language you just used in this app settles close calls.
+            let hint = if lang == Language::Auto { history::recent_lang(&app, 15 * 60 * 1000) } else { None };
+            if let Ok(rec) = rx.recv() {
+                let _ = worker.send(WorkerMsg::Audio { rec, lang, hint });
+            }
+        });
+        self.settle_pill();
+        self.update_tray(None);
     }
 
     fn on_event(&mut self, e: Event) {
@@ -1407,7 +1442,11 @@ impl App {
             }
             Event::Text { text, lang, pt_share, fixes } => {
                 self.flow.answered();
-                let take = self.takes.pop_front().unwrap_or(Take { app: String::new(), spoke_ms: 0 });
+                let take = self.takes.pop_front().unwrap_or(Take { app: String::new(), spoke_ms: 0, save_only: false });
+                if take.save_only {
+                    self.save_cut(text, lang, pt_share, take, fixes);
+                    return;
+                }
                 if text.is_empty() {
                     self.notice_unless_recording("Nothing heard");
                     self.update_tray(None);
@@ -1449,6 +1488,29 @@ impl App {
                 self.update_tray(None);
             }
         }
+    }
+
+    /// A recording that was cut short: into history (when kept), never pasted.
+    fn save_cut(&mut self, text: String, lang: String, pt_share: Option<f32>, take: Take, fixes: u32) {
+        let kept = text.trim().to_string();
+        if kept.is_empty() {
+            self.update_tray(None);
+            return;
+        }
+        self.last_text = Some(kept.clone());
+        if self.settings.keep_history {
+            history::append(&history::Entry {
+                t: history::now_ms(),
+                text: kept,
+                lang,
+                app: take.app,
+                audio_ms: take.spoke_ms,
+                lang_p: pt_share,
+                fixes,
+            });
+            self.notice_unless_recording("Saved to history");
+        }
+        self.update_tray(None);
     }
 
     fn try_paste(&mut self) {
@@ -1592,7 +1654,7 @@ impl App {
     fn on_session_change(&mut self) {
         hotkey::unlock();
         hotkey::reset();
-        self.drop_recording();
+        self.cut_recording();
     }
 }
 
@@ -1625,6 +1687,8 @@ fn short(s: &str) -> String {
 }
 
 thread_local! {
+    /// The left button went down on the pill and hasn't come up yet.
+    static PILL_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FIRST_RUN: RefCell<bool> = const { RefCell::new(false) };
 }
 

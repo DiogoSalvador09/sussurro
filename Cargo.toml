@@ -1,6 +1,6 @@
 [package]
 name = "sussurro"
-version = "1.6.7"
+version = "1.6.8"
 edition = "2024"
 description = "Private, fully local push-to-talk dictation for Windows"
 

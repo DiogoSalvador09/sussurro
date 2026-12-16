@@ -5,6 +5,11 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.8] - 2026-12-16
+
+### Fixed
+- A dictation cut short (a key pressed by accident, a popup taking the mouse while you hold the logo, the screen locking) is no longer lost: if you talked for a second or more, it is written and saved to history ("Saved to history"), without pasting.
+
 ## [1.6.7] - 2026-12-16
 
 ### Fixed
