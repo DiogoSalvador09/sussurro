@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.4] - 2026-12-16
+
+### Changed
+
+- With two or more screens, the always-on logo moves to the screen you're using the moment you switch, instead of up to a second later. It also hides at once when a full-screen game or video comes to the front.
+
 ## [1.6.3] - 2026-12-16
 
 ### Fixed
@@ -261,7 +267,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.3...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.4...HEAD
+[1.6.4]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.3...v1.6.4
 [1.6.3]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.2...v1.6.3
 [1.6.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.6.0...v1.6.1

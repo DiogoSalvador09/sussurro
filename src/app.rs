@@ -26,6 +26,45 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_HOTKEY_ACTION: u32 = WM_APP + 2;
 const WM_WORKER: u32 = WM_APP + 3;
 
+/// The always-on logo follows the window you're using to its screen at once:
+/// Windows tells us when another window comes to the front or finishes moving,
+/// instead of us checking once a second.
+mod follow_focus {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
+
+    pub const MOVED: u32 = WM_APP + 42;
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
+    const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+    static TARGET: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, _: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+        // Only whole windows (OBJID_WINDOW = 0), not their parts.
+        if id_object == 0 {
+            let t = TARGET.load(Ordering::Acquire);
+            if t != 0 {
+                unsafe { PostMessageW(t as HWND, MOVED, 0, 0) };
+            }
+        }
+    }
+
+    /// Starts watching (once); later calls only update which window is told.
+    pub fn watch(pill: HWND) {
+        if TARGET.swap(pill as usize, Ordering::AcqRel) != 0 {
+            return;
+        }
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        unsafe {
+            SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(on_event), 0, 0, flags);
+            SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, std::ptr::null_mut(), Some(on_event), 0, 0, flags);
+            SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, std::ptr::null_mut(), Some(on_event), 0, 0, flags);
+        }
+    }
+}
+
 /// Pill animation paced by the screen: one frame per refresh (60, 144, 240 Hz...),
 /// and only while something moves. A thread waits for each composition
 /// (DwmFlush) and asks the pill window for a frame; it never queues more than one.
@@ -502,6 +541,7 @@ impl Pill {
         unsafe {
             if on {
                 SetTimer(self.hwnd, TIMER_IDLE, 1000, None);
+                follow_focus::watch(self.hwnd);
             } else {
                 KillTimer(self.hwnd, TIMER_IDLE);
             }
@@ -779,6 +819,11 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if let Some(main) = main {
                 show_menu_from(main, true);
             }
+            0
+        }
+        follow_focus::MOVED => {
+            // Another window came to the front (maybe on another screen): move now.
+            pill_app(&mut |app| app.pill.idle_tick());
             0
         }
         WM_TIMER if wp == TIMER_IDLE => {
