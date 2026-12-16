@@ -150,8 +150,6 @@ pub struct Settings {
     pub theme: Theme,
     /// The window's language.
     pub ui_lang: UiLang,
-    /// Experimental: beam search (5 candidate sentences) instead of greedy decoding.
-    pub beam: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +188,6 @@ impl Default for Settings {
             smart_text: true,
             theme: Theme::System,
             ui_lang: UiLang::System,
-            beam: false,
         }
     }
 }
@@ -253,8 +250,6 @@ impl Settings {
                 ("ui_lang", "system") => s.ui_lang = UiLang::System,
                 ("ui_lang", "en") => s.ui_lang = UiLang::English,
                 ("ui_lang", "pt") => s.ui_lang = UiLang::Portuguese,
-                ("beam", "on") => s.beam = true,
-                ("beam", "off") => s.beam = false,
                 _ => {}
             }
         }
@@ -305,7 +300,7 @@ impl Settings {
             UiLang::English => "en",
             UiLang::Portuguese => "pt",
         };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\nbeam={beam}\npill_idle={pill_idle}\n", beam = if self.beam { "on" } else { "off" }, pill_idle = if self.pill_idle { "on" } else { "off" })
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\n", pill_idle = if self.pill_idle { "on" } else { "off" })
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -363,9 +358,6 @@ impl Settings {
         }
         if mine.ui_lang != base.ui_lang {
             out.ui_lang = mine.ui_lang;
-        }
-        if mine.beam != base.beam {
-            out.beam = mine.beam;
         }
         out
     }

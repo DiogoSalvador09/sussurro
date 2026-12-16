@@ -1574,7 +1574,6 @@ impl App {
         }
         hotkey::set_mode(Mode::from_setting(new.talk_key));
         hotkey::set_hands_free(new.hands_free);
-        crate::stt::BEAM.store(new.beam, std::sync::atomic::Ordering::Relaxed);
         self.pill.set_idle(new.pill_idle);
         self.settings = new;
         self.update_tray(None);
@@ -1939,7 +1938,6 @@ pub fn run() -> i32 {
     let mic_err_tx = Arc::new(Mutex::new(ev_tx.clone()));
     let main_usize = main as usize;
     let settings = Settings::load();
-    crate::stt::BEAM.store(settings.beam, std::sync::atomic::Ordering::Relaxed);
     let talk = Mode::from_setting(settings.talk_key);
     let events_tx = ev_tx.clone();
     let worker = spawn_worker(main, ev_tx, settings.engine);

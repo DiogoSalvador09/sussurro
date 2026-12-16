@@ -86,10 +86,6 @@ pub fn apply_hint(share: f32, hint: Option<&str>) -> f32 {
     s * w / (s * w + (1.0 - s))
 }
 
-/// Experimental "More accurate": beam search with 5 candidates instead of greedy.
-/// Set from settings by the engine (and `bench --beam`).
-pub static BEAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub fn threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
 }
@@ -229,12 +225,8 @@ impl Engine {
     /// One pass of Whisper in `language`: (raw text, mean token probability, no-speech).
     /// `before`: the text just before this audio, or "" for a whole dictation.
     fn decode(&self, pcm: &[f32], language: &'static str, terms: &str, before: &str) -> Result<(String, f32, f32), String> {
-        let strategy = if BEAM.load(std::sync::atomic::Ordering::Relaxed) {
-            SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 }
-        } else {
-            SamplingStrategy::Greedy { best_of: 1 }
-        };
-        let mut params = FullParams::new(strategy);
+        // Beam search: weighs five candidate sentences and keeps the best.
+        let mut params = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
         params.set_n_threads(threads() as i32);
         params.set_language(Some(language));
         params.set_translate(false);

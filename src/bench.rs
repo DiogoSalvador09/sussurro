@@ -47,7 +47,6 @@ pub fn run(args: &[String]) -> i32 {
             "--cpu-only" => cpu_only = true,
             "--stream" => stream = true,
             "--tick" => tick = true,
-            "--beam" => crate::stt::BEAM.store(true, std::sync::atomic::Ordering::Relaxed),
             a => wav = Some(std::path::PathBuf::from(a)),
         }
         i += 1;

@@ -343,8 +343,6 @@ const PT: &[(&str, &str)] = &[
     ("Graphics card", "Placa gráfica"),
     ("Processor only", "Só processador"),
     ("Write while I talk", "Escrever enquanto falo"),
-    ("Experimental", "Experimental"),
-    ("More accurate", "Mais preciso"),
     ("Weighs five possible sentences instead of one and keeps the best. Can help with names, noise and mumbling. Each dictation takes a bit longer.", "Compara cinco frases possíveis em vez de uma e fica com a melhor. Pode ajudar com nomes, ruído e fala pouco clara. Cada ditado demora um pouco mais."),
     ("Long dictations are written in pieces while you talk, so they're ready the moment you let go.", "Os ditados longos são escritos aos bocados enquanto fala e ficam prontos assim que solta a tecla."),
     ("Window", "Janela"),
