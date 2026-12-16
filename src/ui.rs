@@ -3,9 +3,11 @@
 //! whether it's open or not. Both share the files in %LOCALAPPDATA%\sussurro.
 
 use crate::audio::BackgroundMeter;
-use crate::config::{self, EnginePref, InsertMode, Language, Settings, TalkKey};
+use crate::config::{self, EnginePref, InsertMode, Language, Settings, TalkKey, Theme, UiLang};
 use crate::fix;
 use crate::history::{self, Entry, Stats};
+use crate::i18n::{self, t};
+use crate::tf;
 use crate::update::{self, Available};
 use crate::words::{Snippet, Word, Words};
 use eframe::egui::{
@@ -69,12 +71,22 @@ const DARK: Palette = Palette {
     live: Color32::from_rgb(0xE5, 0x48, 0x4D),
 };
 
-fn windows_uses_light_theme() -> bool {
+/// Dark or light for the theme setting: SUSSURRO_THEME=dark|light (screenshots)
+/// wins, then the setting, then Windows' own app theme.
+fn wants_dark(theme: Theme) -> bool {
     match std::env::var("SUSSURRO_THEME").as_deref() {
-        Ok("dark") => return false,
-        Ok("light") => return true,
+        Ok("dark") => return true,
+        Ok("light") => return false,
         _ => {}
     }
+    match theme {
+        Theme::Dark => true,
+        Theme::Light => false,
+        Theme::System => !windows_uses_light_theme(),
+    }
+}
+
+fn windows_uses_light_theme() -> bool {
     use windows_sys::Win32::System::Registry::*;
     let key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize".encode_utf16().chain(Some(0)).collect();
     let val: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain(Some(0)).collect();
@@ -221,9 +233,6 @@ fn local_midnight(ms: i64) -> i64 {
     }
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-
 fn clock(ms: i64) -> String {
     let l = local(ms);
     format!("{:02}:{:02}", l.hour, l.minute)
@@ -246,42 +255,36 @@ fn local_day(ms: i64) -> i64 {
     day_number(l.year as i64, l.month as i64, l.day as i64)
 }
 
-/// "Today", "Yesterday" or "Monday 3 Mar", from local calendar dates (so a
+/// "Today", "Yesterday" or "Monday 3 Mar" ("Segunda-feira, 3 de março"), from local calendar dates (so a
 /// 23 or 25 hour day around a clock change doesn't shift the labels).
 fn day_label(ms: i64, today: i64) -> String {
     let l = local(ms);
     match today - day_number(l.year as i64, l.month as i64, l.day as i64) {
-        ..=0 => "Today".into(),
-        1 => "Yesterday".into(),
-        _ => format!("{} {} {}", DAYS[l.weekday as usize % 7], l.day, MONTHS[(l.month as usize).saturating_sub(1) % 12]),
+        ..=0 => t("Today").into(),
+        1 => t("Yesterday").into(),
+        _ => i18n::date_long(l.weekday as usize, l.day as u32, l.month as usize),
     }
 }
 
 fn thousands(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    i18n::thousands(n as u64)
 }
 
 fn minutes_text(m: f64) -> String {
     if m < 1.0 {
-        "under a minute".into()
+        t("under a minute").into()
+    } else if m < 1.5 {
+        t("1 minute").into()
     } else if m < 90.0 {
-        format!("{:.0} minutes", m)
+        tf!("{n} minutes", n = format!("{m:.0}"))
     } else {
-        format!("{:.1} hours", m / 60.0)
+        tf!("{n} hours", n = i18n::decimal(m / 60.0, 1))
     }
 }
 
 // ------------------------------------------------------------------- app ----
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Home,
     Insights,
@@ -293,20 +296,78 @@ enum Page {
 
 impl Page {
     const ALL: [Page; 6] = [Page::Home, Page::Insights, Page::History, Page::Dictionary, Page::Snippets, Page::Settings];
+    /// The page's name in the sidebar, in the window's language.
     fn label(self) -> &'static str {
         match self {
-            Page::Home => "Home",
-            Page::Insights => "Insights",
-            Page::History => "History",
-            Page::Dictionary => "Dictionary",
-            Page::Snippets => "Snippets",
-            Page::Settings => "Settings",
+            Page::Home => t("Home"),
+            Page::Insights => t("Insights"),
+            Page::History => t("History"),
+            Page::Dictionary => t("Dictionary"),
+            Page::Snippets => t("Snippets"),
+            Page::Settings => t("Settings"),
         }
+    }
+
+    /// A name that never changes (ids, screenshot file names).
+    fn key(self) -> &'static str {
+        match self {
+            Page::Home => "home",
+            Page::Insights => "insights",
+            Page::History => "history",
+            Page::Dictionary => "dictionary",
+            Page::Snippets => "snippets",
+            Page::Settings => "settings",
+        }
+    }
+
+    /// The page above (-1) or below (+1) in the sidebar, if there is one.
+    fn step(self, dir: i32) -> Option<Page> {
+        let i = Page::ALL.iter().position(|p| *p == self)? as i32 + dir;
+        (0..Page::ALL.len() as i32).contains(&i).then(|| Page::ALL[i as usize])
+    }
+}
+
+/// The pages visited, for Back and Forward (Ctrl+[ and Ctrl+]).
+#[derive(Default)]
+struct PageHistory {
+    back: Vec<Page>,
+    forward: Vec<Page>,
+}
+
+impl PageHistory {
+    const MAX: usize = 32;
+
+    /// Going from `from` to `to` by any way but Back/Forward: forward is forgotten.
+    fn visit(&mut self, from: Page, to: Page) {
+        if from == to {
+            return;
+        }
+        self.back.push(from);
+        if self.back.len() > Self::MAX {
+            self.back.remove(0);
+        }
+        self.forward.clear();
+    }
+
+    fn back(&mut self, current: Page) -> Option<Page> {
+        let p = self.back.pop()?;
+        self.forward.push(current);
+        Some(p)
+    }
+
+    fn forward(&mut self, current: Page) -> Option<Page> {
+        let p = self.forward.pop()?;
+        self.back.push(current);
+        Some(p)
     }
 }
 
 struct Hub {
     page: Page,
+    /// Back and Forward through the pages visited.
+    nav: PageHistory,
+    /// The window language in use (a change redraws the cached text).
+    lang: i18n::Lang,
     /// When the page last changed (it fades and slides in from then).
     page_at: Instant,
     p: Palette,
@@ -536,16 +597,20 @@ const WAVE_REST: [f32; 22] = [14.0, 30.0, 52.0, 38.0, 22.0, 60.0, 44.0, 28.0, 18
 impl Hub {
     fn new(cc: &eframe::CreationContext<'_>, want_mica: bool) -> Hub {
         install_fonts(&cc.egui_ctx);
-        let dark = !windows_uses_light_theme();
+        let settings = Settings::load();
+        let lang = i18n::resolve(settings.ui_lang);
+        i18n::set(lang);
+        let dark = wants_dark(settings.theme);
         let p = if dark { DARK } else { LIGHT };
         style(&cc.egui_ctx, &p, dark);
-        let settings = Settings::load();
         let hwnd = chrome::own_window();
         // Mica needs the DirectComposition surface, which only DX12 gives (see `run`).
         let dx12 = cc.wgpu_render_state.as_ref().is_some_and(|r| r.adapter.get_info().backend == eframe::wgpu::Backend::Dx12);
         let mica = chrome::style_window(hwnd, dark, want_mica && dx12);
         let mut h = Hub {
             page: Page::Home,
+            nav: PageHistory::default(),
+            lang,
             page_at: Instant::now() - Duration::from_secs(1),
             p,
             dark,
@@ -641,7 +706,7 @@ impl Hub {
         self.status = lines.next().unwrap_or("").to_string();
         self.phase = lines.next().unwrap_or("idle").to_string();
         if !self.engine_running {
-            self.status = "Not running".into();
+            self.status = NOT_RUNNING.into();
             self.phase = "idle".into();
         }
         // Settings changed elsewhere (the tray menu): pick them up, but not while
@@ -667,17 +732,38 @@ impl Hub {
             let week_start = local_midnight(self.today - 6 * 86_400_000 + 12 * 3_600_000);
             self.stats = history::stats(&self.history, self.today, week_start);
         }
-        if self.insights_key != (self.history_version, self.today) {
-            self.insights_key = (self.history_version, self.today);
-            self.insights = crate::insights::compute(&self.history, now, local_day, |e| crate::insights::Fixes { dictionary: e.fixes as u64, corrected: 0 });
-        }
-        // Follow Windows if light/dark changes while open.
-        let dark = !windows_uses_light_theme();
+        self.poll_insights();
+        self.apply_look(ctx);
+    }
+
+    /// Theme and language from the settings (System: follow Windows, also when
+    /// it changes while the window is open). Applies at once.
+    fn apply_look(&mut self, ctx: &egui::Context) {
+        let dark = wants_dark(self.settings.theme);
         if dark != self.dark {
             self.dark = dark;
             self.p = if dark { DARK } else { LIGHT };
             style(ctx, &self.p, dark);
             chrome::set_dark(self.hwnd, dark);
+            ctx.request_repaint();
+        }
+        let lang = i18n::resolve(self.settings.ui_lang);
+        if lang != self.lang {
+            self.lang = lang;
+            i18n::set(lang);
+            // Cached text: day headings in History, comparisons in Insights.
+            self.list.key = None;
+            self.insights_key = (u64::MAX, 0);
+            self.poll_insights();
+            ctx.request_repaint();
+        }
+    }
+
+    fn poll_insights(&mut self) {
+        if self.insights_key != (self.history_version, self.today) {
+            self.insights_key = (self.history_version, self.today);
+            let now = history::now_ms();
+            self.insights = crate::insights::compute(&self.history, now, local_day, |e| crate::insights::Fixes { dictionary: e.fixes as u64, corrected: 0 });
         }
     }
 
@@ -729,7 +815,7 @@ impl Hub {
                 .filter(|w| new.contains(&w.phrase))
                 .map(|w| if w.replacement.is_empty() { w.phrase.as_str() } else { w.replacement.as_str() })
                 .collect();
-            let text = format!("Learned: {}", shown.join(", "));
+            let text = tf!("Learned: {words}", words = shown.join(", "));
             self.notice = Some(Notice { text, at: Instant::now(), error: false, undo: new, fix: None });
         }
         self.words = fresh;
@@ -742,14 +828,14 @@ impl Hub {
         w.save();
         self.words_seen = Words::modified();
         self.words = w;
-        self.flash(if phrases.len() == 1 { "Word removed" } else { "Words removed" });
+        self.flash(if phrases.len() == 1 { t("Word removed") } else { t("Words removed") });
     }
 
     /// Saves what changed here on top of what's on disk now (the tray may have
     /// changed another setting since this window read the file).
     fn save_settings(&mut self) {
         self.save_settings_quietly();
-        self.flash("Saved");
+        self.flash(t("Saved"));
     }
 
     fn save_settings_quietly(&mut self) {
@@ -761,8 +847,14 @@ impl Hub {
         config::notify_engine();
     }
 
-    /// Opens a page: its content fades and slides in.
+    /// Opens a page: its content fades and slides in. Remembered for Back.
     fn go(&mut self, page: Page) {
+        self.nav.visit(self.page, page);
+        self.show(page);
+    }
+
+    /// Opens a page without touching Back/Forward.
+    fn show(&mut self, page: Page) {
         self.whats_new = false;
         if page != self.page {
             self.page = page;
@@ -772,11 +864,11 @@ impl Hub {
     }
 
     /// The talk key as the keys to draw: "Left Ctrl" and "Win", or one key.
-    fn talk_keys(&self) -> &'static [&'static str] {
+    fn talk_keys(&self) -> Vec<&'static str> {
         match self.settings.talk_key {
-            TalkKey::CtrlWin => &["Left Ctrl", "Win"],
-            TalkKey::RightCtrl => &["Right Ctrl"],
-            TalkKey::CapsLock => &["Caps Lock"],
+            TalkKey::CtrlWin => vec![t("Left Ctrl"), "Win"],
+            TalkKey::RightCtrl => vec![t("Right Ctrl")],
+            TalkKey::CapsLock => vec!["Caps Lock"],
         }
     }
 
@@ -790,7 +882,7 @@ impl Hub {
     }
 
     fn talk_hint(&self) -> String {
-        format!("Hold {} anywhere, talk, and let go.", self.settings.talk_key.label())
+        tf!("Hold {keys} anywhere, talk, and let go.", keys = self.talk_keys().join(" + "))
     }
 }
 
@@ -834,9 +926,9 @@ impl Hub {
         let job = self.job.clone();
         std::thread::spawn(move || {
             let r = match update::check_now() {
-                Ok(Some(a)) => Ok(format!("Sussurro {} is available", a.version)),
-                Ok(None) => Ok("You have the latest version".into()),
-                Err(e) => Err(format!("Couldn't check: {e}")),
+                Ok(Some(a)) => Ok(tf!("Sussurro {v} is available", v = a.version)),
+                Ok(None) => Ok(t("You have the latest version").into()),
+                Err(e) => Err(tf!("Couldn't check: {e}", e = e)),
             };
             let mut j = job.lock().unwrap();
             j.running = None;
@@ -897,25 +989,25 @@ impl Hub {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 // Room for the buttons on the right, measured, so they never overlap the text.
-                let (b1, b2) = if error.is_some() { ("Try again", "Release notes") } else { ("Update now", "Later") };
+                let (b1, b2) = if error.is_some() { (t("Try again"), t("Release notes")) } else { (t("Update now"), t("Later")) };
                 let measure = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_string(), f, p.bg).size().x;
                 let buttons = measure(b1, semi(13.5)) + 28.0 + measure(b2, body(13.0)) + 14.0 + ui.spacing().item_spacing.x;
                 let reserve = if running == Some("updating") { 160.0 } else { buttons } + 24.0;
                 ui.vertical(|ui| {
                     ui.set_width((ui.available_width() - reserve).max(160.0));
-                    let title = if error.is_some() { format!("Sussurro {} didn't install", a.version) } else { format!("Sussurro {} is ready to install", a.version) };
+                    let title = if error.is_some() { tf!("Sussurro {v} didn't install", v = a.version) } else { tf!("Sussurro {v} is ready to install", v = a.version) };
                     ui.label(RichText::new(title).font(semi(14.5)).color(p.bg));
                     if running == Some("updating") {
-                        let line = format!("Downloading the new version… {:.0}%", progress * 100.0);
+                        let line = tf!("Downloading the new version… {pct}%", pct = format!("{:.0}", progress * 100.0));
                         ui.add(egui::Label::new(RichText::new(line).font(body(13.0)).color(soft)).truncate());
                     } else if let Some(e) = &error {
                         // The reason stays readable in full: it's what you'd search for or report.
                         ui.add(egui::Label::new(RichText::new(e).font(body(13.0)).color(soft)).wrap());
                     } else {
-                        let line = if notes.is_empty() { format!("You have {}. It takes a few seconds and keeps your settings.", update::current()) } else { notes.clone() };
+                        let line = if notes.is_empty() { tf!("You have {v}. It takes a few seconds and keeps your settings.", v = update::current()) } else { notes.clone() };
                         ui.add(egui::Label::new(RichText::new(line).font(body(13.0)).color(soft)).truncate());
                     }
-                    if running.is_none() && error.is_none() && link(ui, "Skip this version", soft, 12.0).clicked() {
+                    if running.is_none() && error.is_none() && link(ui, t("Skip this version"), soft, 12.0).clicked() {
                         update::skip(&a.version);
                         self.update = None;
                     }
@@ -933,22 +1025,22 @@ impl Hub {
                     }
                     // Another job (a check) is running: no buttons until it's done.
                     Some(_) => {
-                        ui.label(RichText::new("Checking…").font(body(13.0)).color(soft));
+                        ui.label(RichText::new(t("Checking…")).font(body(13.0)).color(soft));
                     }
                     None if error.is_some() => {
-                        if solid(ui, "Try again", p.bg, p.ink) {
+                        if solid(ui, t("Try again"), p.bg, p.ink) {
                             self.start_update();
                         }
-                        if text_button(ui, &inv, "Release notes", soft) {
+                        if text_button(ui, &inv, t("Release notes"), soft) {
                             let url = if a.page_url.is_empty() { format!("https://github.com/{}/releases", update::REPO) } else { a.page_url.clone() };
                             let _ = std::process::Command::new("explorer").arg(url).spawn();
                         }
                     }
                     None => {
-                        if solid(ui, "Update now", p.bg, p.ink) {
+                        if solid(ui, t("Update now"), p.bg, p.ink) {
                             self.start_update();
                         }
-                        if text_button(ui, &inv, "Later", soft) {
+                        if text_button(ui, &inv, t("Later"), soft) {
                             update::remind_later(&a.version);
                             self.update = None;
                         }
@@ -1021,10 +1113,10 @@ fn learned_tag(ui: &mut egui::Ui, p: &Palette) {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new("Learned").font(body(11.5)).color(p.muted));
+            ui.label(RichText::new(t("Learned")).font(body(11.5)).color(p.muted));
         })
         .response
-        .on_hover_text("Added by Sussurro after you corrected it");
+        .on_hover_text(t("Added by Sussurro after you corrected it"));
 }
 
 /// Where each word of `spans` sits in a laid-out text (offset by `origin`): one
@@ -1073,8 +1165,8 @@ fn line_boxes(boxes: &[Vec<egui::Rect>], a: usize, b: usize) -> Vec<egui::Rect> 
 /// same mistake, then "Fix all" and Undo.
 fn fix_notice(added: Option<&str>, rec: FixUndo) -> Notice {
     let text = match added {
-        Some(w) => format!("Added {w} to your Dictionary"),
-        None => "Fixed".to_string(),
+        Some(w) => tf!("Added {word} to your Dictionary", word = w),
+        None => t("Fixed").to_string(),
     };
     Notice { text, at: Instant::now(), error: false, undo: Vec::new(), fix: Some(Box::new(rec)) }
 }
@@ -1177,10 +1269,10 @@ fn caption_buttons(ui: &mut egui::Ui, p: &Palette, right_top: egui::Pos2, maximi
             }
         }
         let tip = match which {
-            Caption::Minimize => "Minimise",
-            Caption::Maximize if maximized => "Restore",
-            Caption::Maximize => "Maximise",
-            Caption::Close => "Close",
+            Caption::Minimize => i18n::t("Minimise"),
+            Caption::Maximize if maximized => i18n::t("Restore"),
+            Caption::Maximize => i18n::t("Maximise"),
+            Caption::Close => i18n::t("Close"),
         };
         if resp.on_hover_text(tip).clicked() {
             clicked = Some(which);
@@ -1244,9 +1336,12 @@ fn empty_state(ui: &mut egui::Ui, p: &Palette, draw: impl FnOnce(&egui::Painter,
 
 /// The engine wrote something other than its known states: that's its error message
 /// (it writes "ready on…", "downloading…", "loading…" or the reason it stopped).
+/// What `status` holds when the engine isn't running.
+const NOT_RUNNING: &str = "Not running";
+
 fn engine_failed(status: &str) -> bool {
     !status.is_empty()
-        && status != "Not running"
+        && status != NOT_RUNNING
         && !["ready on", "downloading", "loading"].iter().any(|k| status.starts_with(k))
 }
 
@@ -1533,7 +1628,7 @@ impl Hub {
             return;
         }
         card(ui, &p, Margin { left: 24, right: 18, top: 18, bottom: 18 }, |ui| {
-            ui.label(RichText::new("Sussurro can't dictate right now").font(semi(15.0)).color(p.ink));
+            ui.label(RichText::new(t("Sussurro can't dictate right now")).font(semi(15.0)).color(p.ink));
             ui.add_space(2.0);
             ui.add(egui::Label::new(RichText::new(sentence(&self.status)).font(body(13.5)).color(p.muted)).wrap());
         });
@@ -1542,7 +1637,7 @@ impl Hub {
 
     fn home(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
-        page_title(ui, &p, "Home", "");
+        page_title(ui, &p, t("Home"), "");
         self.engine_error(ui);
         self.voice_card(ui);
         ui.add_space(16.0);
@@ -1552,7 +1647,7 @@ impl Hub {
         let gap = 12.0;
         let w = (ui.available_width() - gap * 2.0) / 3.0;
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 86.0), Sense::hover());
-        for (i, (n, label)) in [(s.today as f32, "words today"), (s.week as f32, "this week"), (s.wpm.round() as f32, "words a minute")].into_iter().enumerate() {
+        for (i, (n, label)) in [(s.today as f32, t("words today")), (s.week as f32, t("this week")), (s.wpm.round() as f32, t("words a minute"))].into_iter().enumerate() {
             let rect = egui::Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
             let shown = ui.ctx().animate_value_with_time(egui::Id::NULL.with(("stat", i)), n, 0.2);
             ui.painter().rect(rect, CornerRadius::same(14), p.card, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
@@ -1564,19 +1659,19 @@ impl Hub {
         }
         ui.add_space(12.0);
         if s.total > 0 {
-            let mut line = format!("{} words in total.", thousands(s.total));
+            let mut line = if s.total == 1 { t("1 word in total.").to_string() } else { tf!("{n} words in total.", n = thousands(s.total)) };
             if s.wpm > 0.0 {
-                line += &format!(" Compared with typing at {:.0} words a minute, that's {} saved.", history::TYPING_WPM, minutes_text(s.minutes_saved));
+                line += &tf!(" Compared with typing at {wpm} words a minute, that's {time} saved.", wpm = format!("{:.0}", history::TYPING_WPM), time = minutes_text(s.minutes_saved));
             }
             ui.add(egui::Label::new(RichText::new(line).font(body(14.0)).color(p.muted)).wrap());
         }
         ui.add_space(14.0);
-        ui.label(RichText::new("Recent").font(semi(13.0)).color(p.muted));
+        ui.label(RichText::new(t("Recent")).font(semi(13.0)).color(p.muted));
         ui.add_space(0.0);
         // The newest first: click a row (or its Copy) to copy what you said.
         let recent: Vec<Entry> = self.history.iter().rev().take(5).cloned().collect();
         if recent.is_empty() {
-            ui.label(RichText::new("What you dictate will show up here. Click a line to copy it.").font(body(13.5)).color(p.muted));
+            ui.label(RichText::new(t("What you dictate will show up here. Click a line to copy it.")).font(body(13.5)).color(p.muted));
         } else {
             card(ui, &p, Margin::symmetric(16, 0), |ui| {
                 for (i, e) in recent.iter().enumerate() {
@@ -1596,18 +1691,19 @@ impl Hub {
         let painter = ui.painter_at(rect.expand(1.0));
         painter.rect(rect, CornerRadius::same(16), p.card, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
         let listening = self.phase == "listening";
+        let talk_keys = self.talk_keys();
         let (title, before, keys, after): (&str, &str, &[&str], &str) = if !self.engine_running {
-            ("Sussurro is off", "Open Sussurro from the Start menu to dictate.", &[], "")
+            (t("Sussurro is off"), t("Open Sussurro from the Start menu to dictate."), &[], "")
         } else if listening {
-            ("Listening", "Let go of", self.talk_keys(), "when you're done")
+            (t("Listening"), t("Let go of"), &talk_keys, t("when you're done"))
         } else if self.phase == "working" {
-            ("Writing it down", "It goes where your cursor is.", &[], "")
+            (t("Writing it down"), t("It goes where your cursor is."), &[], "")
         } else if engine_failed(&self.status) {
-            ("Something went wrong", "Sussurro couldn't start. Restart it from the Start menu.", &[], "")
+            (t("Something went wrong"), t("Sussurro couldn't start. Restart it from the Start menu."), &[], "")
         } else if self.status.starts_with("downloading") || self.status.starts_with("loading") || self.status.is_empty() {
-            ("Getting ready", "The speech model is loading. It takes a moment the first time.", &[], "")
+            (t("Getting ready"), t("The speech model is loading. It takes a moment the first time."), &[], "")
         } else {
-            ("Ready when you are", "Hold", self.talk_keys(), "talk, let go")
+            (t("Ready when you are"), t("Hold"), &talk_keys, t("talk, let go"))
         };
         let tg = painter.layout_no_wrap(title.to_string(), semi(26.0), p.ink);
         let line_h = 30.0;
@@ -1663,11 +1759,11 @@ impl Hub {
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             if deletable {
-                                let d = text_button_ex(ui, &p, "Delete", p.muted, 13.0, show);
+                                let d = text_button_ex(ui, &p, t("Delete"), p.muted, 13.0, show);
                                 focus |= d.has_focus();
                                 delete |= d.clicked();
                             }
-                            let c = text_button_ex(ui, &p, "Copy", p.ink, 13.0, show);
+                            let c = text_button_ex(ui, &p, t("Copy"), p.ink, 13.0, show);
                             focus |= c.has_focus();
                             copy |= c.clicked();
                             if !show && !e.app.is_empty() {
@@ -1689,13 +1785,13 @@ impl Hub {
         set_row_active(ui, row_id, resp.rect, focus || resp.has_focus());
         if copy || resp.clicked() {
             ui.ctx().copy_text(e.text.clone());
-            self.flash("Copied");
+            self.flash(t("Copied"));
         }
         if delete {
             history::delete(e.t, &e.text);
             let ctx = ui.ctx().clone();
             self.poll(&ctx, true);
-            self.flash("Deleted");
+            self.flash(t("Deleted"));
         }
     }
 
@@ -1855,9 +1951,9 @@ impl Hub {
         let changed = !correct.is_empty() && correct != misheard;
         let known = self.words.words.iter().any(|w| w.phrase.eq_ignore_ascii_case(&correct) || w.replacement.eq_ignore_ascii_case(&correct));
         let hint = if !changed || known || fix::dictionary_entry(&misheard, &correct, &self.words).is_some() {
-            "Sussurro will spell it this way from now on."
+            t("Sussurro will spell it this way from now on.")
         } else {
-            "Fixes this dictation only: it's an everyday word."
+            t("Fixes this dictation only: it's an everyday word.")
         };
         // Under the words, or above them when there's no room below.
         let size_id = egui::Id::NULL.with("fix-pop-size");
@@ -1886,7 +1982,7 @@ impl Hub {
                         ui.set_width(field_w);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            let button_w = ui.painter().layout_no_wrap("Fix".into(), semi(13.5), p.bg).size().x + 28.0;
+                            let button_w = ui.painter().layout_no_wrap(t("Fix").into(), semi(13.5), p.bg).size().x + 28.0;
                             let resp = ui.add(
                                 TextEdit::singleline(&mut f.field)
                                     .id(field_id)
@@ -1897,7 +1993,7 @@ impl Hub {
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 apply = true;
                             }
-                            if primary(ui, &p, "Fix", changed) {
+                            if primary(ui, &p, t("Fix"), changed) {
                                 apply = true;
                             }
                         });
@@ -1933,7 +2029,7 @@ impl Hub {
         let new_text = fix::apply(&f.text, range, &correct);
         if history::replace_texts(&[(f.t, f.text.clone(), new_text.clone())]) == 0 {
             self.poll(ctx, true);
-            self.flash_error("Couldn't fix it: that dictation changed meanwhile. Try again.");
+            self.flash_error(t("Couldn't fix it: that dictation changed meanwhile. Try again."));
             return;
         }
         // From disk first: the engine may have learned a word since.
@@ -1960,7 +2056,7 @@ impl Hub {
         let n = history::replace_texts(&rec.others);
         rec.changed.append(&mut rec.others);
         self.poll(ctx, true);
-        let text = if n == 1 { "Fixed 1 more dictation".to_string() } else { format!("Fixed {n} more dictations") };
+        let text = if n == 1 { t("Fixed 1 more dictation").to_string() } else { tf!("Fixed {n} more dictations", n = n) };
         self.notice = Some(Notice { text, at: Instant::now(), error: false, undo: Vec::new(), fix: Some(Box::new(rec)) });
     }
 
@@ -1978,7 +2074,7 @@ impl Hub {
             self.words = dict;
         }
         self.poll(ctx, true);
-        self.flash("Undone");
+        self.flash(t("Undone"));
     }
 
     /// The one-time tip above the History list.
@@ -1992,9 +2088,9 @@ impl Hub {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Tip: click any word to fix how it's spelled.").font(body(13.0)).color(p.muted));
+                    ui.label(RichText::new(t("Tip: click any word to fix how it's spelled.")).font(body(13.0)).color(p.muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        dismiss = text_button(ui, &p, "Got it", p.ink);
+                        dismiss = text_button(ui, &p, t("Got it"), p.ink);
                     });
                 });
             });
@@ -2009,22 +2105,27 @@ impl Hub {
         let p = self.p;
         let n = self.history.len();
         let line = if !self.settings.keep_history {
-            "History is switched off in Settings, so new dictations aren't saved.".to_string()
+            t("History is switched off in Settings, so new dictations aren't saved.").to_string()
         } else if n == 0 {
-            "Everything you dictate is kept here, on this PC only.".to_string()
+            t("Everything you dictate is kept here, on this PC only.").to_string()
+        } else if n == 1 {
+            t("1 dictation, kept on this PC only.").to_string()
         } else {
-            format!("{} dictations, kept on this PC only.", thousands(n))
+            tf!("{n} dictations, kept on this PC only.", n = thousands(n))
         };
-        page_title(ui, &p, "History", &line);
+        page_title(ui, &p, t("History"), &line);
         if n == 0 {
             let keys = self.talk_keys();
             let draw = |painter: &egui::Painter, c: egui::Pos2| {
-                let w = key_sentence(painter, &p, "", keys, "", pos2(0.0, 0.0), true);
-                key_sentence(painter, &p, "", keys, "", pos2(c.x - w / 2.0, c.y), false);
+                let w = key_sentence(painter, &p, "", &keys, "", pos2(0.0, 0.0), true);
+                key_sentence(painter, &p, "", &keys, "", pos2(c.x - w / 2.0, c.y), false);
             };
-            let line = if keys.len() > 1 { "Hold the keys anywhere and talk." } else { "Hold the key anywhere and talk." };
-            let line = format!("{line} Everything you dictate shows up here, on this PC only.");
-            if empty_state(ui, &p, draw, 32.0, "Nothing said yet", &line, "Try it now") {
+            let line = if keys.len() > 1 {
+                t("Hold the keys anywhere and talk. Everything you dictate shows up here, on this PC only.")
+            } else {
+                t("Hold the key anywhere and talk. Everything you dictate shows up here, on this PC only.")
+            };
+            if empty_state(ui, &p, draw, 32.0, t("Nothing said yet"), line, t("Try it now")) {
                 // Home shows the key and moves with your voice; the toast says what to do.
                 self.go(Page::Home);
                 self.flash(&self.talk_hint());
@@ -2039,7 +2140,7 @@ impl Hub {
             ui.add(
                 TextEdit::singleline(&mut self.search)
                     .id(egui::Id::NULL.with(SEARCH_ID))
-                    .hint_text("Search what you said")
+                    .hint_text(t("Search what you said"))
                     .desired_width(search_w)
                     .margin(Margin::symmetric(12, 9))
                     .font(body(14.0)),
@@ -2047,17 +2148,17 @@ impl Hub {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if n > 0 {
                     if self.confirm_clear {
-                        if text_button(ui, &p, "Cancel", p.muted) {
+                        if text_button(ui, &p, t("Cancel"), p.muted) {
                             self.confirm_clear = false;
                         }
-                        if text_button(ui, &p, "Yes, delete everything", p.live) {
+                        if text_button(ui, &p, t("Yes, delete everything"), p.live) {
                             history::clear();
                             self.confirm_clear = false;
                             let ctx = ui.ctx().clone();
                             self.poll(&ctx, true);
-                            self.flash("History cleared");
+                            self.flash(t("History cleared"));
                         }
-                    } else if text_button(ui, &p, "Clear history", p.muted) {
+                    } else if text_button(ui, &p, t("Clear history"), p.muted) {
                         self.confirm_clear = true;
                     }
                 }
@@ -2092,7 +2193,7 @@ impl Hub {
             self.list = ListCache { key: Some(key), days, matches };
         }
         if self.list.matches == 0 && n > 0 {
-            ui.label(RichText::new(format!("Nothing you said matches \"{}\".", self.search.trim())).color(p.muted));
+            ui.label(RichText::new(tf!("Nothing you said matches “{q}”.", q = self.search.trim())).color(p.muted));
         }
         let list = std::mem::take(&mut self.list);
         ui.scope(|ui| {
@@ -2110,8 +2211,8 @@ impl Hub {
         let shown = list.matches.min(self.history_limit);
         if list.matches > shown {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Showing the newest {} of {}.", thousands(shown), thousands(list.matches))).font(body(13.0)).color(p.muted));
-                if text_button(ui, &p, "Show more", p.ink) {
+                ui.label(RichText::new(tf!("Showing the newest {shown} of {total}.", shown = thousands(shown), total = thousands(list.matches))).font(body(13.0)).color(p.muted));
+                if text_button(ui, &p, t("Show more"), p.ink) {
                     self.history_limit += PAGE_STEP;
                 }
             });
@@ -2126,18 +2227,18 @@ impl Hub {
         page_title(
             ui,
             &p,
-            "Dictionary",
-            "Names, slang and rare words, spelled the way you want them. Sussurro gives these to the speech model and fixes them after.",
+            t("Dictionary"),
+            t("Names, slang and rare words, spelled the way you want them. Sussurro gives these to the speech model and fixes them after."),
         );
         let mut add = false;
         card(ui, &p, Margin::same(16), |ui| {
             ui.horizontal(|ui| {
-                let button_w = ui.painter().layout_no_wrap("Add word".into(), semi(13.5), p.bg).size().x + 28.0;
+                let button_w = ui.painter().layout_no_wrap(t("Add word").into(), semi(13.5), p.bg).size().x + 28.0;
                 let w = ((ui.available_width() - button_w - ui.spacing().item_spacing.x * 2.0) / 2.0).max(100.0);
-                let r1 = field(ui, &mut self.new_word, "Word or phrase, e.g. Kubernetes", w, WORD_FIELD);
-                let r2 = field(ui, &mut self.new_replacement, "Write instead (optional)", w, "dict-replacement");
+                let r1 = field(ui, &mut self.new_word, t("Word or phrase, e.g. Kubernetes"), w, WORD_FIELD);
+                let r2 = field(ui, &mut self.new_replacement, t("Write instead (optional)"), w, "dict-replacement");
                 let enter = (r1.lost_focus() || r2.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if primary(ui, &p, "Add word", !self.new_word.trim().is_empty()) || (enter && !self.new_word.trim().is_empty()) {
+                if primary(ui, &p, t("Add word"), !self.new_word.trim().is_empty()) || (enter && !self.new_word.trim().is_empty()) {
                     add = true;
                 }
             });
@@ -2152,7 +2253,7 @@ impl Hub {
             self.words_seen = Words::modified();
             self.new_word.clear();
             self.new_replacement.clear();
-            self.flash("Word added");
+            self.flash(t("Word added"));
         }
         ui.add_space(16.0);
         if self.words.words.is_empty() {
@@ -2172,7 +2273,7 @@ impl Hub {
                 x += 32.0;
                 painter.galley(pos2(x, c.y - right.size().y / 2.0), right, p.ink);
             };
-            if empty_state(ui, &p, draw, 24.0, "Teach it a word", "Names, brands or slang it gets wrong. Add the word once and it is spelled right from then on.", "Add a word") {
+            if empty_state(ui, &p, draw, 24.0, t("Teach it a word"), t("Names, brands or slang it gets wrong. Add the word once and it is spelled right from then on."), t("Add a word")) {
                 self.focus_next = Some(egui::Id::NULL.with(WORD_FIELD));
             }
         }
@@ -2213,7 +2314,7 @@ impl Hub {
                     ui.vertical(|ui| {
                         ui.add_space(8.0);
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            let r = text_button_ex(ui, &p, "Remove", p.muted, 13.0, show);
+                            let r = text_button_ex(ui, &p, t("Remove"), p.muted, 13.0, show);
                             focus = r.has_focus();
                             if r.clicked() {
                                 remove = Some(i);
@@ -2231,13 +2332,13 @@ impl Hub {
             self.words.words.retain(|w| w.phrase != phrase);
             self.words.save();
             self.words_seen = Words::modified();
-            self.flash("Word removed");
+            self.flash(t("Word removed"));
         }
     }
 
     fn snippets(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
-        page_title(ui, &p, "Snippets", "Say a short phrase and Sussurro types the full text: an address, a sign-off, a link.");
+        page_title(ui, &p, t("Snippets"), t("Say a short phrase and Sussurro types the full text: an address, a sign-off, a link."));
         let mut add = false;
         card(ui, &p, Margin::same(16), |ui| {
             let ok = !self.new_trigger.trim().is_empty() && !self.new_snippet.trim().is_empty();
@@ -2245,27 +2346,27 @@ impl Hub {
             // goes on its own line under the fields, so it's never cut off.
             let avail = ui.available_width();
             let wide = avail >= 620.0;
-            let button_w = ui.painter().layout_no_wrap("Add snippet".into(), semi(13.5), p.bg).size().x + 28.0;
+            let button_w = ui.painter().layout_no_wrap(t("Add snippet").into(), semi(13.5), p.bg).size().x + 28.0;
             let gap = ui.spacing().item_spacing.x;
             let trigger_w = if wide { 240.0 } else { ((avail - gap) * 0.4).max(110.0) };
             let snippet_w = if wide { avail - trigger_w - button_w - gap * 2.0 } else { avail - trigger_w - gap };
             ui.horizontal_top(|ui| {
-                field(ui, &mut self.new_trigger, "When I say…  e.g. o meu email", trigger_w, TRIGGER_FIELD);
+                field(ui, &mut self.new_trigger, t("When I say…  e.g. o meu email"), trigger_w, TRIGGER_FIELD);
                 ui.add(
                     TextEdit::multiline(&mut self.new_snippet)
-                        .hint_text("…type this")
+                        .hint_text(t("…type this"))
                         .desired_width(snippet_w)
                         .desired_rows(2)
                         .margin(Margin::symmetric(10, 7))
                         .font(body(14.0)),
                 );
                 if wide {
-                    add = primary(ui, &p, "Add snippet", ok);
+                    add = primary(ui, &p, t("Add snippet"), ok);
                 }
             });
             if !wide {
                 ui.add_space(4.0);
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| add = primary(ui, &p, "Add snippet", ok));
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| add = primary(ui, &p, t("Add snippet"), ok));
             }
         });
         if add {
@@ -2277,13 +2378,13 @@ impl Hub {
             self.words_seen = Words::modified();
             self.new_trigger.clear();
             self.new_snippet.clear();
-            self.flash("Snippet added");
+            self.flash(t("Snippet added"));
         }
         ui.add_space(16.0);
         if self.words.snippets.is_empty() {
             let draw = |painter: &egui::Painter, c: egui::Pos2| {
-                let said = painter.layout_no_wrap("\u{201C}sign off\u{201D}".into(), body(15.0), p.muted);
-                let typed = painter.layout_no_wrap("Best regards,".into(), semi(15.0), p.ink);
+                let said = painter.layout_no_wrap(format!("\u{201C}{}\u{201D}", t("sign off")), body(15.0), p.muted);
+                let typed = painter.layout_no_wrap(t("Best regards,").into(), semi(15.0), p.ink);
                 let total = said.size().x + 42.0 + typed.size().x;
                 let mut x = c.x - total / 2.0;
                 let sw = said.size().x;
@@ -2295,7 +2396,7 @@ impl Hub {
                 x += 32.0;
                 painter.galley(pos2(x, c.y - typed.size().y / 2.0), typed, p.ink);
             };
-            if empty_state(ui, &p, draw, 24.0, "Say less, type more", "Pick a short phrase to say and the text it should type: an address, a sign-off, a link.", "Add a snippet") {
+            if empty_state(ui, &p, draw, 24.0, t("Say less, type more"), t("Pick a short phrase to say and the text it should type: an address, a sign-off, a link."), t("Add a snippet")) {
                 self.focus_next = Some(egui::Id::NULL.with(TRIGGER_FIELD));
             }
         }
@@ -2330,7 +2431,7 @@ impl Hub {
                     ui.vertical(|ui| {
                         ui.add_space(6.0);
                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            let r = text_button_ex(ui, &p, "Remove", p.muted, 13.0, show);
+                            let r = text_button_ex(ui, &p, t("Remove"), p.muted, 13.0, show);
                             focus = r.has_focus();
                             if r.clicked() {
                                 remove = Some(i);
@@ -2348,13 +2449,13 @@ impl Hub {
             self.words.snippets.retain(|s| s.trigger != trigger);
             self.words.save();
             self.words_seen = Words::modified();
-            self.flash("Snippet removed");
+            self.flash(t("Snippet removed"));
         }
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
-        page_title(ui, &p, "Settings", "Changes apply straight away.");
+        page_title(ui, &p, t("Settings"), t("Changes apply straight away."));
         // The level meter listens only while this page is open. It opens on its own
         // thread (opening a device can take a moment) and lists the mics every few seconds.
         if self.meter_for.as_ref() != Some(&self.settings.mic) {
@@ -2375,9 +2476,9 @@ impl Hub {
             self.mic_missing = Some(missing);
         }
         let mic_help = if self.mic_missing == Some(true) {
-            "Microphone not found, using Windows default.".to_string()
+            t("Microphone not found, using Windows default.").to_string()
         } else {
-            info.error.clone().unwrap_or_else(|| "Talk to check the level.".into())
+            info.error.clone().unwrap_or_else(|| t("Talk to check the level.").into())
         };
         let level = self.mic_level;
 
@@ -2385,30 +2486,36 @@ impl Hub {
             let mut changed = false;
             let status = self.status.clone();
             let now = if status.starts_with("ready on GPU") {
-                "running on your graphics card".to_string()
+                t("running on your graphics card").to_string()
             } else if status.starts_with("ready on CPU") {
-                "running on your processor".to_string()
+                t("running on your processor").to_string()
             } else if status.is_empty() {
-                "starting".to_string()
+                t("starting").to_string()
+            } else if status.starts_with("downloading") {
+                t("downloading the speech model").to_string()
+            } else if status.starts_with("loading") {
+                t("loading the speech model").to_string()
+            } else if status == NOT_RUNNING {
+                t("not running").to_string()
             } else if engine_failed(&status) {
-                "stopped by an error (see Home)".to_string()
+                t("stopped by an error (see Home)").to_string()
             } else {
                 status.to_lowercase()
             };
 
-            group(ui, &p, "Dictation", |ui| {
+            group(ui, &p, t("Dictation"), |ui| {
                 let mut key = self.settings.talk_key;
-                setting_row(ui, &p, true, "Talk key", "Hold it, talk, let go. Caps Lock stops working as Caps Lock.", |ui| {
-                    changed |= segmented(ui, &p, &mut key, &[(TalkKey::CtrlWin, "Left Ctrl + Win"), (TalkKey::RightCtrl, "Right Ctrl"), (TalkKey::CapsLock, "Caps Lock")]);
+                setting_row(ui, &p, true, t("Talk key"), t("Hold it, talk, let go. Caps Lock stops working as Caps Lock."), |ui| {
+                    changed |= segmented(ui, &p, &mut key, &[(TalkKey::CtrlWin, t("Left Ctrl + Win")), (TalkKey::RightCtrl, t("Right Ctrl")), (TalkKey::CapsLock, "Caps Lock")]);
                 });
                 self.settings.talk_key = key;
 
                 let mut mic = self.settings.mic.clone();
                 let mics = self.mics.clone();
-                setting_row(ui, &p, false, "Microphone", &mic_help, |ui| {
-                    let shown = mic.clone().unwrap_or_else(|| "Windows default".into());
+                setting_row(ui, &p, false, t("Microphone"), &mic_help, |ui| {
+                    let shown = mic.clone().unwrap_or_else(|| t("Windows default").into());
                     egui::ComboBox::from_id_salt("mic").width(260.0).selected_text(shown).show_ui(ui, |ui| {
-                        if ui.selectable_label(mic.is_none(), "Windows default").clicked() {
+                        if ui.selectable_label(mic.is_none(), t("Windows default")).clicked() {
                             mic = None;
                         }
                         for m in &mics {
@@ -2426,103 +2533,136 @@ impl Hub {
                 }
 
                 let mut lang = self.settings.language;
-                setting_row(ui, &p, false, "Language", "Auto picks English or Portuguese each time. Portuguese is always written the European way.", |ui| {
-                    changed |= segmented(ui, &p, &mut lang, &[(Language::Auto, "Auto"), (Language::English, "English"), (Language::Portuguese, "Português")]);
+                setting_row(ui, &p, false, t("Dictation language"), t("Auto picks English or Portuguese each time. Portuguese is always written the European way."), |ui| {
+                    changed |= segmented(ui, &p, &mut lang, &[(Language::Auto, t("Auto")), (Language::English, t("English")), (Language::Portuguese, "Português")]);
                 });
                 self.settings.language = lang;
 
                 let mut ins = self.settings.insert;
-                setting_row(ui, &p, false, "Insert text by", "Pasting is instant and puts your clipboard back. Typing works in apps that block pasting.", |ui| {
-                    changed |= segmented(ui, &p, &mut ins, &[(InsertMode::Paste, "Pasting"), (InsertMode::Type, "Typing")]);
+                setting_row(ui, &p, false, t("Insert text by"), t("Pasting is instant and puts your clipboard back. Typing works in apps that block pasting."), |ui| {
+                    changed |= segmented(ui, &p, &mut ins, &[(InsertMode::Paste, t("Pasting")), (InsertMode::Type, t("Typing"))]);
                 });
                 self.settings.insert = ins;
 
                 let mut learn = self.settings.learn_words;
                 let help = if self.settings.keep_history {
-                    "After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC."
+                    t("After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC.")
                 } else {
-                    "After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC. Paused while Keep history is off."
+                    t("After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC. Paused while Keep history is off.")
                 };
-                setting_row(ui, &p, false, "Learn from my corrections", help, |ui| {
+                setting_row(ui, &p, false, t("Learn from my corrections"), help, |ui| {
                     changed |= switch(ui, &p, &mut learn);
                 });
                 self.settings.learn_words = learn;
 
                 let mut hf = self.settings.hands_free;
-                setting_row(ui, &p, false, "Hands-free", "Double-tap the talk key to keep recording without holding it. Tap once more to stop.", |ui| {
+                setting_row(ui, &p, false, t("Hands-free"), t("Double-tap the talk key to keep recording without holding it. Tap once more to stop."), |ui| {
                     changed |= switch(ui, &p, &mut hf);
                 });
                 self.settings.hands_free = hf;
 
                 let mut snd = self.settings.sounds;
-                setting_row(ui, &p, false, "Sounds", "A soft tap when Sussurro starts and stops listening.", |ui| {
+                setting_row(ui, &p, false, t("Sounds"), t("A soft tap when Sussurro starts and stops listening."), |ui| {
                     changed |= switch(ui, &p, &mut snd);
                     ui.add_space(6.0);
-                    if play_button(ui, &p).on_hover_text("Hear it").clicked() {
+                    if play_button(ui, &p).on_hover_text(t("Hear it")).clicked() {
                         crate::sounds::preview();
                     }
                 });
                 self.settings.sounds = snd;
+
+                let mut mute = self.settings.mute_audio;
+                setting_row(ui, &p, false, t("Mute other audio while I talk"), t("Apps that are playing go quiet while you dictate and come back when you stop."), |ui| {
+                    changed |= switch(ui, &p, &mut mute);
+                });
+                self.settings.mute_audio = mute;
+
+                let mut smart = self.settings.smart_text;
+                setting_row(ui, &p, false, t("Smart spacing and capitals"), t("Fits the text to where your cursor is: adds a space when needed, starts lowercase mid-sentence, skips the full stop if the sentence carries on."), |ui| {
+                    changed |= switch(ui, &p, &mut smart);
+                });
+                self.settings.smart_text = smart;
             });
 
-            group(ui, &p, "Speech engine", |ui| {
+            group(ui, &p, t("Speech engine"), |ui| {
                 let mut eng = self.settings.engine;
-                setting_row(ui, &p, true, "Run on", &format!("Now {now}. The processor works on any PC but is slower."), |ui| {
-                    changed |= segmented(ui, &p, &mut eng, &[(EnginePref::Auto, "Graphics card"), (EnginePref::CpuOnly, "Processor only")]);
+                setting_row(ui, &p, true, t("Run on"), &tf!("Now {now}. The processor works on any PC but is slower.", now = now), |ui| {
+                    changed |= segmented(ui, &p, &mut eng, &[(EnginePref::Auto, t("Graphics card")), (EnginePref::CpuOnly, t("Processor only"))]);
                 });
                 self.settings.engine = eng;
 
                 let mut stream = self.settings.stream;
-                setting_row(ui, &p, false, "Write while I talk", "Long dictations are written in pieces while you talk, so they're ready the moment you let go.", |ui| {
+                setting_row(ui, &p, false, t("Write while I talk"), t("Long dictations are written in pieces while you talk, so they're ready the moment you let go."), |ui| {
                     changed |= switch(ui, &p, &mut stream);
                 });
                 self.settings.stream = stream;
             });
 
-            group(ui, &p, "Privacy and startup", |ui| {
+            let mut look = false;
+            group(ui, &p, t("Window"), |ui| {
+                let mut theme = self.settings.theme;
+                setting_row(ui, &p, true, t("Appearance"), t("System follows the light or dark mode of Windows."), |ui| {
+                    look |= segmented(ui, &p, &mut theme, &[(Theme::System, t("System")), (Theme::Light, i18n::pick("Light", "Claro")), (Theme::Dark, t("Dark"))]);
+                });
+                self.settings.theme = theme;
+
+                let mut ui_lang = self.settings.ui_lang;
+                setting_row(ui, &p, false, t("Window language"), t("This window and the tray menu. System follows the language of Windows."), |ui| {
+                    // Each language under its own name, whatever the window is in.
+                    look |= segmented(ui, &p, &mut ui_lang, &[(UiLang::System, t("System")), (UiLang::English, "English"), (UiLang::Portuguese, "Português")]);
+                });
+                self.settings.ui_lang = ui_lang;
+            });
+            if look {
+                changed = true;
+                let ctx = ui.ctx().clone();
+                self.apply_look(&ctx);
+            }
+
+            group(ui, &p, t("Privacy and startup"), |ui| {
                 let mut hist = self.settings.keep_history;
-                setting_row(ui, &p, true, "Keep history", "Save what you dictate so you can find it again. Stays on this PC.", |ui| {
+                setting_row(ui, &p, true, t("Keep history"), t("Save what you dictate so you can find it again. Stays on this PC."), |ui| {
                     changed |= switch(ui, &p, &mut hist);
                 });
                 self.settings.keep_history = hist;
 
                 let mut auto = self.autostart;
                 let mut auto_changed = false;
-                setting_row(ui, &p, false, "Start with Windows", "Runs quietly in the tray after you sign in.", |ui| {
+                setting_row(ui, &p, false, t("Start with Windows"), t("Runs quietly in the tray after you sign in."), |ui| {
                     auto_changed = switch(ui, &p, &mut auto);
                 });
                 if auto_changed {
                     match config::set_autostart(auto) {
                         Ok(()) => {
                             self.autostart = auto;
-                            self.flash(if auto { "Starts with Windows" } else { "Won't start with Windows" });
+                            self.flash(if auto { t("Starts with Windows") } else { t("Won't start with Windows") });
                         }
                         Err(e) => self.flash_error(&e),
                     }
                 }
 
                 let mut open = false;
-                setting_row(ui, &p, false, "Your files", "Settings, history, dictionary and the speech model.", |ui| {
-                    open = text_button(ui, &p, "Open folder", p.ink);
+                setting_row(ui, &p, false, t("Your files"), t("Settings, history, dictionary and the speech model."), |ui| {
+                    open = text_button(ui, &p, t("Open folder"), p.ink);
                 });
                 if open {
                     let _ = std::process::Command::new("explorer").arg(config::data_dir()).spawn();
                 }
             });
 
-            group(ui, &p, "About", |ui| {
+            group(ui, &p, t("About"), |ui| {
                 let running = self.job_running();
                 let mut check = false;
                 let mut log = false;
-                let line = format!("Version {}. Checks for new versions while it runs; nothing is installed until you say so.", update::current());
-                setting_row(ui, &p, true, "Updates", &line, |ui| {
+                let line = tf!("Version {v}. Checks for new versions while it runs; nothing is installed until you say so.", v = update::current());
+                setting_row(ui, &p, true, t("Updates"), &line, |ui| {
                     if let Some(job) = running {
-                        let what = if job == "updating" { "Updating…" } else { "Checking…" };
+                        let what = if job == "updating" { t("Updating…") } else { t("Checking…") };
                         ui.label(RichText::new(what).font(body(13.0)).color(p.muted));
                     } else {
-                        check = text_button(ui, &p, "Check now", p.ink);
+                        check = text_button(ui, &p, t("Check now"), p.ink);
                     }
-                    log = text_button(ui, &p, "What's new", p.ink);
+                    log = text_button(ui, &p, t("What's new"), p.ink);
                 });
                 if check {
                     self.check_for_updates();
@@ -2532,8 +2672,8 @@ impl Hub {
                     self.page_at = Instant::now();
                 }
                 let mut site = false;
-                setting_row(ui, &p, false, "Source code", "Free and open source under the MIT license.", |ui| {
-                    site = text_button(ui, &p, "Open on GitHub", p.ink);
+                setting_row(ui, &p, false, t("Source code"), t("Free and open source under the MIT license."), |ui| {
+                    site = text_button(ui, &p, t("Open on GitHub"), p.ink);
                 });
                 if site {
                     let _ = std::process::Command::new("explorer").arg(format!("https://github.com/{}", update::REPO)).spawn();
@@ -2552,12 +2692,12 @@ impl Hub {
     /// release (when the update check found one) on top. Esc or Back returns to Settings.
     fn whats_new_page(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
-        if link(ui, "\u{2190} Settings", p.muted, 13.0).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if link(ui, t("← Settings"), p.muted, 13.0).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.whats_new = false;
             self.page_at = Instant::now();
         }
         ui.add_space(6.0);
-        page_title(ui, &p, "What's new", "What changed in each version of Sussurro.");
+        page_title(ui, &p, t("What's new"), t("What changed in each version of Sussurro."));
         let tag = |ui: &mut egui::Ui, text: &str, filled: bool| {
             let g = ui.painter().layout_no_wrap(text.to_string(), semi(11.5), if filled { p.bg } else { p.ink });
             let (rect, _) = ui.allocate_exact_size(g.size() + vec2(16.0, 6.0), Sense::hover());
@@ -2581,16 +2721,16 @@ impl Hub {
             let mut go = false;
             card(ui, &p, Margin::same(20), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Version {}", a.version)).font(semi(16.0)).color(p.ink));
-                    tag(ui, "Available", true);
+                    ui.label(RichText::new(tf!("Version {v}", v = a.version)).font(semi(16.0)).color(p.ink));
+                    tag(ui, t("Available"), true);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| match running {
                         Some("updating") => {
-                            ui.label(RichText::new(format!("Downloading… {:.0}%", progress * 100.0)).font(body(13.0)).color(p.muted));
+                            ui.label(RichText::new(tf!("Downloading… {pct}%", pct = format!("{:.0}", progress * 100.0))).font(body(13.0)).color(p.muted));
                         }
                         Some(_) => {
-                            ui.label(RichText::new("Checking…").font(body(13.0)).color(p.muted));
+                            ui.label(RichText::new(t("Checking…")).font(body(13.0)).color(p.muted));
                         }
-                        None => go = primary(ui, &p, "Update now", true),
+                        None => go = primary(ui, &p, t("Update now"), true),
                     });
                 });
                 ui.add_space(8.0);
@@ -2604,7 +2744,7 @@ impl Hub {
                 }
                 if let Some(e) = &self.update_error {
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new(format!("The last try didn't install: {e}")).font(body(13.0)).color(p.live)).wrap());
+                    ui.add(egui::Label::new(RichText::new(tf!("The last try didn't install: {e}", e = e)).font(body(13.0)).color(p.live)).wrap());
                 }
             });
             if go {
@@ -2616,12 +2756,12 @@ impl Hub {
         for rel in &self.releases {
             card(ui, &p, Margin { left: 20, right: 20, top: 18, bottom: 14 }, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Version {}", rel.version)).font(semi(16.0)).color(p.ink));
+                    ui.label(RichText::new(tf!("Version {v}", v = rel.version)).font(semi(16.0)).color(p.ink));
                     if !rel.date.is_empty() {
                         ui.label(RichText::new(&rel.date).font(body(13.0)).color(p.muted));
                     }
                     if rel.version == current {
-                        tag(ui, "Installed", false);
+                        tag(ui, t("Installed"), false);
                     }
                 });
                 for line in &rel.intro {
@@ -2629,7 +2769,7 @@ impl Hub {
                 }
                 for (kind, items) in &rel.sections {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(kind).font(semi(12.0)).color(p.muted));
+                    ui.label(RichText::new(section_name(kind)).font(semi(12.0)).color(p.muted));
                     ui.add_space(2.0);
                     ui.spacing_mut().item_spacing.y = 4.0;
                     for b in items {
@@ -2639,6 +2779,18 @@ impl Hub {
             });
             ui.add_space(14.0);
         }
+    }
+}
+
+/// A changelog section heading ("Added", "Fixed"…) in the window's language;
+/// the notes under it stay in English.
+fn section_name(kind: &str) -> &str {
+    match kind {
+        "Added" => t("Added"),
+        "Changed" => t("Changed"),
+        "Fixed" => t("Fixed"),
+        "Removed" => t("Removed"),
+        other => other,
     }
 }
 
@@ -2731,6 +2883,42 @@ mod tests {
     }
 
     #[test]
+    fn back_and_forward_through_pages() {
+        let mut h = PageHistory::default();
+        assert_eq!(h.back(Page::Home), None);
+        h.visit(Page::Home, Page::History);
+        h.visit(Page::History, Page::Settings);
+        // Staying on a page adds nothing.
+        h.visit(Page::Settings, Page::Settings);
+        assert_eq!(h.back(Page::Settings), Some(Page::History));
+        assert_eq!(h.back(Page::History), Some(Page::Home));
+        assert_eq!(h.back(Page::Home), None);
+        assert_eq!(h.forward(Page::Home), Some(Page::History));
+        assert_eq!(h.forward(Page::History), Some(Page::Settings));
+        assert_eq!(h.forward(Page::Settings), None);
+        // A new visit after going back forgets what was ahead.
+        assert_eq!(h.back(Page::Settings), Some(Page::History));
+        h.visit(Page::History, Page::Snippets);
+        assert_eq!(h.forward(Page::Snippets), None);
+        assert_eq!(h.back(Page::Snippets), Some(Page::History));
+        // It stays small.
+        let mut h = PageHistory::default();
+        for i in 0..100 {
+            let (a, b) = if i % 2 == 0 { (Page::Home, Page::Insights) } else { (Page::Insights, Page::Home) };
+            h.visit(a, b);
+        }
+        assert_eq!(h.back.len(), PageHistory::MAX);
+    }
+
+    #[test]
+    fn alt_arrows_stop_at_the_ends() {
+        assert_eq!(Page::Home.step(-1), None);
+        assert_eq!(Page::Home.step(1), Some(Page::Insights));
+        assert_eq!(Page::Settings.step(1), None);
+        assert_eq!(Page::Settings.step(-1), Some(Page::Snippets));
+    }
+
+    #[test]
     fn real_changelog_parses() {
         let r = parse_changelog(CHANGELOG);
         assert!(r.len() >= 3);
@@ -2770,9 +2958,8 @@ impl Hub {
             if item.welcome == Some(2) {
                 self.welcome_base = self.history.len();
             }
-            if let Some(size) = item.size {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-            }
+            // Every picture at its own size (the default unless it asks for another).
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(item.size.unwrap_or(vec2(980.0, 660.0))));
             self.shot_fix(item.fix);
         }
         let shot = self.shot.as_mut().unwrap();
@@ -2787,7 +2974,8 @@ impl Hub {
         let got = shot.image.lock().unwrap().take();
         if let Some(img) = got {
             let theme = if self.dark { "dark" } else { "light" };
-            let path = shot.dir.join(format!("{}-{}.png", item.name, theme));
+            let lang = if self.lang == i18n::Lang::Pt { "pt" } else { "en" };
+            let path = shot.dir.join(format!("{}-{}-{}.png", item.name, lang, theme));
             let [w, h] = img.resolution();
             let mut rgba = Vec::with_capacity(w * h * 4);
             for c in img.pixels() {
@@ -2936,40 +3124,43 @@ impl Hub {
                         ui.add(egui::Image::new(logo).fit_to_exact_size(vec2(64.0, 64.0)));
                     }
                     ui.add_space(22.0);
-                    ui.label(RichText::new("Talk anywhere.\nIt types for you.").font(bold(32.0)).color(p.ink).line_height(Some(36.0)));
+                    ui.label(RichText::new(t("Talk anywhere.\nIt types for you.")).font(bold(32.0)).color(p.ink).line_height(Some(36.0)));
                     ui.add_space(16.0);
-                    let keys = if self.talk_keys().len() > 1 { "Hold two keys" } else { "Hold one key" };
-                    let line = format!("{keys}, say what you want to write, let go. Everything stays on this PC.");
+                    let line = if self.talk_keys().len() > 1 {
+                        t("Hold two keys, say what you want to write, let go. Everything stays on this PC.")
+                    } else {
+                        t("Hold one key, say what you want to write, let go. Everything stays on this PC.")
+                    };
                     ui.add(egui::Label::new(RichText::new(line).font(body(15.0)).color(p.muted)).wrap());
                 }
                 1 => {
-                    ui.label(RichText::new("Which microphone?").font(bold(26.0)).color(p.ink));
+                    ui.label(RichText::new(t("Which microphone?")).font(bold(26.0)).color(p.ink));
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Say something: the bars move on the one that hears you.").font(body(14.0)).color(p.muted));
+                    ui.add(egui::Label::new(RichText::new(t("Say something: the bars move on the one that hears you.")).font(body(14.0)).color(p.muted)).wrap());
                     ui.add_space(18.0);
                     self.welcome_mics(ui);
                 }
                 _ => {
-                    ui.label(RichText::new("Try it once").font(bold(26.0)).color(p.ink));
+                    ui.label(RichText::new(t("Try it once")).font(bold(26.0)).color(p.ink));
                     ui.add_space(14.0);
                     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                    key_sentence(ui.painter(), &p, "Hold", self.talk_keys(), "and say anything.", pos2(row.left(), row.center().y), false);
+                    key_sentence(ui.painter(), &p, t("Hold"), &self.talk_keys(), t("and say anything."), pos2(row.left(), row.center().y), false);
                     ui.add_space(16.0);
                     let said = (self.history.len() > self.welcome_base).then(|| self.history.last().map(|e| e.text.clone())).flatten();
                     card(ui, &p, Margin::same(14), |ui| {
                         ui.set_min_height(44.0);
                         match &said {
                             Some(t) => ui.add(egui::Label::new(RichText::new(t).font(body(16.0)).color(p.ink)).wrap()),
-                            None => ui.label(RichText::new("Your words will show up here.").font(body(16.0)).color(p.muted)),
+                            None => ui.label(RichText::new(t("Your words will show up here.")).font(body(16.0)).color(p.muted)),
                         };
                     });
                     ui.add_space(14.0);
                     let (line, color) = if said.is_some() {
-                        ("It works. You are set up.".to_string(), p.ink)
+                        (t("It works. You are set up.").to_string(), p.ink)
                     } else if !self.engine_running {
-                        ("Sussurro isn't running. Open it from the Start menu, then try again.".to_string(), p.muted)
+                        (t("Sussurro isn't running. Open it from the Start menu, then try again.").to_string(), p.muted)
                     } else if !self.settings.keep_history {
-                        ("History is off, so your words won't show here. They still go where your cursor is.".to_string(), p.muted)
+                        (t("History is off, so your words won't show here. They still go where your cursor is.").to_string(), p.muted)
                     } else {
                         (String::new(), p.muted)
                     };
@@ -2988,7 +3179,7 @@ impl Hub {
             ui.painter().rect_filled(r, CornerRadius::same(3), if i == step { p.ink } else { p.line });
             x += w + 6.0;
         }
-        let label = ["Get started", "Next", "Done"][step.min(2) as usize];
+        let label = [t("Get started"), t("Next"), t("Done")][step.min(2) as usize];
         let g = ui.painter().layout_no_wrap(label.to_string(), semi(14.0), p.pill_ink);
         let b = egui::Rect::from_min_size(pos2(foot.right() - g.size().x - 40.0, foot.center().y - 20.0), vec2(g.size().x + 40.0, 40.0));
         let resp = ui.interact(b, egui::Id::NULL.with("welcome-next"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2998,7 +3189,7 @@ impl Hub {
         focus_ring(ui, &resp, b, 12, p.ink);
         next |= resp.clicked();
         if step < 2 {
-            let s = ui.painter().layout_no_wrap("Skip".into(), body(14.0), p.muted);
+            let s = ui.painter().layout_no_wrap(i18n::t("Skip").into(), body(14.0), p.muted);
             let r = egui::Rect::from_min_size(pos2(b.left() - 16.0 - s.size().x - 16.0, foot.center().y - 16.0), vec2(s.size().x + 16.0, 32.0));
             let resp = ui.interact(r, egui::Id::NULL.with("welcome-skip"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             let t = hover_fade(ui, resp.id, resp.hovered());
@@ -3026,7 +3217,7 @@ impl Hub {
         let p = self.p;
         let fake = self.shot.is_some();
         let mut rows: Vec<(Option<String>, f32)> = if fake {
-            vec![(Some("Headset microphone".into()), 0.7), (Some("Webcam microphone".into()), 0.05)]
+            vec![(Some(t("Headset microphone").into()), 0.7), (Some(t("Webcam microphone").into()), 0.05)]
         } else {
             self.welcome_meters.iter().map(|(n, m)| (Some(n.clone()), m.level())).collect()
         };
@@ -3041,7 +3232,7 @@ impl Hub {
             let fill = lerp_color(p.card, p.hover, t * 0.6);
             ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, if on { p.ink } else { p.line }), egui::StrokeKind::Inside);
             mic_icon(ui.painter(), pos2(rect.left() + 14.0 + 8.0, rect.center().y), if on { p.ink } else { p.muted });
-            let label = name.clone().unwrap_or_else(|| "Windows default".into());
+            let label = name.clone().unwrap_or_else(|| i18n::t("Windows default").into());
             let bars_w = 8.0 * 5.0;
             let g = ui.painter().layout(label, body(14.0), p.ink, rect.width() - 14.0 - 16.0 - 12.0 - bars_w - 28.0);
             let g = if g.rows.len() > 1 { ui.painter().layout_no_wrap(truncate_chars(&g.text().replace('\n', " "), 48), body(14.0), p.ink) } else { g };
@@ -3062,7 +3253,7 @@ impl Hub {
             ui.add_space(8.0);
         }
         if rows.len() == 1 && !fake && self.welcome_list.as_ref().is_some_and(|m| m.info().names.is_none()) {
-            ui.label(RichText::new("Looking for microphones…").font(body(13.0)).color(p.muted));
+            ui.label(RichText::new(t("Looking for microphones…")).font(body(13.0)).color(p.muted));
         }
         if let Some(m) = pick {
             self.settings.mic = m;
@@ -3114,12 +3305,12 @@ impl Hub {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!("Version {}", update::current())).font(body(12.0)).color(p.muted));
+                ui.label(RichText::new(tf!("Version {v}", v = update::current())).font(body(12.0)).color(p.muted));
             });
             if !self.engine_running {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(RichText::new("The engine isn't running. Open Sussurro from the Start menu.").font(body(12.5)).color(p.muted)).wrap());
+                    ui.add(egui::Label::new(RichText::new(t("The engine isn't running. Open Sussurro from the Start menu.")).font(body(12.5)).color(p.muted)).wrap());
                 });
             }
         });
@@ -3297,7 +3488,7 @@ impl eframe::App for Hub {
             }
             ui.scope_builder(egui::UiBuilder::new().max_rect(page_rect), |ui| {
                 ui.set_clip_rect(page_rect);
-                egui::ScrollArea::vertical().id_salt(self.page.label()).auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(self.page.key()).auto_shrink([false, false]).show(ui, |ui| {
                     let width = (page_rect.width() - 80.0).clamp(200.0, 760.0);
                     // A new page fades in and slides up 8 px.
                     ui.multiply_opacity(k);
@@ -3375,24 +3566,24 @@ impl eframe::App for Hub {
                                     if n.error {
                                         ui.set_max_width(440.0);
                                         ui.add(label.wrap());
-                                        close = text_button_ex(ui, &inv, "\u{00D7}", p.pill_ink, 15.0, true).on_hover_text("Dismiss").clicked();
+                                        close = text_button_ex(ui, &inv, "\u{00D7}", p.pill_ink, 15.0, true).on_hover_text(t("Dismiss")).clicked();
                                     } else {
                                         if others > 0 {
                                             // "Added X to your Dictionary. Also in 3 other dictations", the second part quieter.
-                                            let more = if others == 1 { ". Also in 1 other dictation".to_string() } else { format!(". Also in {others} other dictations") };
+                                            let more = if others == 1 { t(". Also in 1 other dictation").to_string() } else { tf!(". Also in {n} other dictations", n = others) };
                                             let mut job = egui::text::LayoutJob::default();
                                             job.append(&n.text, 0.0, egui::TextFormat::simple(semi(13.0), p.pill_ink.gamma_multiply(alpha)));
                                             job.append(&more, 0.0, egui::TextFormat::simple(body(13.0), p.pill_ink.gamma_multiply(alpha * 0.62)));
                                             ui.add(egui::Label::new(job).extend());
                                             ui.add_space(8.0);
-                                            fix_all = text_button_ex(ui, &inv, "Fix all", p.pill_ink.gamma_multiply(alpha), 13.0, true).clicked();
+                                            fix_all = text_button_ex(ui, &inv, t("Fix all"), p.pill_ink.gamma_multiply(alpha), 13.0, true).clicked();
                                         }
                                         else {
                                             ui.add(label.extend());
                                         }
                                         if !n.undo.is_empty() || n.fix.is_some() {
                                             ui.add_space(if others > 0 { 0.0 } else { 8.0 });
-                                            undo = text_button_ex(ui, &inv, "Undo", p.pill_ink.gamma_multiply(alpha), 13.0, true).clicked();
+                                            undo = text_button_ex(ui, &inv, t("Undo"), p.pill_ink.gamma_multiply(alpha), 13.0, true).clicked();
                                         }
                                     }
                                 });
@@ -3446,15 +3637,61 @@ impl eframe::App for Hub {
 }
 
 impl Hub {
-    /// Ctrl+1..5 switch pages, Ctrl+F jumps to the History search.
+    /// Keyboard shortcuts (they work from inside text fields too):
+    /// Ctrl+1..6 open a page, Alt+Up / Alt+Down the page above or below,
+    /// Ctrl+[ / Ctrl+] (or Alt+Left / Alt+Right) go back and forward through
+    /// the pages visited, Ctrl+F jumps to the History search.
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
-        let (go, find) = ctx.input_mut(|i| {
-            let go = keys.iter().position(|k| i.consume_key(egui::Modifiers::COMMAND, *k));
-            (go, i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        use egui::{Key, Modifiers};
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        let (go, find, step, hist) = ctx.input_mut(|i| {
+            let go = keys.iter().position(|k| i.consume_key(Modifiers::COMMAND, *k));
+            let find = i.consume_key(Modifiers::COMMAND, Key::F);
+            let step = if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                -1
+            } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
+                1
+            } else {
+                0
+            };
+            // Ctrl+[ and Ctrl+] by the key or by its place on the keyboard (on
+            // layouts where [ needs AltGr, the key right of P).
+            let mut hist = 0;
+            i.events.retain(|e| match e {
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift => {
+                    let is = |k: Key| *key == k || *physical_key == Some(k);
+                    if is(Key::OpenBracket) {
+                        hist = -1;
+                        false
+                    } else if is(Key::CloseBracket) {
+                        hist = 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            });
+            if hist == 0 && i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
+                hist = -1;
+            } else if hist == 0 && i.consume_key(Modifiers::ALT, Key::ArrowRight) {
+                hist = 1;
+            }
+            (go, find, step, hist)
         });
         if let Some(n) = go {
             self.go(Page::ALL[n]);
+        }
+        if let Some(page) = (step != 0).then(|| self.page.step(step)).flatten() {
+            self.go(page);
+        }
+        let to = match hist {
+            -1 => self.nav.back(self.page),
+            1 => self.nav.forward(self.page),
+            _ => None,
+        };
+        if let Some(page) = to {
+            self.show(page);
         }
         if find {
             self.go(Page::History);
@@ -3556,12 +3793,20 @@ pub fn shots(dir: &std::path::Path) -> i32 {
         Box::new(move |cc| {
             let mut h = Hub::new(cc, false);
             let first_run = h.welcome.is_some();
-            let item = |name: &str, page: Page, welcome: Option<u8>, listening: bool| ShotItem { name: name.into(), page, welcome, listening, whats_new: false, fix: FixShot::None, size: None };
-            let mut queue: Vec<ShotItem> = Page::ALL.iter().map(|&pg| item(&pg.label().to_lowercase(), pg, None, false)).collect();
+            // SUSSURRO_SHOTS_SIZE=760x500 takes every picture at that size (e.g. the narrowest window).
+            let base = std::env::var("SUSSURRO_SHOTS_SIZE").ok().and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some(vec2(w.trim().parse().ok()?, h.trim().parse().ok()?))
+            });
+            let item = |name: &str, page: Page, welcome: Option<u8>, listening: bool| ShotItem { name: name.into(), page, welcome, listening, whats_new: false, fix: FixShot::None, size: base };
+            let mut queue: Vec<ShotItem> = Page::ALL.iter().map(|&pg| item(pg.key(), pg, None, false)).collect();
             queue.push(item("home-listening", Page::Home, None, true));
             queue.push(ShotItem { size: Some(vec2(980.0, 1120.0)), ..item("insights-tall", Page::Insights, None, false) });
-        queue.push(ShotItem { size: Some(vec2(980.0, 2000.0)), ..item("settings-tall", Page::Settings, None, false) });
+            queue.push(ShotItem { size: Some(vec2(980.0, 2200.0)), ..item("settings-tall", Page::Settings, None, false) });
             queue.push(ShotItem { whats_new: true, ..item("whats-new", Page::Settings, None, false) });
+            // The narrowest window (760 wide, see open_window), every row in sight.
+            queue.push(ShotItem { size: Some(vec2(760.0, 2600.0)), ..item("settings-narrow-tall", Page::Settings, None, false) });
+            queue.push(ShotItem { size: Some(vec2(760.0, 1400.0)), ..item("insights-narrow-tall", Page::Insights, None, false) });
             // Fix a word: the tip, a word under the pointer, the popover, the notice after.
             if !first_run {
                 for (name, fix) in [("history-tip", FixShot::Tip), ("history-hover", FixShot::Hover), ("history-popover", FixShot::Popover), ("history-toast", FixShot::Toast)] {

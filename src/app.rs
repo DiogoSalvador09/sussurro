@@ -792,6 +792,7 @@ impl App {
     /// Ends the recording and throws it away.
     fn drop_recording(&mut self) {
         if self.flow.stop(false) {
+            crate::duck::end();
             self.cancel_recorder();
             unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
             self.settle_pill();
@@ -871,6 +872,10 @@ impl App {
                 self.recorder.start(self.settings.mic.clone(), tag);
                 self.rec_started = Instant::now();
                 self.flow.start();
+                // Other apps' sound off while you talk (on its own thread: never delays the recording).
+                if self.settings.mute_audio {
+                    crate::duck::start();
+                }
                 unsafe { SetTimer(self.main, TIMER_MAX_RECORD, MAX_RECORD_MS, None) };
                 if self.settings.sounds {
                     unsafe { SetTimer(self.main, TIMER_START_SOUND, START_SOUND_DELAY_MS, None) };
@@ -888,6 +893,7 @@ impl App {
                 }
                 unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
                 self.flow.stop(true);
+                crate::duck::end();
                 unsafe { KillTimer(self.main, TIMER_START_SOUND) };
                 // The stop tick follows a start tick (the sound thread lets the mic close first).
                 if std::mem::take(&mut self.ticked) {
@@ -1005,6 +1011,7 @@ impl App {
             Event::MicError(err) => {
                 // The microphone didn't open: end this recording.
                 if self.flow.stop(false) {
+                    crate::duck::end();
                     self.cancel_recorder();
                     unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
                 }
@@ -1033,12 +1040,16 @@ impl App {
         }
         unsafe { KillTimer(self.main, TIMER_PASTE) };
         let PendingPaste { text, lang, pt_share, take, fixes, .. } = self.paste.take().unwrap();
-        self.last_text = Some(text.clone());
+        // Smart text: fit it to the text around the cursor (spacing, casing, full stop).
+        let text = if self.settings.smart_text { fit_to_caret(text) } else { text };
+        // History keeps what went in (without the spacing added around it).
+        let kept = text.trim().to_string();
+        self.last_text = Some(kept.clone());
         self.settle_pill();
         if self.settings.keep_history {
             history::append(&history::Entry {
                 t: history::now_ms(),
-                text: text.clone(),
+                text: kept,
                 lang,
                 app: take.app,
                 audio_ms: take.spoke_ms,
@@ -1128,6 +1139,20 @@ impl App {
         hotkey::reset();
         self.drop_recording();
     }
+}
+
+/// Smart text: reads the text around the caret (within a few tens of ms) and
+/// fits the dictation to it. Unchanged when nothing could be read.
+fn fit_to_caret(text: String) -> String {
+    let Some(around) = crate::context::around_caret(crate::context::BUDGET) else { return text };
+    let words = Words::load();
+    let keep: Vec<&str> = words
+        .words
+        .iter()
+        .map(|w| if w.replacement.is_empty() { w.phrase.as_str() } else { w.replacement.as_str() })
+        .chain(words.snippets.iter().map(|s| s.text.as_str()))
+        .collect();
+    crate::context::fit(&around.before, &around.after, &text, &keep)
 }
 
 fn short(s: &str) -> String {
@@ -1361,6 +1386,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 app.do_restore();
                 tray(app.main, NIM_DELETE, app.icon_idle, "", None);
             });
+            // Quitting mid-dictation: give the other apps their sound back first.
+            crate::duck::quit();
             unsafe { windows_sys::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(hwnd) };
             unsafe { PostQuitMessage(0) };
             0
@@ -1505,6 +1532,9 @@ pub fn run() -> i32 {
         WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
     }
     hotkey::set_hands_free(Settings::load().hands_free);
+    // A crash mid-dictation may have left other apps muted: unmute them.
+    crate::duck::recover_on_startup();
+    crate::context::warm_up();
     hotkey::spawn_hook_thread(main, WM_HOTKEY_ACTION, talk);
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     unsafe {

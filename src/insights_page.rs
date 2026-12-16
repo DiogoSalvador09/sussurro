@@ -3,7 +3,9 @@
 //! once per history change in `insights::compute`) inside the window's page
 //! scroll area; it has no scroll area of its own.
 
+use crate::i18n::t;
 use crate::insights::{self, CategoryStat, Figures, Insights, duration_text, thousands};
+use crate::tf;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Galley, Margin, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
 use std::sync::Arc;
 
@@ -144,12 +146,12 @@ pub fn draw(ui: &mut egui::Ui, l: &Look, ins: &Insights, state: &mut InsightsSta
 fn header(ui: &mut egui::Ui, l: &Look, w: f32, state: &mut InsightsState, with_switch: bool) {
     let (row, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     let p = ui.painter().clone();
-    p.text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, "Insights", bold(28.0), l.ink);
+    p.text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, t("Insights"), bold(28.0), l.ink);
     if !with_switch {
         return;
     }
     // "30 days | All time": a small segmented control on the right.
-    let opts = [(Span::Recent, "30 days"), (Span::All, "All time")];
+    let opts = [(Span::Recent, t("30 days")), (Span::All, t("All time"))];
     let galleys: Vec<_> = opts
         .iter()
         .map(|&(s, t)| if s == state.span { p.layout_no_wrap(t.into(), semi(13.0), l.ink) } else { p.layout_no_wrap(t.into(), body(13.0), l.muted) })
@@ -170,6 +172,7 @@ fn header(ui: &mut egui::Ui, l: &Look, w: f32, state: &mut InsightsState, with_s
             p.rect_filled(r, CornerRadius::same(7), l.hover.gamma_multiply(0.5));
         }
         p.galley(r.center() - g.size() / 2.0, g, l.ink);
+        focus_ring(&p, &resp, r, 7, l.ink);
         if !on && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             state.span = span;
         }
@@ -184,12 +187,12 @@ fn hero(ui: &mut egui::Ui, l: &Look, w: f32, f: &Figures, span: Span) {
     let inner_w = w - 2.0 * pad_x;
     let p = ui.painter().clone();
     let key = if span == Span::All { "saved-all" } else { "saved-30" };
-    let label = p.layout_no_wrap("Time saved by talking".into(), semi(13.0), l.muted);
+    let label = p.layout_no_wrap(t("Time saved by talking").into(), semi(13.0), l.muted);
     let big = tight(&p, duration_text(counted(ui, key, f.minutes_saved)), bold(52.0), l.ink);
     let figs: Vec<(Arc<Galley>, Arc<Galley>)> = [
-        (f.wpm.map_or("—".to_string(), |n| thousands(n as u64)), "words a minute"),
-        (thousands(f.words), "words in total"),
-        (thousands(f.fixes), "fixes made"),
+        (f.wpm.map_or("—".to_string(), |n| thousands(n as u64)), t("words a minute")),
+        (thousands(f.words), t("words in total")),
+        (thousands(f.fixes), t("fixes made")),
     ]
     .into_iter()
     .map(|(n, t)| (tight(&p, n, bold(24.0), l.ink), p.layout_no_wrap(t.into(), body(12.0), l.muted)))
@@ -200,15 +203,15 @@ fn hero(ui: &mut egui::Ui, l: &Look, w: f32, f: &Figures, span: Span) {
     let side = inner_w - figs_w - 28.0 >= 300.0;
     let left_w = if side { inner_w - figs_w - 28.0 } else { inner_w };
     let sub = if f.words == 0 {
-        "Nothing dictated in the last 30 days.".to_string()
+        t("Nothing dictated in the last 30 days.").to_string()
     } else {
-        format!(
-            "Typing the same {} {} at 40 a minute would have taken {}.",
-            thousands(f.words),
-            if f.words == 1 { "word" } else { "words" },
-            // Keep "6 h 7 min" on one line.
-            duration_text(f.typing_minutes).replace(' ', "\u{A0}")
-        )
+        // Keep "6 h 7 min" on one line.
+        let time = duration_text(f.typing_minutes).replace(' ', "\u{A0}");
+        if f.words == 1 {
+            tf!("Typing the same {n} word at 40 a minute would have taken {time}.", n = thousands(f.words), time = time)
+        } else {
+            tf!("Typing the same {n} words at 40 a minute would have taken {time}.", n = thousands(f.words), time = time)
+        }
     };
     let sub = p.layout(sub, body(14.0), l.muted, left_w);
     // The big number's line box is tall: pull the text around it in.
@@ -249,9 +252,9 @@ fn calendar_fit(avail: f32) -> (i64, f32, f32) {
 
 fn streak_title(ins: &Insights) -> String {
     match ins.streak {
-        0 => "Start a streak today".into(),
-        1 => "1 day so far".into(),
-        n => format!("{n} days in a row"),
+        0 => t("Start a streak today").into(),
+        1 => t("1 day so far").into(),
+        n => tf!("{n} days in a row", n = n),
     }
 }
 
@@ -270,18 +273,18 @@ fn calendar_card(ui: &mut egui::Ui, l: &Look, w: f32, ins: &Insights, state: &mu
     let base = r.top() + PAD_Y + 20.0;
 
     // "32 days in a row  Longest 32", the legend on the right.
-    let t = p.text(pos2(x, base), Align2::LEFT_BOTTOM, streak_title(ins), semi(17.0), l.ink);
+    let title = p.text(pos2(x, base), Align2::LEFT_BOTTOM, streak_title(ins), semi(17.0), l.ink);
     if ins.longest_streak > 0 {
-        p.text(pos2(t.right() + 10.0, base - 1.0), Align2::LEFT_BOTTOM, format!("Longest {}", ins.longest_streak), body(13.0), l.muted);
+        p.text(pos2(title.right() + 10.0, base - 1.0), Align2::LEFT_BOTTOM, tf!("Longest {n}", n = ins.longest_streak), body(13.0), l.muted);
     }
     let mid = base - 10.0;
-    let more = p.text(pos2(right, mid), Align2::RIGHT_CENTER, "More", body(11.0), l.muted);
+    let more = p.text(pos2(right, mid), Align2::RIGHT_CENTER, t("More"), body(11.0), l.muted);
     let mut lx = more.left() - 4.0;
     for b in (0..5u8).rev() {
         p.rect_filled(Rect::from_min_size(pos2(lx - 10.0, mid - 5.0), vec2(10.0, 10.0)), CornerRadius::same(2), heat(l, b));
         lx -= 14.0;
     }
-    let less = p.text(pos2(lx, mid), Align2::RIGHT_CENTER, "Less", body(11.0), l.muted);
+    let less = p.text(pos2(lx, mid), Align2::RIGHT_CENTER, t("Less"), body(11.0), l.muted);
 
     // Paging back, six months at a time, once there's history to page to.
     let max_page = insights::max_page(ins.today, ins.first_day, weeks);
@@ -304,7 +307,7 @@ fn calendar_card(ui: &mut egui::Ui, l: &Look, w: f32, ins: &Insights, state: &mu
         p.text(pos2(gx + col as f32 * (cell + cg), my), Align2::LEFT_TOP, name, body(11.0), l.muted);
     }
     let gy = my + months_h;
-    for (row, d) in [(1, "M"), (3, "W"), (5, "F")] {
+    for (row, d) in [(1, t("M")), (3, t("W")), (5, t("F"))] {
         p.text(pos2(x, gy + row as f32 * (cell + cg) + cell / 2.0), Align2::LEFT_CENTER, d, body(10.0), l.faint);
     }
     let mut hovered: Option<(i64, Rect)> = None;
@@ -331,9 +334,9 @@ fn calendar_card(ui: &mut egui::Ui, l: &Look, w: f32, ins: &Insights, state: &mu
         tooltip(ui, l, "insights-day-tip", cr.center_top() - vec2(0.0, 8.0), Align2::CENTER_BOTTOM, 170.0, |ui| {
             ui.label(RichText::new(insights::day_title(day, ins.today)).font(semi(13.0)).color(l.ink));
             ui.add_space(4.0);
-            detail_row(ui, l, "Words", &thousands(d.words));
-            detail_row(ui, l, "Apps", &thousands(d.apps.len() as u64));
-            detail_row(ui, l, "Most in", d.top_app().unwrap_or("—"));
+            detail_row(ui, l, t("Words"), &thousands(d.words));
+            detail_row(ui, l, t("Apps"), &thousands(d.apps.len() as u64));
+            detail_row(ui, l, t("Most in"), d.top_app().unwrap_or("—"));
         });
     }
 }
@@ -348,7 +351,15 @@ fn arrow(ui: &mut egui::Ui, l: &Look, r: Rect, id: &str, glyph: &str, enabled: b
     }
     p.text(r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, glyph, semi(16.0), if enabled { l.ink } else { l.subtle });
     let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    focus_ring(p, &resp, r, 12, l.ink);
     enabled && resp.clicked()
+}
+
+/// Keyboard focus: a thin ring just outside the control (like the window's).
+fn focus_ring(p: &Painter, resp: &egui::Response, r: Rect, radius: u8, color: Color32) {
+    if resp.has_focus() {
+        p.rect_stroke(r.expand(2.0), CornerRadius::same(radius), Stroke::new(1.5, color), StrokeKind::Middle);
+    }
 }
 
 // -------------------------------------------------------- where you talk ----
@@ -364,11 +375,11 @@ fn where_card(ui: &mut egui::Ui, l: &Look, r: Rect, f: &Figures, span: Span) {
     let x = r.left() + PAD_X;
     let right = r.right() - PAD_X;
     let mut y = r.top() + PAD_Y;
-    p.text(pos2(x, y), Align2::LEFT_TOP, "Where you talk", semi(15.0), l.ink);
+    p.text(pos2(x, y), Align2::LEFT_TOP, t("Where you talk"), semi(15.0), l.ink);
     y += 20.0 + 14.0;
 
     if f.categories.is_empty() {
-        p.text(pos2(x, y), Align2::LEFT_TOP, "Nothing in the last 30 days.", body(13.0), l.muted);
+        p.text(pos2(x, y), Align2::LEFT_TOP, t("Nothing in the last 30 days."), body(13.0), l.muted);
         return;
     }
     // One bar split by category, 2 px apart, round at the ends.
@@ -402,7 +413,7 @@ fn where_card(ui: &mut egui::Ui, l: &Look, r: Rect, f: &Figures, span: Span) {
         }
         y += ROW_H;
     }
-    let apps = if f.apps == 1 { "1 app in total".to_string() } else { format!("{} apps in total", thousands(f.apps)) };
+    let apps = if f.apps == 1 { t("1 app in total").to_string() } else { tf!("{n} apps in total", n = thousands(f.apps)) };
     p.text(pos2(x, y + 6.0), Align2::LEFT_TOP, apps, body(12.0), l.muted);
 }
 
@@ -414,13 +425,14 @@ fn usage_details(ui: &egui::Ui, l: &Look, c: &CategoryStat, row: Rect) {
             ui.add_space(4.0);
             ui.label(RichText::new(c.level.label()).font(semi(11.5)).color(l.muted));
         });
-        ui.label(RichText::new(format!("{} words", thousands(c.words))).font(body(13.0)).color(l.ink));
+        let words = if c.words == 1 { t("1 word").to_string() } else { tf!("{n} words", n = thousands(c.words)) };
+        ui.label(RichText::new(words).font(body(13.0)).color(l.ink));
         ui.add_space(4.0);
         let month = c.badge.as_ref().map_or_else(|| "—".to_string(), |b| b.text.clone());
-        detail_row(ui, l, "Time saved", &duration_text(c.minutes_saved));
-        detail_row(ui, l, "This month", &month);
-        detail_row(ui, l, "Dictations", &thousands(c.dictations));
-        detail_row(ui, l, "Average", &format!("{} words each", thousands(c.avg_words)));
+        detail_row(ui, l, t("Time saved"), &duration_text(c.minutes_saved));
+        detail_row(ui, l, t("This month"), &month);
+        detail_row(ui, l, t("Dictations"), &thousands(c.dictations));
+        detail_row(ui, l, t("Average"), &tf!("{n} words each", n = thousands(c.avg_words)));
     });
 }
 
@@ -470,11 +482,11 @@ fn speed_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
     let mut y = r.top() + PAD_Y;
     // The last 30 days; your all-time speed when you haven't dictated lately.
     let (wpm, range) = match (ins.recent.wpm, ins.all.wpm) {
-        (Some(n), _) => (Some(n), "Last 30 days"),
-        (None, Some(n)) => (Some(n), "All time"),
-        _ => (None, "Last 30 days"),
+        (Some(n), _) => (Some(n), t("Last 30 days")),
+        (None, Some(n)) => (Some(n), t("All time")),
+        _ => (None, t("Last 30 days")),
     };
-    p.text(pos2(x, y), Align2::LEFT_TOP, "Speed", semi(15.0), l.ink);
+    p.text(pos2(x, y), Align2::LEFT_TOP, t("Speed"), semi(15.0), l.ink);
     p.text(pos2(right, y + 2.0), Align2::RIGHT_TOP, range, body(12.0), l.muted);
     y += 20.0 + 12.0;
 
@@ -482,8 +494,8 @@ fn speed_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
     let num_size = num.size();
     p.galley(pos2(x, y), num, l.ink);
     let words = match wpm {
-        Some(n) => format!("words a minute · {} typing", insights::times_typing(n)),
-        None => "words a minute".into(),
+        Some(n) => tf!("words a minute · {x} typing", x = insights::times_typing(n)),
+        None => t("words a minute").into(),
     };
     // Share the number's baseline.
     p.text(pos2(x + num_size.x + 8.0, y + num_size.y * 0.8), Align2::LEFT_BOTTOM, words, body(13.0), l.muted);
@@ -491,12 +503,12 @@ fn speed_card(ui: &egui::Ui, l: &Look, r: Rect, ins: &Insights) {
 
     let chart = Rect::from_min_size(pos2(x, y), vec2(right - x, SPARK_H));
     if ins.speed.len() < 3 || ins.recent.wpm.is_none() {
-        let g = p.layout("Dictate on a few more days to see your speed over time.".into(), body(13.0), l.muted, chart.width());
+        let g = p.layout(t("Dictate on a few more days to see your speed over time.").into(), body(13.0), l.muted, chart.width());
         p.galley(pos2(x, chart.center().y - g.size().y / 2.0), g, l.muted);
         return;
     }
     sparkline(p, l, chart, &ins.speed, ins.recent.wpm.unwrap_or(0) as f32);
-    p.text(pos2(x, chart.bottom() + 12.0), Align2::LEFT_TOP, "Dashed line: your average", body(11.0), l.faint);
+    p.text(pos2(x, chart.bottom() + 12.0), Align2::LEFT_TOP, t("Dashed line: your average"), body(11.0), l.faint);
 }
 
 /// Daily speed as a line (days without a timed dictation are skipped, so the
@@ -536,7 +548,7 @@ fn empty_card(ui: &mut egui::Ui, l: &Look, w: f32) {
     let p = ui.painter().clone();
     let text_w = (w - 60.0).min(380.0);
     let mut job = egui::text::LayoutJob::simple(
-        "Dictate a few times and Sussurro works out your speed, time saved and streak. It all stays on this PC.".into(),
+        t("Dictate a few times and Sussurro works out your speed, time saved and streak. It all stays on this PC.").into(),
         body(13.0),
         l.muted,
         text_w,
@@ -558,7 +570,7 @@ fn empty_card(ui: &mut egui::Ui, l: &Look, w: f32) {
         }
     }
     let ty = gy + grid.y + 18.0;
-    p.text(pos2(cx, ty), Align2::CENTER_TOP, "Your numbers show up here", semi(17.0), l.ink);
+    p.text(pos2(cx, ty), Align2::CENTER_TOP, t("Your numbers show up here"), semi(17.0), l.ink);
     p.galley(pos2(cx, ty + 24.0 + 8.0), text, l.muted);
 }
 

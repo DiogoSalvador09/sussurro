@@ -139,6 +139,31 @@ pub struct Settings {
     pub stream: bool,
     /// A soft tick when listening starts and stops.
     pub sounds: bool,
+    /// Mute other apps' sound while you talk (only ones playing), put back after.
+    pub mute_audio: bool,
+    /// Fit the text to where the cursor is: spacing, a lowercase start
+    /// mid-sentence, no closing full stop when the sentence carries on.
+    pub smart_text: bool,
+    /// The window's colours.
+    pub theme: Theme,
+    /// The window's language.
+    pub ui_lang: UiLang,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    /// Follow Windows' light or dark setting.
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiLang {
+    /// Portuguese when Windows is in Portuguese, English otherwise.
+    System,
+    English,
+    Portuguese,
 }
 
 impl Default for Settings {
@@ -156,6 +181,10 @@ impl Default for Settings {
             tip_fix_seen: false,
             stream: true,
             sounds: false,
+            mute_audio: true,
+            smart_text: true,
+            theme: Theme::System,
+            ui_lang: UiLang::System,
         }
     }
 }
@@ -206,6 +235,16 @@ impl Settings {
                 ("stream", "off") => s.stream = false,
                 ("sounds", "on") => s.sounds = true,
                 ("sounds", "off") => s.sounds = false,
+                ("mute_audio", "on") => s.mute_audio = true,
+                ("mute_audio", "off") => s.mute_audio = false,
+                ("smart_text", "on") => s.smart_text = true,
+                ("smart_text", "off") => s.smart_text = false,
+                ("theme", "system") => s.theme = Theme::System,
+                ("theme", "light") => s.theme = Theme::Light,
+                ("theme", "dark") => s.theme = Theme::Dark,
+                ("ui_lang", "system") => s.ui_lang = UiLang::System,
+                ("ui_lang", "en") => s.ui_lang = UiLang::English,
+                ("ui_lang", "pt") => s.ui_lang = UiLang::Portuguese,
                 _ => {}
             }
         }
@@ -244,7 +283,19 @@ impl Settings {
         let tip_fix = if self.tip_fix_seen { "seen" } else { "new" };
         let stream = if self.stream { "on" } else { "off" };
         let sounds = if self.sounds { "on" } else { "off" };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\n")
+        let mute_audio = if self.mute_audio { "on" } else { "off" };
+        let smart_text = if self.smart_text { "on" } else { "off" };
+        let theme = match self.theme {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        };
+        let ui_lang = match self.ui_lang {
+            UiLang::System => "system",
+            UiLang::English => "en",
+            UiLang::Portuguese => "pt",
+        };
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\n")
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -287,6 +338,18 @@ impl Settings {
         }
         if mine.sounds != base.sounds {
             out.sounds = mine.sounds;
+        }
+        if mine.mute_audio != base.mute_audio {
+            out.mute_audio = mine.mute_audio;
+        }
+        if mine.smart_text != base.smart_text {
+            out.smart_text = mine.smart_text;
+        }
+        if mine.theme != base.theme {
+            out.theme = mine.theme;
+        }
+        if mine.ui_lang != base.ui_lang {
+            out.ui_lang = mine.ui_lang;
         }
         out
     }
@@ -467,5 +530,21 @@ mod tests {
         assert!(approved_flag_on(0x06));
         assert!(!approved_flag_on(0x03));
         assert!(!approved_flag_on(0x07));
+    }
+
+    #[test]
+    fn new_14_settings_round_trip_and_merge() {
+        let d = Settings::default();
+        assert!(d.mute_audio && d.smart_text && d.theme == Theme::System && d.ui_lang == UiLang::System);
+        let mut mine = d.clone();
+        mine.mute_audio = false;
+        mine.theme = Theme::Dark;
+        mine.ui_lang = UiLang::Portuguese;
+        let back = Settings::parse(&mine.to_ini());
+        assert!(!back.mute_audio && back.smart_text && back.theme == Theme::Dark && back.ui_lang == UiLang::Portuguese);
+        let mut disk = d.clone();
+        disk.smart_text = false;
+        let out = Settings::merged(&d, &mine, disk);
+        assert!(!out.mute_audio && !out.smart_text && out.theme == Theme::Dark && out.ui_lang == UiLang::Portuguese);
     }
 }

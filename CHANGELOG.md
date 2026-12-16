@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-16
+
+### Added
+
+- Other apps' sound is muted while you talk and put back after; only apps that are playing, and apps you muted stay muted. On by default; Settings › Dictation.
+- Smart text: Sussurro looks at the text around your cursor and fits the dictation to it. A space when it would stick to the word before, a small first letter in the middle of a sentence (names, acronyms and your dictionary words keep their capitals), and no full stop when the sentence carries on after the cursor. On by default; Settings › Dictation.
+- Light or dark, your choice: Settings › Window › Appearance has System, Light and Dark. System follows Windows as before. It changes at once, the tray menu too.
+- The window and the tray menu in Portuguese (from Portugal): Settings › Window › Window language. System picks Portuguese when Windows is in Portuguese. The dictation language is a separate setting, now called Dictation language. Release notes stay in English.
+- Keyboard shortcuts: Alt+Up and Alt+Down move to the page above or below, Ctrl+[ and Ctrl+] (or Alt+Left and Alt+Right) go back and forward through the pages you opened, Ctrl+F jumps to the History search, Ctrl+1 to Ctrl+6 open a page, and Esc closes a popover.
+
 ## [1.3.2] - 2026-12-16
 
 ### Changed
@@ -150,7 +160,8 @@ First public release.
 - Light and dark appearance, following the Windows setting.
 - `sussurro bench <wav>` command for measuring transcription speed.
 
-[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/DiogoSalvador09/sussurro/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/DiogoSalvador09/sussurro/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/DiogoSalvador09/sussurro/compare/v1.2.4...v1.3.0

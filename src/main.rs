@@ -15,10 +15,13 @@ mod app;
 mod audio;
 mod bench;
 mod config;
+mod context;
+mod duck;
 mod fix;
 mod learn;
 mod history;
 mod hotkey;
+mod i18n;
 mod insights;
 mod insights_page;
 mod install;
@@ -112,6 +115,27 @@ fn main() {
         Some("--uia-probe") => {
             console();
             uia::probe()
+        }
+        // Hidden: lists the apps' audio sessions on the default output device (reads only).
+        Some("--audio-sessions") => {
+            console();
+            duck::print_sessions()
+        }
+        // Hidden: mutes and unmutes a silent session of its own (`--test-tone`).
+        Some("--duck-test") => {
+            console();
+            duck::self_test()
+        }
+        Some("--test-tone") => duck::test_tone(),
+        // Hidden: after 3 s, prints the text around the caret of the focused box.
+        Some("--context-probe") => {
+            console();
+            context::probe()
+        }
+        // Hidden: checks the caret read on a hidden text box of its own.
+        Some("--context-test") => {
+            console();
+            context::self_test()
         }
         Some("--self-test") => match args.get(1) {
             Some(p) => selftest::run(std::path::Path::new(p)),

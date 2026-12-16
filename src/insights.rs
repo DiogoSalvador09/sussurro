@@ -4,6 +4,8 @@
 //! (see `insights_page`).
 
 use crate::history::{Entry, TYPING_WPM};
+use crate::i18n::t;
+use crate::tf;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// "30 days" on the page: today and the 29 days before it.
@@ -48,14 +50,12 @@ fn days_in_month(y: i64, m: i64) -> i64 {
     day_number(ny, nm, 1) - day_number(y, m, 1)
 }
 
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
 /// "Wed 9 Dec", with the year when it isn't this year's ("Wed 10 Dec 2025").
+/// In the window's language ("Qua. 9 dez.").
 pub fn day_title(day: i64, today: i64) -> String {
     let (y, m, d) = civil(day);
-    let short = format!("{} {} {}", WEEKDAYS[weekday(day) as usize], d, MONTHS[(m - 1) as usize]);
-    if y == civil(today).0 { short } else { format!("{short} {y}") }
+    let year = (y != civil(today).0).then_some(y);
+    crate::i18n::date_short(weekday(day) as usize, d as u32, m as usize, year)
 }
 
 /// This month so far (1st .. today) and the same days of last month (1st .. the
@@ -70,24 +70,16 @@ pub fn month_windows(today: i64) -> ((i64, i64), (i64, i64)) {
     ((this_start, today), (last_start, last_end))
 }
 
-/// 1,234,567.
+/// 1,234,567 (1 234 567 in Portuguese).
 pub fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    crate::i18n::thousands(n)
 }
 
 /// "4 h 34 min", "12 min", "2 h", or "under a minute".
 pub fn duration_text(minutes: f64) -> String {
     let m = minutes.max(0.0).round() as u64;
     if minutes < 1.0 || m == 0 {
-        return "under a minute".into();
+        return t("under a minute").into();
     }
     match (m / 60, m % 60) {
         (0, m) => format!("{m} min"),
@@ -99,7 +91,7 @@ pub fn duration_text(minutes: f64) -> String {
 /// How many times faster than typing: "4×", "2.5×".
 pub fn times_typing(wpm: u32) -> String {
     let r = (wpm as f64 / TYPING_WPM * 10.0).round() / 10.0;
-    if r.fract() == 0.0 || r >= 10.0 { format!("{:.0}×", r.round()) } else { format!("{r:.1}×") }
+    if r.fract() == 0.0 || r >= 10.0 { format!("{:.0}×", r.round()) } else { format!("{}×", crate::i18n::decimal(r, 1)) }
 }
 
 // --------------------------------------------------------------- badges ----
@@ -117,17 +109,17 @@ pub fn badge(this: u64, last: u64) -> Option<Badge> {
         return None;
     }
     if this == last {
-        return Some(Badge { text: "Same as last month".into() });
+        return Some(Badge { text: t("Same as last month").into() });
     }
     let r = this as f64 / last as f64;
     let text = if r < 1.0 {
-        format!("↓ {:.0}% this month", ((1.0 - r) * 100.0).round().max(1.0))
+        tf!("↓ {n}% this month", n = format!("{:.0}", ((1.0 - r) * 100.0).round().max(1.0)))
     } else if r < 2.0 {
-        format!("↑ {:.0}% this month", ((r - 1.0) * 100.0).round().clamp(1.0, 99.0))
+        tf!("↑ {n}% this month", n = format!("{:.0}", ((r - 1.0) * 100.0).round().clamp(1.0, 99.0)))
     } else if r <= 20.0 {
-        format!("↑ {:.0}× this month", r.floor())
+        tf!("↑ {n}× this month", n = format!("{:.0}", r.floor()))
     } else {
-        "↑ 20×+ this month".to_string()
+        t("↑ 20×+ this month").to_string()
     };
     Some(Badge { text })
 }
@@ -148,13 +140,13 @@ pub enum Category {
 impl Category {
     pub fn label(self) -> &'static str {
         match self {
-            Category::Personal => "Personal messages",
-            Category::Work => "Work messages",
-            Category::Email => "Emails",
-            Category::Ai => "AI prompts",
-            Category::Code => "Code & terminal",
-            Category::Documents => "Documents",
-            Category::Other => "Other",
+            Category::Personal => t("Personal messages"),
+            Category::Work => t("Work messages"),
+            Category::Email => t("Emails"),
+            Category::Ai => t("AI prompts"),
+            Category::Code => t("Code & terminal"),
+            Category::Documents => t("Documents"),
+            Category::Other => t("Other"),
         }
     }
 }
@@ -219,9 +211,9 @@ impl Level {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Level::Power => "Power",
-            Level::Moderate => "Moderate",
-            Level::Light => "Light",
+            Level::Power => t("Power"),
+            Level::Moderate => t("Moderate"),
+            Level::Light => crate::i18n::pick("Light", "Leve"),
         }
     }
 }
@@ -290,7 +282,7 @@ pub fn max_page(today: i64, first_day: Option<i64>, weeks: i64) -> u32 {
 /// (column, name) at the column holding each month's 1st. The first column is
 /// named too when the next name is at least three columns away.
 pub fn month_labels(start: i64, weeks: i64) -> Vec<(i64, &'static str)> {
-    let name = |day: i64| MONTHS[(civil(day).1 - 1) as usize];
+    let name = |day: i64| crate::i18n::month_short(civil(day).1 as usize);
     let mut v: Vec<(i64, &'static str)> = (0..weeks).filter(|c| civil(start + 7 * c + 6).2 <= 7).map(|c| (c, name(start + 7 * c + 6))).collect();
     if v.first().is_none_or(|&(c, _)| c >= 3) {
         v.insert(0, (0, name(start)));

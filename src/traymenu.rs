@@ -7,6 +7,8 @@
 //! Choices are posted to the engine window as `WM_MENU_ACTION`.
 
 use crate::config::{self, InsertMode, Language};
+use crate::i18n::{self, t};
+use crate::tf;
 use crate::render::{self, Canvas, Rgba, TextMask};
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
@@ -35,12 +37,12 @@ pub enum Status {
 impl Status {
     fn label(&self) -> String {
         match self {
-            Status::Ready => "Ready".into(),
-            Status::Listening => "Listening".into(),
-            Status::Writing => "Writing".into(),
-            Status::Loading => "Loading".into(),
-            Status::Downloading(p) => format!("Downloading {:.0}%", p.clamp(0.0, 1.0) * 100.0),
-            Status::Error => "Error".into(),
+            Status::Ready => t("Ready").into(),
+            Status::Listening => t("Listening").into(),
+            Status::Writing => t("Writing").into(),
+            Status::Loading => t("Loading").into(),
+            Status::Downloading(p) => tf!("Downloading {pct}%", pct = format!("{:.0}", p.clamp(0.0, 1.0) * 100.0)),
+            Status::Error => t("Error").into(),
         }
     }
 }
@@ -114,8 +116,8 @@ impl MenuState {
         if self.last_text.is_some() {
             v.push(Item::Copy);
         }
-        v.extend(LANGS.iter().map(|(l, _)| Item::Lang(*l)));
-        v.extend(INSERTS.iter().map(|(m, _)| Item::Insert(*m)));
+        v.extend(LANGS.iter().map(|l| Item::Lang(*l)));
+        v.extend(INSERTS.iter().map(|m| Item::Insert(*m)));
         v.push(Item::Open);
         if self.retry.is_some() {
             v.push(Item::Retry);
@@ -140,9 +142,24 @@ impl MenuState {
     }
 }
 
-const LANGS: [(Language, &str); 3] =
-    [(Language::Auto, "Auto"), (Language::English, "English"), (Language::Portuguese, "Português")];
-const INSERTS: [(InsertMode, &str); 2] = [(InsertMode::Paste, "Pasting"), (InsertMode::Type, "Typing")];
+const LANGS: [Language; 3] = [Language::Auto, Language::English, Language::Portuguese];
+const INSERTS: [InsertMode; 2] = [InsertMode::Paste, InsertMode::Type];
+
+/// The dictation language's name in the menu's language.
+fn lang_label(l: Language) -> &'static str {
+    match l {
+        Language::Auto => t("Auto"),
+        Language::English => t("English"),
+        Language::Portuguese => "Português",
+    }
+}
+
+fn insert_label(m: InsertMode) -> &'static str {
+    match m {
+        InsertMode::Paste => t("Pasting"),
+        InsertMode::Type => t("Typing"),
+    }
+}
 
 // ----------------------------------------------------------------- theme ----
 
@@ -201,7 +218,22 @@ pub const LIGHT: Theme = Theme {
     shadow: 0.20,
 };
 
-/// The Windows app theme (Settings > Personalisation > Colours), like the window.
+/// Light or dark like the window: SUSSURRO_THEME, then the Appearance
+/// setting, then the Windows app theme (Settings > Personalisation > Colours).
+pub fn light_theme_for(theme: config::Theme) -> bool {
+    match std::env::var("SUSSURRO_THEME").as_deref() {
+        Ok("dark") => return false,
+        Ok("light") => return true,
+        _ => {}
+    }
+    match theme {
+        config::Theme::Light => true,
+        config::Theme::Dark => false,
+        config::Theme::System => light_theme(),
+    }
+}
+
+/// The Windows app theme (Settings > Personalisation > Colours).
 pub fn light_theme() -> bool {
     match std::env::var("SUSSURRO_THEME").as_deref() {
         Ok("dark") => return false,
@@ -550,11 +582,12 @@ pub fn render(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
     let group_h = lh11 + p(6.0) + seg_h;
     let rule = p(1.0).max(1.0);
     let row_h = p(16.0) + lh13;
-    let mut rows: Vec<(Item, String)> = vec![(Item::Open, "Open Sussurro".into())];
+    let mut rows: Vec<(Item, String)> = vec![(Item::Open, t("Open Sussurro").into())];
     if let Some(r) = &st.retry {
-        rows.push((Item::Retry, r.clone()));
+        // The engine names it in English ("Retry download").
+        rows.push((Item::Retry, i18n::t_dyn(r)));
     }
-    rows.push((Item::Quit, "Quit".into()));
+    rows.push((Item::Quit, t("Quit").into()));
     let rows_h = rows.len() as f32 * row_h + (rows.len() as f32 - 1.0) * gap;
     let ch = 2.0 * (bw + pad) + header_h + gap + box_h + gap + group_h + gap + group_h + gap + rule + gap + rows_h;
 
@@ -617,9 +650,9 @@ pub fn render(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
     let tx = ix + p(12.0);
     let ty = y + p(10.0);
     if st.copied {
-        draw_text(&mut c, &f13, "Copied", tx, ty, lh13, th.ink);
+        draw_text(&mut c, &f13, t("Copied"), tx, ty, lh13, th.ink);
     } else if lines.is_empty() {
-        draw_text(&mut c, &f13, "Nothing dictated yet", tx, ty, lh13, th.muted);
+        draw_text(&mut c, &f13, t("Nothing dictated yet"), tx, ty, lh13, th.muted);
     } else {
         for (i, l) in lines.iter().enumerate() {
             draw_text(&mut c, &f13, l, tx, ty + i as f32 * lh13, lh13, th.ink);
@@ -680,11 +713,11 @@ pub fn render(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
         }
         *y += seg_h;
     };
-    let langs = LANGS.iter().map(|(l, t)| (Item::Lang(*l), *t, st.language == *l)).collect();
-    group(&mut c, &mut y, "Language", langs);
+    let langs = LANGS.iter().map(|l| (Item::Lang(*l), lang_label(*l), st.language == *l)).collect();
+    group(&mut c, &mut y, t("Dictation language"), langs);
     y += gap;
-    let ins = INSERTS.iter().map(|(v, t)| (Item::Insert(*v), *t, st.insert == *v)).collect();
-    group(&mut c, &mut y, "Insert by", ins);
+    let ins = INSERTS.iter().map(|v| (Item::Insert(*v), insert_label(*v), st.insert == *v)).collect();
+    group(&mut c, &mut y, t("Insert text by"), ins);
     y += gap;
 
     // --- divider and actions
@@ -813,7 +846,10 @@ pub fn open(main: HWND, state: MenuState) -> bool {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = windows_sys::Win32::UI::HiDpi::GetDpiForMonitor(mon, windows_sys::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let scale = dx.max(96) as f32 / 96.0;
-        let theme = if light_theme() { LIGHT } else { DARK };
+        // Language and colours as the window has them (the engine doesn't keep these).
+        let prefs = config::Settings::load();
+        i18n::set(i18n::resolve(prefs.ui_lang));
+        let theme = if light_theme_for(prefs.theme) { LIGHT } else { DARK };
         let (canvas, layout) = render(&state, &theme, scale);
         let pos = place_for(anchor, mi.rcWork, &layout, scale);
         let class = wide("sussurro_traymenu");
@@ -1143,6 +1179,8 @@ pub fn shot(path: &std::path::Path, args: &[String]) -> i32 {
     let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let scale = value("--scale").and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.5, 4.0);
     let variant = value("--variant").unwrap_or_else(|| "default".into());
+    // SUSSURRO_UI_LANG=pt draws it in Portuguese.
+    i18n::set(i18n::resolve(config::UiLang::English));
     let mut st = MenuState::new(
         Status::Ready,
         Some("Send me the slides before lunch, please.".into()),
