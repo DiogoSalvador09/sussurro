@@ -682,6 +682,11 @@ fn pill_app(f: &mut dyn FnMut(&mut App)) {
 unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        // A hand over the pill (it's clickable); without this Windows keeps the busy cursor.
+        WM_SETCURSOR => {
+            unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND)) };
+            1
+        }
         WM_MOUSEMOVE => {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
