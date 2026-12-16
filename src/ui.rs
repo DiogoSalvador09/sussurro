@@ -339,7 +339,6 @@ struct Hub {
     status: String,
     phase: String,
     last_poll: Instant,
-    started: Instant,
     engine_running: bool,
     autostart: bool,
     notice: Option<Notice>,
@@ -369,7 +368,6 @@ struct Hub {
     meter_for: Option<Option<String>>,
     /// Whether the chosen mic was missing when the meter opened (reopen when that changes).
     mic_missing: Option<bool>,
-    bars: [f32; 5],
     shot: Option<Shot>,
     // Brand mark in the sidebar
     /// The sidebar logo and the display scale it was made for.
@@ -574,7 +572,6 @@ impl Hub {
             status: String::new(),
             phase: "idle".into(),
             last_poll: Instant::now() - Duration::from_secs(5),
-            started: Instant::now(),
             engine_running: false,
             autostart: config::autostart_enabled(),
             notice: None,
@@ -593,7 +590,6 @@ impl Hub {
             meter: None,
             meter_for: None,
             mic_missing: None,
-            bars: [0.0; 5],
             shot: None,
             logo: None,
             big_logo: None,
@@ -1271,40 +1267,6 @@ fn engine_running() -> bool {
 
 // -------------------------------------------------------------- widgets ----
 
-/// The signature: the same black capsule that shows above the taskbar while you talk.
-fn pill(ui: &mut egui::Ui, p: &Palette, phase: &str, status: &str, bars: &[f32; 5], t: f32) {
-    let label = match phase {
-        "listening" => "Listening".to_string(),
-        "working" => "Writing".to_string(),
-        _ if status.starts_with("ready on GPU") => "Ready · GPU".into(),
-        _ if status.starts_with("ready on CPU") => "Ready · CPU".into(),
-        _ if status.starts_with("downloading") => "Downloading".into(),
-        _ if status.starts_with("loading") => "Loading".into(),
-        _ if status == "Not running" => "Off".into(),
-        _ if engine_failed(status) => "Error".into(),
-        _ => "Starting".into(),
-    };
-    let galley = ui.painter().layout_no_wrap(label, semi(13.0), p.pill_ink);
-    let h = 30.0;
-    let w = 16.0 + 5.0 * 4.0 + 10.0 + galley.size().x + 16.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-    let painter = ui.painter_at(rect.expand(2.0));
-    painter.rect_filled(rect, CornerRadius::same(15), p.pill);
-    let mut x = rect.left() + 16.0;
-    let cy = rect.center().y;
-    for (i, b) in bars.iter().enumerate() {
-        let level = match phase {
-            "listening" => *b,
-            "working" => 0.25 + 0.25 * ((t * 6.0 - i as f32 * 0.7).sin() * 0.5 + 0.5),
-            _ => 0.12,
-        };
-        let bh = 4.0 + level.clamp(0.0, 1.0) * 14.0;
-        let color = if phase == "listening" && i == 2 { p.live } else { p.pill_ink };
-        painter.rect_filled(egui::Rect::from_center_size(pos2(x + 1.0, cy), vec2(2.5, bh)), CornerRadius::same(2), color);
-        x += 4.0;
-    }
-    painter.galley(pos2(x + 10.0, cy - galley.size().y / 2.0), galley, p.pill_ink);
-}
 
 /// A row of choices; the chosen one is filled.
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T, options: &[(T, &str)]) -> bool {
@@ -1640,6 +1602,8 @@ impl Hub {
             ("Listening", "Let go of", self.talk_keys(), "when you're done")
         } else if self.phase == "working" {
             ("Writing it down", "It goes where your cursor is.", &[], "")
+        } else if engine_failed(&self.status) {
+            ("Something went wrong", "Sussurro couldn't start. Restart it from the Start menu.", &[], "")
         } else if self.status.starts_with("downloading") || self.status.starts_with("loading") || self.status.is_empty() {
             ("Getting ready", "The speech model is loading. It takes a moment the first time.", &[], "")
         } else {
@@ -3106,8 +3070,8 @@ impl Hub {
         }
     }
 
-    /// The sidebar: logo (drag it to move the window), the status pill, the pages.
-    fn sidebar(&mut self, ui: &mut egui::Ui, pill_phase: &str, t: f32) {
+    /// The sidebar: logo (drag it to move the window) and the pages.
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         ui.spacing_mut().item_spacing.y = 6.0;
         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click_and_drag());
@@ -3122,12 +3086,7 @@ impl Hub {
         }
         let g = ui.painter().layout_no_wrap("Sussurro".into(), semi(16.0), p.ink);
         ui.painter().galley(pos2(row.left() + 6.0 + 26.0 + 10.0, row.center().y - g.size().y / 2.0), g, p.ink);
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            pill(ui, &p, pill_phase, &self.status, &self.bars, t);
-        });
-        ui.add_space(8.0);
+        ui.add_space(14.0);
         for page in Page::ALL {
             let on = self.page == page;
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
@@ -3292,7 +3251,6 @@ impl eframe::App for Hub {
             self.live = None;
         }
         self.tick_welcome_meters();
-        let t = self.started.elapsed().as_secs_f32();
         // Mic level for the Settings meter: jumps up at once, falls back gently.
         let raw = self.meter.as_ref().map(BackgroundMeter::level).unwrap_or(0.0);
         self.mic_level = if raw > self.mic_level { raw } else { self.mic_level * 0.88 + raw * 0.12 };
@@ -3303,23 +3261,7 @@ impl eframe::App for Hub {
         };
         self.live_level = if live_raw > self.live_level { live_raw } else { self.live_level * 0.8 + live_raw * 0.2 };
         let wave_moving = self.tick_wave();
-        // Pill bars: your voice while you talk (the real level when Home is listening), the
-        // mic level on Settings.
-        let target = if self.phase == "listening" {
-            if self.live.is_some() || shared.is_some() { 0.2 + 0.8 * self.live_level } else { 0.55 + 0.35 * (t * 7.3).sin().abs() }
-        } else if self.page == Page::Settings {
-            self.mic_level
-        } else {
-            0.0
-        };
-        const SHAPE: [f32; 5] = [0.55, 0.85, 1.0, 0.8, 0.6];
-        for i in 0..5 {
-            let wob = 0.75 + 0.25 * (t * (6.0 + i as f32 * 1.6)).sin();
-            let goal = target * SHAPE[i] * wob;
-            self.bars[i] += (goal - self.bars[i]) * 0.3;
-        }
         let p = self.p;
-        let pill_phase = if self.page == Page::Settings && self.phase == "idle" && target > 0.3 { "listening".to_string() } else { self.phase.clone() };
 
         let full = ctx.content_rect();
         let content_left = if let Some(step) = self.welcome {
@@ -3339,7 +3281,7 @@ impl eframe::App for Hub {
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(Frame::new().fill(rail).inner_margin(Margin { left: 14, right: 14, top: 18, bottom: 16 }))
-                .show(ui, |ui| self.sidebar(ui, &pill_phase, t));
+                .show(ui, |ui| self.sidebar(ui));
             let edge = full.left() + RAIL_W - 0.5;
             ui.painter().line_segment([pos2(edge, full.top()), pos2(edge, full.bottom())], Stroke::new(1.0, p.line));
 

@@ -13,7 +13,7 @@
 
 <br>
 
-<img src="docs/screenshots/home-dark-v121b.png" width="820" alt="Sussurro home screen in dark mode">
+<img src="docs/screenshots/home-dark-v132.png" width="820" alt="Sussurro home screen in dark mode">
 
 <br><br>
 
@@ -75,12 +75,12 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/insights-dark-v121b.png" alt="Insights: time saved, a calendar of every day you dictated, where you talk and your speed"></td>
-    <td width="50%"><img src="docs/screenshots/history-fix-light-v121b.png" alt="History: click a word to fix how it is spelled"><br><br><img src="docs/screenshots/dictionary-light-v121b.png" alt="Dictionary with a learned word"></td>
+    <td width="50%"><img src="docs/screenshots/insights-dark-v132.png" alt="Insights: time saved, a calendar of every day you dictated, where you talk and your speed"></td>
+    <td width="50%"><img src="docs/screenshots/history-fix-light-v132.png" alt="History: click a word to fix how it is spelled"><br><br><img src="docs/screenshots/dictionary-light-v132.png" alt="Dictionary with a learned word"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/snippets-dark-v121b.png" alt="Snippets page"></td>
-    <td><img src="docs/screenshots/settings-light-v121b.png" alt="Settings page"></td>
+    <td><img src="docs/screenshots/snippets-dark-v132.png" alt="Snippets page"></td>
+    <td><img src="docs/screenshots/settings-light-v132.png" alt="Settings page"></td>
   </tr>
 </table>
 
