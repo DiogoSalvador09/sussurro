@@ -867,6 +867,8 @@ const COPIED_MS: u32 = 900;
 /// A right-click on the tray icon this soon after the menu closed is the
 /// click that closed it: don't open it again (the icon toggles the menu).
 const REOPEN_GUARD: Duration = Duration::from_millis(350);
+/// How long after opening a focus loss is taken back instead of closing.
+const OPEN_GRACE: Duration = Duration::from_millis(600);
 
 struct Menu {
     hwnd: HWND,
@@ -1255,7 +1257,18 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ACTIVATE => {
             if (wp & 0xFFFF) as u32 == WA_INACTIVE {
-                close();
+                // Opened from the hidden-icons popup, that popup closes right
+                // after and takes the focus for a moment: take it back instead
+                // of closing. Clicks elsewhere still close it (TIMER_POLL).
+                let fresh = MENU.with(|m| m.try_borrow().ok().and_then(|g| g.as_ref().map(|mm| mm.opened.elapsed() < OPEN_GRACE))).unwrap_or(false);
+                if fresh {
+                    unsafe {
+                        SetForegroundWindow(hwnd);
+                        SetFocus(hwnd);
+                    }
+                } else {
+                    close();
+                }
             }
             0
         }

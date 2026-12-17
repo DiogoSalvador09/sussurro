@@ -1898,7 +1898,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // NIN_BALLOONUSERCLICK: the "update available" (or any) balloon was clicked.
             if ev == WM_LBUTTONUP || ev == NIN_SELECT || ev == (NIN_SELECT | NINF_KEY) || ev == NIN_BALLOONUSERCLICK {
                 open_window();
-            } else if ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP {
+            } else if ev == WM_CONTEXTMENU {
+                // NOTIFYICON_VERSION_4 sends WM_RBUTTONUP and then WM_CONTEXTMENU for one
+                // right-click; reacting to both opened the menu and closed it again at once.
+                // WM_CONTEXTMENU alone also covers Shift+F10 / the menu key.
                 show_menu(hwnd);
             }
             0
