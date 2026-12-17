@@ -2667,7 +2667,7 @@ impl Hub {
                 self.settings.mute_audio = mute;
 
                 let mut idle = self.settings.pill_idle;
-                setting_row(ui, &p, false, t("Keep the pill on screen"), t("Shows the small round logo above the taskbar when you're not talking. It hides during full-screen games and videos."), |ui| {
+                setting_row(ui, &p, false, t("Keep the pill on screen"), t("Shows the small round logo above the taskbar when you're not talking."), |ui| {
                     changed |= switch(ui, &p, &mut idle);
                 });
                 self.settings.pill_idle = idle;

@@ -441,31 +441,6 @@ fn is_liquid(state: &Option<PillState>) -> bool {
     !matches!(state, Some(PillState::Loading) | Some(PillState::Downloading(_)))
 }
 
-/// True when the window in front fills its whole monitor (a game or a video).
-fn foreground_is_fullscreen() -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() || fg == GetShellWindow() || fg == GetDesktopWindow() {
-            return false;
-        }
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32) as usize;
-        let name = String::from_utf16_lossy(&cls[..n]);
-        if name == "WorkerW" || name == "Progman" || name == "Shell_TrayWnd" {
-            return false;
-        }
-        let mut r: RECT = std::mem::zeroed();
-        if GetWindowRect(fg, &mut r) == 0 {
-            return false;
-        }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(mon, &mut mi);
-        r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom
-    }
-}
-
 impl Pill {
     pub fn create(instance: HINSTANCE, topmost: bool) -> Pill {
         unsafe {
@@ -561,7 +536,7 @@ impl Pill {
         if self.hidden_until.is_some_and(|t| Instant::now() >= t) {
             self.hidden_until = None;
         }
-        if self.idle && self.hidden_until.is_none() && !foreground_is_fullscreen() {
+        if self.idle && self.hidden_until.is_none() {
             self.opacity = 1.0;
             self.open = 0.0;
             self.draw_liquid(0.0, 1.0);
@@ -675,7 +650,7 @@ impl Pill {
             self.level = 0.0;
             vsync::stop();
             self.closing_fast = false;
-            if self.idle && self.hidden_until.is_none() && !foreground_is_fullscreen() {
+            if self.idle && self.hidden_until.is_none() {
                 self.draw_liquid(0.0, 1.0);
             } else {
                 self.opacity = 0.0;

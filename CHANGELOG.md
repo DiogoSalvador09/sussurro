@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Custom talk key: Settings › Talk key › Custom, then hold any combination (for example Ctrl + Shift + Space, F8 or Right Alt) and let go. It works like the built-in keys, including the double-tap for hands-free. Esc cancels the recording. A key that types (a letter, Space) needs Ctrl, Alt or Win with it, so you can still type it.
 
+### Changed
+- The always-on logo stays on screen during full-screen games and videos (it used to hide).
+
 ### Fixed
 - Right Alt (AltGr) no longer counts as Left Ctrl for the talk key.
 
