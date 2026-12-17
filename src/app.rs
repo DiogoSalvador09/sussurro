@@ -1003,7 +1003,6 @@ struct App {
     paste: Option<PendingPaste>,
     restore: Option<PendingRestore>,
     icon_idle: HICON,
-    icon_rec: HICON,
     taskbar_created: u32,
     reload_msg: u32,
     /// Lets background threads (the update checker) send events to this window.
@@ -1162,7 +1161,8 @@ impl App {
     }
 
     fn update_tray(&self, balloon: Option<(&str, &str)>) {
-        let icon = if self.phase() == Phase::Recording { self.icon_rec } else { self.icon_idle };
+        // Same icon while recording: no red dot in the tray.
+        let icon = self.icon_idle;
         let mut tip = self.status_line();
         tip.push_str(&format!("\nHold {} to talk", self.settings.talk_key.label()));
         tray(self.main, NIM_MODIFY, icon, &tip, balloon);
@@ -1690,12 +1690,7 @@ thread_local! {
     static FIRST_RUN: RefCell<bool> = const { RefCell::new(false) };
 }
 
-const ID_LANG_AUTO: usize = 110;
-const ID_LANG_EN: usize = 111;
-const ID_LANG_PT: usize = 112;
-const ID_INSERT_PASTE: usize = 120;
-const ID_INSERT_TYPE: usize = 121;
-const ID_OPEN_MODELS: usize = 130;
+const ID_HIDE_PILL: usize = 130;
 const ID_QUIT: usize = 199;
 const ID_OPEN_WINDOW: usize = 140;
 const ID_RETRY: usize = 150;
@@ -1756,9 +1751,9 @@ fn foreground_app() -> String {
     }
 }
 
-/// Right-click on the tray icon: the rounded menu, or the classic one if that can't be made.
+/// Right-click on the tray icon: a plain Windows menu (Open, Hide for 1 hour, Quit).
 fn show_menu(main: HWND) {
-    show_menu_from(main, false);
+    show_classic_menu(main);
 }
 
 /// The rounded menu; from the pill it also offers hiding the pill.
@@ -1778,40 +1773,41 @@ fn show_menu_from(main: HWND, pill: bool) {
     }
 }
 
+/// Lets plain Windows menus follow the dark/light app theme (uxtheme ordinal 135,
+/// SetPreferredAppMode(AllowDark)). Without it they are always light.
+fn allow_dark_menus() {
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let lib = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if lib.is_null() {
+            return;
+        }
+        if let Some(f) = GetProcAddress(lib, 135 as *const u8) {
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            set_mode(1);
+        }
+    }
+}
+
 fn show_classic_menu(main: HWND) {
-    let (settings, status, failed) = APP.with(|a| {
+    let failed = APP.with(|a| {
         let g = a.borrow();
         let app = g.as_ref().unwrap();
-        (app.settings.clone(), app.status_line(), matches!(app.engine, Engine_::Failed(_)))
+        matches!(app.engine, Engine_::Failed(_))
     });
     let chosen = unsafe {
         let menu = CreatePopupMenu();
-        let lang = CreatePopupMenu();
-        let ins = CreatePopupMenu();
         let add = |m: HMENU, flags: u32, id: usize, text: &str| {
             let w = wide(text);
             AppendMenuW(m, flags, id, w.as_ptr());
         };
-        let chk = |b: bool| if b { MF_CHECKED } else { MF_UNCHECKED };
         add(menu, MF_STRING | MF_DEFAULT, ID_OPEN_WINDOW, "Open Sussurro");
-        add(menu, MF_SEPARATOR, 0, "");
-        add(menu, MF_STRING | MF_GRAYED, 100, &status);
-        let hold = format!("Hold {} to talk", settings.talk_key.label());
-        add(menu, MF_STRING | MF_GRAYED, 101, &hold);
+        add(menu, MF_STRING, ID_HIDE_PILL, "Hide for 1 hour");
         if failed {
             let retry = if config::model_ready() { "Retry loading the model" } else { "Retry download" };
             add(menu, MF_STRING, ID_RETRY, retry);
         }
         add(menu, MF_SEPARATOR, 0, "");
-        add(lang, MF_STRING | chk(settings.language == Language::Auto), ID_LANG_AUTO, "Auto (English or Português)");
-        add(lang, MF_STRING | chk(settings.language == Language::English), ID_LANG_EN, "English");
-        add(lang, MF_STRING | chk(settings.language == Language::Portuguese), ID_LANG_PT, "Português (Portugal)");
-        add(menu, MF_POPUP, lang as usize, "Language");
-        add(ins, MF_STRING | chk(settings.insert == InsertMode::Paste), ID_INSERT_PASTE, "Paste (keeps your clipboard)");
-        add(ins, MF_STRING | chk(settings.insert == InsertMode::Type), ID_INSERT_TYPE, "Type it out");
-        add(menu, MF_POPUP, ins as usize, "Insert text by");
-        add(menu, MF_SEPARATOR, 0, "");
-        add(menu, MF_STRING, ID_OPEN_MODELS, "Open models folder");
         add(menu, MF_STRING, ID_QUIT, "Quit");
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -1825,18 +1821,8 @@ fn show_classic_menu(main: HWND) {
         let mut g = a.borrow_mut();
         let app = g.as_mut().unwrap();
         match chosen {
-            ID_LANG_AUTO => app.settings.language = Language::Auto,
-            ID_LANG_EN => app.settings.language = Language::English,
-            ID_LANG_PT => app.settings.language = Language::Portuguese,
-            ID_INSERT_PASTE => app.settings.insert = InsertMode::Paste,
-            ID_INSERT_TYPE => app.settings.insert = InsertMode::Type,
             ID_OPEN_WINDOW => open_window(),
-            ID_OPEN_MODELS => {
-                let _ = std::fs::create_dir_all(config::models_dir());
-                let p = wide(&config::models_dir().to_string_lossy());
-                let op = wide("open");
-                unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-            }
+            ID_HIDE_PILL => app.pill.hide_for(Duration::from_secs(3600)),
             ID_RETRY => {
                 let _ = app.worker.send(WorkerMsg::Retry);
             }
@@ -2033,7 +2019,7 @@ pub fn run() -> i32 {
         },
     );
     let icon_idle = make_icon(false);
-    let icon_rec = make_icon(true);
+    allow_dark_menus();
     let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     let reload_msg = unsafe { RegisterWindowMessageW(wide(config::RELOAD_MESSAGE).as_ptr()) };
     // Let the window (a normal-privilege process) reach us even if we run elevated.
@@ -2056,7 +2042,6 @@ pub fn run() -> i32 {
         paste: None,
         restore: None,
         icon_idle,
-        icon_rec,
         taskbar_created,
         reload_msg,
         events_tx,

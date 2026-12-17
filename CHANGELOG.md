@@ -5,6 +5,12 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.12] - 2026-12-17
+
+### Changed
+- The tray icon's right-click menu is now a plain Windows menu with just Open Sussurro, Hide for 1 hour and Quit. It follows the dark or light Windows theme.
+- The tray icon no longer shows a red dot while you speak.
+
 ## [1.6.11] - 2026-12-17
 
 ### Fixed
