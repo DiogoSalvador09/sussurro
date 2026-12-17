@@ -130,7 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - The pill is now the round Sussurro logo, sitting above the taskbar. Hold the talk key and it opens: the logo glides left, splits into four dots that bounce with your voice, and "Listening" comes in on the right. When you let go it says Transcribing and the dots calm to a slow wave; when the words go in it folds back into the logo with a small bounce. "Nothing heard" gets a short head-shake; a cancel folds straight back.
-- Settings â€º Dictation â€º Keep the pill on screen (on by default). The logo hides during full-screen games and videos.
+- Settings › Dictation › Keep the pill on screen (on by default). The logo hides during full-screen games and videos.
 
 ## [1.4.3] - 2026-12-16
 
@@ -152,7 +152,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Experimental: More accurate (Settings â€º Experimental). Whisper weighs five possible sentences instead of one and keeps the best (beam search). It can help with names, noise and mumbling; each dictation takes a bit longer. Off by default.
+- Experimental: More accurate (Settings › Experimental). Whisper weighs five possible sentences instead of one and keeps the best (beam search). It can help with names, noise and mumbling; each dictation takes a bit longer. Off by default.
 
 ### Changed
 
@@ -162,17 +162,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Other apps' sound is muted while you talk and put back after; only apps that are playing, and apps you muted stay muted. On by default; Settings â€º Dictation.
-- Smart text: Sussurro looks at the text around your cursor and fits the dictation to it. A space when it would stick to the word before, a small first letter in the middle of a sentence (names, acronyms and your dictionary words keep their capitals), and no full stop when the sentence carries on after the cursor. On by default; Settings â€º Dictation.
-- Light or dark, your choice: Settings â€º Window â€º Appearance has System, Light and Dark. System follows Windows as before. It changes at once, the tray menu too.
-- The window and the tray menu in Portuguese (from Portugal): Settings â€º Window â€º Window language. System picks Portuguese when Windows is in Portuguese. The dictation language is a separate setting, now called Dictation language. Release notes stay in English.
+- Other apps' sound is muted while you talk and put back after; only apps that are playing, and apps you muted stay muted. On by default; Settings › Dictation.
+- Smart text: Sussurro looks at the text around your cursor and fits the dictation to it. A space when it would stick to the word before, a small first letter in the middle of a sentence (names, acronyms and your dictionary words keep their capitals), and no full stop when the sentence carries on after the cursor. On by default; Settings › Dictation.
+- Light or dark, your choice: Settings › Window › Appearance has System, Light and Dark. System follows Windows as before. It changes at once, the tray menu too.
+- The window and the tray menu in Portuguese (from Portugal): Settings › Window › Window language. System picks Portuguese when Windows is in Portuguese. The dictation language is a separate setting, now called Dictation language. Release notes stay in English.
 - Keyboard shortcuts: Alt+Up and Alt+Down move to the page above or below, Ctrl+[ and Ctrl+] (or Alt+Left and Alt+Right) go back and forward through the pages you opened, Ctrl+F jumps to the History search, Ctrl+1 to Ctrl+6 open a page, and Esc closes a popover.
 
 ## [1.3.2] - 2026-12-16
 
 ### Changed
 
-- Cleaner sidebar: the "Ready Â· GPU" pill is gone. Home's big card already shows whether Sussurro is ready, listening or writing, and now also says when something went wrong.
+- Cleaner sidebar: the "Ready · GPU" pill is gone. Home's big card already shows whether Sussurro is ready, listening or writing, and now also says when something went wrong.
 
 ## [1.3.1] - 2026-12-16
 
