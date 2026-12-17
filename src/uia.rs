@@ -87,7 +87,18 @@ fn run(text: &str, id: u64) -> Option<Vec<String>> {
             break;
         }
     }
-    let found = tracker.result();
+    let mut found = tracker.result();
+    // A real word you corrected once ("security" -> a project name) must not be
+    // replaced in every dictation: learn only the spelling.
+    if found.iter().any(|f| f.misheard.is_some()) {
+        if let Some(sp) = crate::spell::Speller::new() {
+            for f in &mut found {
+                if f.misheard.as_deref().is_some_and(|m| sp.is_real(m)) {
+                    f.misheard = None;
+                }
+            }
+        }
+    }
     if found.is_empty() {
         return None;
     }

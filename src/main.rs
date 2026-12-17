@@ -32,6 +32,7 @@ mod paste;
 mod render;
 mod selftest;
 mod sounds;
+mod spell;
 mod stream;
 mod stt;
 mod text;

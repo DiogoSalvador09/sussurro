@@ -5,6 +5,14 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.9] - 2026-12-17
+
+### Added
+- Quit in the pill's right-click menu.
+
+### Fixed
+- Learning from corrections no longer turns a real word into an automatic replacement. Correcting "security" to a project name once used to replace "security" in every later dictation; now a misheard word that is in the Windows English or Portuguese dictionary is never replaced, and only the new spelling is learned.
+
 ## [1.6.8] - 2026-12-16
 
 ### Fixed

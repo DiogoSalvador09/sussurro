@@ -130,12 +130,13 @@ impl MenuState {
     /// In the order the arrow keys walk them.
     pub fn items(&self) -> Vec<Item> {
         if self.pill {
-            let mut v = Vec::with_capacity(3);
+            let mut v = Vec::with_capacity(4);
             if self.last_text.is_some() {
                 v.push(Item::PasteLast);
             }
             v.push(Item::History);
             v.push(Item::HidePill);
+            v.push(Item::Quit);
             return v;
         }
         let mut v = Vec::with_capacity(9);
@@ -779,14 +780,15 @@ fn render_compact(st: &MenuState, th: &Theme, scale: f32) -> (Canvas, Layout) {
     let row_h = p(12.0) + lh13;
     let rule_gap = p(5.0);
     let rule = p(1.0).max(1.0);
-    let rows: [(Item, &str, bool); 3] = [
+    let rows: [(Item, &str, bool); 4] = [
         (Item::PasteLast, t("Paste last transcript"), st.last_text.is_some()),
         (Item::History, t("Transcript history"), true),
         (Item::HidePill, t("Hide for 1 hour"), true),
+        (Item::Quit, t("Quit"), true),
     ];
     let text_w = rows.iter().map(|r| f13.width(r.1)).fold(0.0f32, f32::max);
     let cw = (text_w + p(24.0) + 2.0 * (bw + pad)).max(p(190.0)).round();
-    let ch = 2.0 * (bw + pad) + 3.0 * row_h + 2.0 * rule_gap + rule;
+    let ch = 2.0 * (bw + pad) + 4.0 * row_h + 2.0 * rule_gap + rule;
     let w = (cw + 2.0 * m) as usize;
     let h = (ch + 2.0 * m) as usize;
     let mut c = Canvas::new(w, h);
