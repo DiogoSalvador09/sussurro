@@ -26,6 +26,7 @@ mod i18n;
 mod insights;
 mod insights_page;
 mod install;
+mod keycapture;
 mod livelevel;
 mod model;
 mod paste;

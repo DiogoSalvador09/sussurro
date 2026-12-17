@@ -5,6 +5,14 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-17
+
+### Added
+- Custom talk key: Settings › Talk key › Custom, then hold any combination (for example Ctrl + Shift + Space, F8 or Right Alt) and let go. It works like the built-in keys, including the double-tap for hands-free. Esc cancels the recording. A key that types (a letter, Space) needs Ctrl, Alt or Win with it, so you can still type it.
+
+### Fixed
+- Right Alt (AltGr) no longer counts as Left Ctrl for the talk key.
+
 ## [1.6.12] - 2026-12-17
 
 ### Changed

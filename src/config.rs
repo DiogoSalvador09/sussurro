@@ -99,15 +99,193 @@ pub enum TalkKey {
     CtrlWin,
     RightCtrl,
     CapsLock,
+    /// Any keys you picked, held together.
+    Custom(Keys),
 }
 
 impl TalkKey {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            TalkKey::CtrlWin => "Left Ctrl + Win",
-            TalkKey::RightCtrl => "Right Ctrl",
-            TalkKey::CapsLock => "Caps Lock",
+            TalkKey::CtrlWin => "Left Ctrl + Win".into(),
+            TalkKey::RightCtrl => "Right Ctrl".into(),
+            TalkKey::CapsLock => "Caps Lock".into(),
+            TalkKey::Custom(k) => k.names().join(" + "),
         }
+    }
+}
+
+/// A custom talk key: up to four keys (Windows virtual-key codes, left and
+/// right Ctrl/Shift/Alt told apart) that are held together.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Keys {
+    vks: [u8; Keys::MAX],
+    n: u8,
+}
+
+impl Keys {
+    pub const MAX: usize = 4;
+
+    /// The keys in a fixed order (Ctrl, Win, Alt, Shift, then the rest);
+    /// None when empty, too many, or a key is repeated.
+    pub fn new(list: &[u32]) -> Option<Keys> {
+        if list.is_empty() || list.len() > Keys::MAX {
+            return None;
+        }
+        let mut v: Vec<u8> = Vec::with_capacity(list.len());
+        for &vk in list {
+            if vk == 0 || vk > 0xFE || v.contains(&(vk as u8)) {
+                return None;
+            }
+            v.push(vk as u8);
+        }
+        v.sort_by_key(|&vk| (key_rank(vk as u32), vk));
+        let mut vks = [0u8; Keys::MAX];
+        vks[..v.len()].copy_from_slice(&v);
+        Some(Keys { vks, n: v.len() as u8 })
+    }
+
+    pub fn list(&self) -> &[u8] {
+        &self.vks[..self.n as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.n as usize
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    pub fn contains(&self, vk: u32) -> bool {
+        self.list().iter().any(|&k| k as u32 == vk)
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.list().iter().map(|&vk| key_name(vk as u32)).collect()
+    }
+
+    /// settings.ini form: `custom:a2+20`.
+    pub fn to_setting(&self) -> String {
+        let hex: Vec<String> = self.list().iter().map(|vk| format!("{vk:02x}")).collect();
+        format!("custom:{}", hex.join("+"))
+    }
+
+    pub fn parse(s: &str) -> Option<Keys> {
+        let rest = s.strip_prefix("custom:")?;
+        let mut list = Vec::new();
+        for part in rest.split('+') {
+            list.push(u32::from_str_radix(part.trim(), 16).ok()?);
+        }
+        Keys::new(&list)
+    }
+
+    /// Why these keys can't be the talk key, or None if they can.
+    pub fn problem(&self) -> Option<&'static str> {
+        let l = self.list();
+        if l.iter().any(|&vk| vk as u32 == 0x1B) {
+            return Some("Escape cancels a dictation, so it can't be part of the talk key.");
+        }
+        // A key that types (a letter, Space, Enter...) needs Ctrl, Alt or Win with it,
+        // or you could never type it again. Shift alone isn't enough (Shift+A is "A").
+        let types = l.iter().any(|&vk| is_typing_key(vk as u32));
+        let strong = l.iter().any(|&vk| matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C | 0xA2..=0xA5));
+        if types && !strong {
+            return Some("Add Ctrl, Alt or Win to that key, or pick an F-key, so you can still type it.");
+        }
+        None
+    }
+}
+
+/// Keys that type something or move the cursor when pressed on their own.
+fn is_typing_key(vk: u32) -> bool {
+    matches!(vk, 0x08 | 0x09 | 0x0D | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+}
+
+/// Shift, Ctrl, Alt and Win (either side). Caps Lock is not one: it toggles.
+pub fn is_modifier_key(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+fn key_rank(vk: u32) -> u8 {
+    match vk {
+        0x11 | 0xA2 | 0xA3 => 0,
+        0x5B | 0x5C => 1,
+        0x12 | 0xA4 | 0xA5 => 2,
+        0x10 | 0xA0 | 0xA1 => 3,
+        _ => 4,
+    }
+}
+
+/// A key's name as it is written on the keyboard.
+pub fn key_name(vk: u32) -> &'static str {
+    let fixed = match vk {
+        0xA0 => "Left Shift",
+        0xA1 => "Right Shift",
+        0x10 => "Shift",
+        0xA2 => "Left Ctrl",
+        0xA3 => "Right Ctrl",
+        0x11 => "Ctrl",
+        0xA4 => "Left Alt",
+        0xA5 => "Right Alt",
+        0x12 => "Alt",
+        0x5B => "Win",
+        0x5C => "Right Win",
+        0x14 => "Caps Lock",
+        0x20 => "Space",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x08 => "Backspace",
+        0x1B => "Esc",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "Page Up",
+        0x22 => "Page Down",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x13 => "Pause",
+        0x91 => "Scroll Lock",
+        0x90 => "Num Lock",
+        0x2C => "Print Screen",
+        0x5D => "Menu",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return fixed;
+    }
+    // Everything else: built once and kept (there are only 255 keys).
+    static NAMES: std::sync::Mutex<[Option<&'static str>; 256]> = std::sync::Mutex::new([None; 256]);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut names[(vk & 0xFF) as usize];
+    if let Some(n) = slot {
+        return n;
+    }
+    let name = match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        _ => windows_key_name(vk).unwrap_or_else(|| format!("Key {vk:02X}")),
+    };
+    let leaked: &'static str = Box::leak(name.into_boxed_str());
+    *slot = Some(leaked);
+    leaked
+}
+
+/// The name Windows gives the key on this keyboard layout (punctuation keys).
+fn windows_key_name(vk: u32) -> Option<String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MapVirtualKeyW, MAPVK_VK_TO_VSC};
+    unsafe {
+        let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        if sc == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetKeyNameTextW((sc << 16) as i32, buf.as_mut_ptr(), buf.len() as i32);
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize])).filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -220,6 +398,11 @@ impl Settings {
                 ("talk_key", "ctrl_win") => s.talk_key = TalkKey::CtrlWin,
                 ("talk_key", "right_ctrl") => s.talk_key = TalkKey::RightCtrl,
                 ("talk_key", "caps_lock") => s.talk_key = TalkKey::CapsLock,
+                ("talk_key", v) if v.starts_with("custom:") => {
+                    if let Some(k) = Keys::parse(v).filter(|k| k.problem().is_none()) {
+                        s.talk_key = TalkKey::Custom(k);
+                    }
+                }
                 ("mic", "") => s.mic = None,
                 ("mic", name) => s.mic = Some(name.to_string()),
                 ("engine", "auto") => s.engine = EnginePref::Auto,
@@ -272,9 +455,10 @@ impl Settings {
             InsertMode::Type => "type",
         };
         let key = match self.talk_key {
-            TalkKey::CtrlWin => "ctrl_win",
-            TalkKey::RightCtrl => "right_ctrl",
-            TalkKey::CapsLock => "caps_lock",
+            TalkKey::CtrlWin => "ctrl_win".to_string(),
+            TalkKey::RightCtrl => "right_ctrl".to_string(),
+            TalkKey::CapsLock => "caps_lock".to_string(),
+            TalkKey::Custom(k) => k.to_setting(),
         };
         let engine = match self.engine {
             EnginePref::Auto => "auto",

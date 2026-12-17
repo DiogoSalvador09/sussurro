@@ -900,6 +900,7 @@ impl Hub {
             TalkKey::CtrlWin => vec![t("Left Ctrl"), "Win"],
             TalkKey::RightCtrl => vec![t("Right Ctrl")],
             TalkKey::CapsLock => vec!["Caps Lock"],
+            TalkKey::Custom(k) => k.list().iter().map(|&vk| t(config::key_name(vk as u32))).collect(),
         }
     }
 
@@ -1396,7 +1397,14 @@ fn engine_running() -> bool {
 
 /// A row of choices; the chosen one is filled.
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T, options: &[(T, &str)]) -> bool {
-    let mut changed = false;
+    let before = *value;
+    segmented_clicked(ui, p, value, options);
+    *value != before
+}
+
+/// Like [`segmented`], but returns the option clicked, even the one already chosen.
+fn segmented_clicked<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T, options: &[(T, &str)]) -> Option<usize> {
+    let mut clicked = None;
     let font = body(13.5);
     let pad = 14.0;
     let h = 30.0;
@@ -1409,7 +1417,7 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T,
     let painter = ui.painter_at(rect);
     painter.rect(rect, CornerRadius::same(8), p.bg, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
     let mut x = rect.left() + 2.0;
-    for ((v, l), w) in options.iter().zip(widths) {
+    for (i, ((v, l), w)) in options.iter().zip(widths).enumerate() {
         let r = egui::Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, h - 4.0));
         let id = ui.scope_id().with(("seg", l));
         let resp = ui.interact(r, id, Sense::click());
@@ -1426,15 +1434,15 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T,
             // Inside the control's outline, so it isn't clipped; on the filled one, in its own ink.
             painter.rect_stroke(r.shrink(1.5), CornerRadius::same(5), Stroke::new(1.5, if on { p.bg } else { p.ink }), egui::StrokeKind::Middle);
         }
-        if resp.clicked() && !on {
+        if resp.clicked() {
             *value = *v;
-            changed = true;
+            clicked = Some(i);
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         let _ = resp;
         x += w;
     }
-    changed
+    clicked
 }
 
 fn switch(ui: &mut egui::Ui, p: &Palette, on: &mut bool) -> bool {
@@ -2535,11 +2543,61 @@ impl Hub {
             };
 
             group(ui, &p, t("Dictation"), |ui| {
+                // A combination just recorded for "Custom".
+                match crate::keycapture::poll() {
+                    Some(crate::keycapture::Outcome::Keys(list)) => match config::Keys::new(&list) {
+                        Some(k) => match k.problem() {
+                            Some(why) => self.flash_error(t(why)),
+                            None => {
+                                self.settings.talk_key = TalkKey::Custom(k);
+                                changed = true;
+                            }
+                        },
+                        None => self.flash_error(t("Use up to four keys.")),
+                    },
+                    Some(crate::keycapture::Outcome::Cancelled) | None => {}
+                }
+                let capturing = crate::keycapture::active();
+                if capturing {
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
                 let mut key = self.settings.talk_key;
-                setting_row(ui, &p, true, t("Talk key"), t("Hold it, talk, let go. Caps Lock stops working as Caps Lock."), |ui| {
-                    changed |= segmented(ui, &p, &mut key, &[(TalkKey::CtrlWin, t("Left Ctrl + Win")), (TalkKey::RightCtrl, t("Right Ctrl")), (TalkKey::CapsLock, "Caps Lock")]);
+                let custom = match key {
+                    TalkKey::Custom(k) => TalkKey::Custom(k),
+                    _ => TalkKey::Custom(config::Keys::default()),
+                };
+                let custom_label = match key {
+                    TalkKey::Custom(k) => k.list().iter().map(|&vk| t(config::key_name(vk as u32))).collect::<Vec<_>>().join(" + "),
+                    _ => t("Custom").to_string(),
+                };
+                let help = if capturing {
+                    t("Hold the keys you want, then let go. Esc cancels.")
+                } else if matches!(key, TalkKey::Custom(_)) {
+                    t("Hold it, talk, let go. Click your keys to pick others.")
+                } else {
+                    t("Hold it, talk, let go. Caps Lock stops working as Caps Lock.")
+                };
+                let mut record = false;
+                setting_row(ui, &p, true, t("Talk key"), help, |ui| {
+                    if capturing {
+                        ui.label(RichText::new(t("Press your keys…")).font(semi(14.0)).color(p.ink));
+                    } else {
+                        let before = key;
+                        let clicked = segmented_clicked(ui, &p, &mut key, &[(TalkKey::CtrlWin, t("Left Ctrl + Win")), (TalkKey::RightCtrl, t("Right Ctrl")), (TalkKey::CapsLock, "Caps Lock"), (custom, &custom_label)]);
+                        if clicked == Some(3) {
+                            // Custom: record new keys (also when it's already chosen).
+                            key = before;
+                            record = true;
+                        } else if key != before {
+                            changed = true;
+                        }
+                    }
                 });
                 self.settings.talk_key = key;
+                if record {
+                    crate::keycapture::start();
+                    ui.ctx().request_repaint();
+                }
 
                 let mut mic = self.settings.mic.clone();
                 let mics = self.mics.clone();

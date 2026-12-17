@@ -87,6 +87,12 @@ pub struct Chord {
     single_down: bool,
     /// Time of the last event (ms, the keyboard hook's clock), for untimed calls.
     now: u32,
+    /// Custom keys: which of them are down (bit i = the i-th key).
+    combo_down: u8,
+    /// Custom keys: all of them came down together (recording was asked for).
+    combo_formed: bool,
+    /// Custom keys: presses that were kept from the app, so their release is too.
+    combo_swallowed: u8,
 }
 
 impl Default for Chord {
@@ -101,6 +107,9 @@ impl Default for Chord {
             used_since_win: false,
             single_down: false,
             now: 0,
+            combo_down: 0,
+            combo_formed: false,
+            combo_swallowed: 0,
         }
     }
 }
@@ -111,6 +120,8 @@ pub enum Mode {
     CtrlWin,
     /// Hold one key on its own (Right Ctrl, Caps Lock).
     Single(u32),
+    /// Keys you picked yourself, held together.
+    Combo(crate::config::Keys),
 }
 
 impl Mode {
@@ -119,6 +130,7 @@ impl Mode {
             crate::config::TalkKey::CtrlWin => Mode::CtrlWin,
             crate::config::TalkKey::RightCtrl => Mode::Single(VK_RCONTROL),
             crate::config::TalkKey::CapsLock => Mode::Single(VK_CAPITAL),
+            crate::config::TalkKey::Custom(k) => Mode::Combo(k),
         }
     }
 }
@@ -172,7 +184,7 @@ impl Chord {
 
     /// Nothing held and nothing in progress.
     pub fn is_idle(&self) -> bool {
-        self.talk == Talk::Idle && !self.ctrl && !self.win && !self.single_down
+        self.talk == Talk::Idle && !self.ctrl && !self.win && !self.single_down && self.combo_down == 0
     }
 
     /// When [`Chord::tick`] must be called (hook clock, ms), if at all: the
@@ -220,6 +232,19 @@ impl Chord {
                 self.single_down = false;
             }
         }
+        if let Mode::Combo(k) = self.mode {
+            for (i, &vk) in k.list().iter().enumerate() {
+                if self.combo_down & (1 << i) != 0 && !is_down(vk as u32) {
+                    self.combo_down &= !(1 << i);
+                    self.combo_swallowed &= !(1 << i);
+                }
+            }
+            if self.combo_down == 0 {
+                self.combo_formed = false;
+                self.poisoned = false;
+                self.used_since_win = false;
+            }
+        }
     }
 
     /// True for the keys whose press can start dictation.
@@ -227,6 +252,7 @@ impl Chord {
         match self.mode {
             Mode::CtrlWin => vk == VK_LCONTROL || vk == VK_LWIN || vk == VK_RWIN,
             Mode::Single(talk) => vk == talk,
+            Mode::Combo(k) => k.contains(vk),
         }
     }
 
@@ -315,6 +341,65 @@ impl Chord {
         v
     }
 
+    /// Custom keys: recording starts when all of them are down and stops when
+    /// one comes up. Another key pressed while any of them is held makes it a
+    /// shortcut (nothing starts until they are all let go). A key that would
+    /// type or toggle (Space, F8, Caps Lock) is kept from the app only when it
+    /// completes the chord; Win and Alt released after use are masked so Start
+    /// and the menu bar don't open.
+    fn combo(&mut self, k: crate::config::Keys, vk: u32, down: bool, t: u32) -> Verdict {
+        let mut v = Verdict::default();
+        let all: u8 = ((1u16 << k.len()) - 1) as u8;
+        let Some(i) = k.list().iter().position(|&x| x as u32 == vk) else {
+            if down {
+                if self.combo_down != 0 {
+                    self.poisoned = true;
+                }
+                self.other_down(vk, &mut v);
+            }
+            return v;
+        };
+        let bit = 1u8 << i;
+        let quiet = crate::config::is_modifier_key(vk);
+        if down {
+            if self.combo_down & bit != 0 {
+                // Auto-repeat: keep hiding it if its first press was hidden.
+                v.swallow = self.combo_swallowed & bit != 0;
+                return v;
+            }
+            self.combo_down |= bit;
+            if self.combo_down == all && !self.poisoned {
+                if !quiet {
+                    v.swallow = true;
+                    self.combo_swallowed |= bit;
+                }
+                self.combo_formed = true;
+                self.used_since_win = true;
+                self.talk_down(t, &mut v);
+            }
+        } else {
+            self.combo_down &= !bit;
+            if self.combo_swallowed & bit != 0 {
+                self.combo_swallowed &= !bit;
+                v.swallow = true;
+            }
+            if self.combo_formed {
+                self.combo_formed = false;
+                self.talk_up(t, &mut v);
+            }
+            let masks = matches!(vk, 0x5B | 0x5C | 0x12 | 0xA4 | 0xA5);
+            if masks && self.used_since_win {
+                v.swallow = true;
+                v.mask_win_up = Some(vk);
+            }
+            if self.combo_down == 0 {
+                self.poisoned = false;
+                self.used_since_win = false;
+            }
+        }
+        v
+    }
+
     /// A key event without a time (self-test, old callers): uses the last time seen.
     pub fn key(&mut self, vk: u32, down: bool) -> Verdict {
         self.key_at(vk, down, self.now)
@@ -325,6 +410,9 @@ impl Chord {
         self.now = t;
         if let Mode::Single(talk) = self.mode {
             return self.single(talk, vk, down, t);
+        }
+        if let Mode::Combo(k) = self.mode {
+            return self.combo(k, vk, down, t);
         }
         let mut v = Verdict::default();
         let is_win = vk == VK_LWIN || vk == VK_RWIN;
@@ -493,7 +581,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         let down = wp as u32 == WM_KEYDOWN || wp as u32 == WM_SYSKEYDOWN;
         let up = wp as u32 == WM_KEYUP || wp as u32 == WM_SYSKEYUP;
         let event = (kb.time, kb.vkCode, kb.flags, wp);
-        if !injected && (down || up) && LAST.with(|l| l.replace(event)) != event {
+        // Right Alt on AltGr layouts also sends a Left Ctrl with this scan code: not a real key.
+        let altgr_ctrl = kb.vkCode == VK_LCONTROL && kb.scanCode == 0x21D;
+        if !injected && !altgr_ctrl && (down || up) && LAST.with(|l| l.replace(event)) != event {
             let v = {
                 let mut c = chord();
                 if down && c.is_talk_key(kb.vkCode) {
@@ -802,5 +892,117 @@ mod tests {
         c.forget_released(|_| false);
         assert_eq!(c.key(VK_RCONTROL, true).action.0, Action::Start);
         assert_eq!(action_from_code(action_code(Action::Cancel)), Action::Cancel);
+    }
+
+    fn combo(list: &[u32]) -> Chord {
+        let mut c = Chord::default();
+        c.set_mode(Mode::Combo(crate::config::Keys::new(list).unwrap()));
+        c
+    }
+
+    #[test]
+    fn custom_combo_holds_and_releases() {
+        // Ctrl + Shift + Space: starts when all three are down, in any order.
+        let mut c = combo(&[0x20, 0xA2, 0xA0]);
+        assert_eq!(c.key(0xA0, true).action.0, Action::None);
+        assert_eq!(c.key(0xA2, true).action.0, Action::None);
+        let v = c.key(0x20, true);
+        assert_eq!(v.action.0, Action::Start);
+        assert!(v.swallow, "Space that completes the chord must not type a space");
+        let v = c.key(0x20, true); // auto-repeat
+        assert_eq!(v.action.0, Action::None);
+        assert!(v.swallow);
+        let v = c.key(0x20, false);
+        assert_eq!(v.action.0, Action::Stop);
+        assert!(v.swallow);
+        assert_eq!(c.key(0xA2, false).action.0, Action::None);
+        assert_eq!(c.key(0xA0, false).action.0, Action::None);
+        assert!(c.is_idle());
+        // Space on its own still types.
+        let v = c.key(0x20, true);
+        assert_eq!(v.action.0, Action::None);
+        assert!(!v.swallow);
+        c.key(0x20, false);
+    }
+
+    #[test]
+    fn custom_combo_shortcut_does_not_start() {
+        // Ctrl + Shift held, then S (Ctrl+Shift+S): a shortcut, then Space must not start.
+        let mut c = combo(&[0xA2, 0xA0, 0x20]);
+        c.key(0xA2, true);
+        c.key(0xA0, true);
+        assert_eq!(c.key(0x53, true).action.0, Action::None);
+        c.key(0x53, false);
+        let v = c.key(0x20, true);
+        assert_eq!(v.action.0, Action::None);
+        assert!(!v.swallow);
+        c.key(0x20, false);
+        c.key(0xA2, false);
+        c.key(0xA0, false);
+        // All let go: works again.
+        c.key(0xA2, true);
+        c.key(0xA0, true);
+        assert_eq!(c.key(0x20, true).action.0, Action::Start);
+        // A key pressed while recording cancels.
+        assert_eq!(c.key(0x41, true).action.0, Action::Cancel);
+    }
+
+    #[test]
+    fn custom_single_key_and_alt_mask() {
+        let mut c = combo(&[0x77]); // F8
+        let v = c.key(0x77, true);
+        assert_eq!(v.action.0, Action::Start);
+        assert!(v.swallow);
+        let v = c.key(0x77, false);
+        assert_eq!(v.action.0, Action::Stop);
+        assert!(v.swallow);
+        // Right Alt alone: its release is masked so the menu bar doesn't open.
+        let mut c = combo(&[0xA5]);
+        let v = c.key(0xA5, true);
+        assert_eq!(v.action.0, Action::Start);
+        assert!(!v.swallow);
+        let v = c.key(0xA5, false);
+        assert_eq!(v.action.0, Action::Stop);
+        assert_eq!(v.mask_win_up, Some(0xA5));
+    }
+
+    #[test]
+    fn custom_combo_hands_free() {
+        let mut c = combo(&[0xA3, 0xA0]); // Right Ctrl + Left Shift
+        c.set_hands_free(true);
+        c.key_at(0xA3, true, 0);
+        assert_eq!(c.key_at(0xA0, true, 10).action.0, Action::Start);
+        c.key_at(0xA0, false, 80);
+        c.key_at(0xA3, false, 90);
+        c.key_at(0xA3, true, 200);
+        c.key_at(0xA0, true, 210);
+        let v = c.key_at(0xA0, false, 280);
+        assert!(v.lock_on);
+        c.key_at(0xA3, false, 290);
+        assert!(c.is_locked());
+        // Typing meanwhile is fine; the chord again stops.
+        assert_eq!(c.key_at(0x41, true, 2000).action.0, Action::None);
+        c.key_at(0x41, false, 2010);
+        c.key_at(0xA3, true, 5000);
+        c.key_at(0xA0, true, 5010);
+        assert_eq!(c.key_at(0xA0, false, 5100).action.0, Action::Stop);
+    }
+
+    #[test]
+    fn custom_keys_setting_and_rules() {
+        use crate::config::Keys;
+        let k = Keys::new(&[0x20, 0xA2]).unwrap();
+        assert_eq!(k.list(), &[0xA2, 0x20]);
+        assert_eq!(k.to_setting(), "custom:a2+20");
+        assert_eq!(Keys::parse("custom:a2+20"), Some(k));
+        assert_eq!(k.names().join(" + "), "Left Ctrl + Space");
+        assert!(k.problem().is_none());
+        assert!(Keys::new(&[0x41]).unwrap().problem().is_some(), "A alone");
+        assert!(Keys::new(&[0xA0, 0x41]).unwrap().problem().is_some(), "Shift+A");
+        assert!(Keys::new(&[0xA2, 0x1B]).unwrap().problem().is_some(), "Esc");
+        assert!(Keys::new(&[0x77]).unwrap().problem().is_none(), "F8");
+        assert!(Keys::new(&[0xA5]).unwrap().problem().is_none(), "Right Alt");
+        assert!(Keys::new(&[0xA2, 0xA2]).is_none());
+        assert!(Keys::new(&[1, 2, 3, 4, 5]).is_none());
     }
 }
