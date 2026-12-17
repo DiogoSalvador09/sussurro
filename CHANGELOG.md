@@ -5,6 +5,11 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.10] - 2026-12-17
+
+### Fixed
+- Quit (from the tray icon or the pill) now also closes the Sussurro window, instead of leaving it open saying "Sussurro is off".
+
 ## [1.6.9] - 2026-12-17
 
 ### Added

@@ -1153,9 +1153,7 @@ impl App {
             }
             // Posted, not DestroyWindow here: WM_DESTROY needs APP, which the
             // caller still holds, to remove the tray icon.
-            Item::Quit => unsafe {
-                PostMessageW(self.main, WM_CLOSE, 0, 0);
-            },
+            Item::Quit => quit_all(self.main),
             Item::Copy => {}
         }
         // Same as the classic menu: settings.ini is written after every choice,
@@ -1703,6 +1701,16 @@ const ID_OPEN_WINDOW: usize = 140;
 const ID_RETRY: usize = 150;
 
 /// Brings the main window to the front, or starts it.
+/// Quit from a menu: the open Sussurro window goes too, then the engine.
+fn quit_all(main: HWND) {
+    unsafe {
+        if let Some(w) = crate::install::main_window() {
+            PostMessageW(w, WM_CLOSE, 0, 0);
+        }
+        PostMessageW(main, WM_CLOSE, 0, 0);
+    }
+}
+
 pub fn open_window() {
     unsafe {
         // Matched by process too, so an Explorer folder named "Sussurro" is never picked.
@@ -1834,9 +1842,7 @@ fn show_classic_menu(main: HWND) {
             }
             // Posted, not DestroyWindow here: WM_DESTROY needs APP, which this
             // closure still holds, to remove the tray icon.
-            ID_QUIT => unsafe {
-                PostMessageW(main, WM_CLOSE, 0, 0);
-            },
+            ID_QUIT => quit_all(main),
             _ => {}
         }
         app.settings.save();
