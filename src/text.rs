@@ -218,6 +218,51 @@ const OPENS_CLAUSE: &[&str] = &[
 /// After these the comma was only there for the filler.
 const LEADS_ON: &[&str] = &["and", "but", "or", "because", "that", "if", "when", "e", "mas", "ou", "porque", "que", "se", "quando"];
 
+/// A sentence worded as a question: "Can you...", "So is it...", "Será que...".
+fn worded_as_question(words: &[String], pt: bool) -> bool {
+    let lead: &[&str] = if pt { &["e", "mas", "então", "ok", "olha", "agora"] } else { &["so", "and", "but", "or", "ok", "okay", "yeah", "also", "now", "well", "then", "wait"] };
+    let skip = words.iter().take_while(|w| lead.contains(&w.as_str())).count();
+    let w: Vec<&str> = words[skip..].iter().map(String::as_str).collect();
+    let at = |i: usize| w.get(i).copied().unwrap_or("");
+    if pt {
+        return matches!((at(0), at(1), at(2)), ("será", "que", _) | ("o", "que", "é") | ("como" | "onde" | "porque" | "quando" | "quem", "é", "que"));
+    }
+    const WHO: &[&str] = &["you", "i", "we", "they", "he", "she", "it", "this", "that", "there", "these", "those"];
+    // Not "do", "have" or "should": "Do it", "Have it be", "Should it fail, ...".
+    const ASK: &[&str] = &["can", "could", "would", "will", "does", "did", "is", "are", "am", "was", "were", "isn't", "aren't", "don't", "doesn't", "didn't", "can't", "won't"];
+    let (ask, who) = if matches!(at(0), "what" | "why" | "how" | "where" | "when" | "who") { (at(1), at(2)) } else { (at(0), at(1)) };
+    // "Don't you dare" aside, "don't" only asks with "you" or "we" and the like.
+    ASK.contains(&ask) && WHO.contains(&who) && !(ask == "don't" && matches!(who, "it" | "this" | "that" | "there" | "these" | "those"))
+        // "When I'm", "what it is": a statement's own order never gets here.
+        && at(0) != "when"
+}
+
+/// Gives questions the "?" Whisper left as a full stop: sentences worded as a
+/// question, and the last one when the voice went up at the end (`asked`).
+/// Only ever swaps a "." for a "?".
+pub fn mark_questions(s: &str, lang: &str, asked: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    for (i, _) in s.match_indices('.') {
+        let last = i + 1 == s.len();
+        // The end of a sentence: not "v1.8", "file.rs" or "...".
+        if !(last || bytes[i + 1].is_ascii_whitespace()) || (i > 0 && bytes[i - 1] == b'.') {
+            continue;
+        }
+        let from = s[start..i].rfind(['?', '!', '\n']).map_or(start, |k| start + k + 1);
+        let words: Vec<String> = s[from..i].split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).filter(|w| !w.is_empty()).collect();
+        // By tone alone only a short one: long statements often end on a high
+        // note too, and "I..." is telling, not asking.
+        let by_tone = asked && last && words.len() <= 14 && !words.first().is_some_and(|w| matches!(w.as_str(), "i" | "i'm" | "i'll" | "i've" | "eu"));
+        out.push_str(&s[start..i]);
+        out.push(if by_tone || worded_as_question(&words, lang == "pt") { '?' } else { '.' });
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+    out
+}
+
 /// Leaves out filler: "I want it to be, like, um, bigger" -> "I want it to be
 /// bigger". Only ever removes words, never changes or adds one, and when a word
 /// could be meant ("I like it", "que tipo de letra") it stays.
@@ -396,6 +441,33 @@ pub fn echoes_prompt(s: &str, prompts: &[&str], voiced_secs: f32) -> bool {
 mod tests {
     use super::*;
     /// Dry run over real dictations: SUSSURRO_STUTTER_FILE=<one per line>.
+    #[test]
+    fn questions_get_their_mark() {
+        let en = |s: &str| mark_questions(s, "en", false);
+        for (a, b) in [
+            ("So can you do something like that.", "So can you do something like that?"),
+            ("Is it possible. Then do it.", "Is it possible? Then do it."),
+            ("Why is it slow. Fix it.", "Why is it slow? Fix it."),
+            ("Great! Are you done.", "Great! Are you done?"),
+        ] {
+            assert_eq!(en(a), b);
+        }
+        for same in ["Do it.", "And do it on the GitHub as well.", "Have it be like that.", "What it is doing is fine.", "Don't do that.", "When I'm done, tell me.", "Version 1.8 is out.", "Can you wait...", "I can do it.", "Can you?", ""] {
+            assert_eq!(en(same), same);
+        }
+        assert_eq!(mark_questions("Será que funciona.", "pt", false), "Será que funciona?");
+        assert_eq!(mark_questions("Podes enviar.", "pt", false), "Podes enviar.");
+    }
+
+    #[test]
+    fn a_rising_voice_marks_only_the_last_sentence() {
+        assert_eq!(mark_questions("It works. My build uses AI.", "en", true), "It works. My build uses AI?");
+        assert_eq!(mark_questions("O jogo já está pronto.", "pt", true), "O jogo já está pronto?");
+        for same in ["I don't know.", "Eu vou já.", "Wow!", "Well, the map is done and the trees are gone and the water looks strange to me now."] {
+            assert_eq!(mark_questions(same, "en", true), same);
+        }
+    }
+
     #[test]
     #[ignore]
     fn stutters_dry_run() {

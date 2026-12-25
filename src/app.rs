@@ -272,13 +272,15 @@ fn write_piece(engine: &mut Engine, pcm: &[f32], lang: Language, terms: &str, hi
 /// Without a dictation for this long, the model leaves memory (Free memory when idle).
 const FREE_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// Dictated text on its way out: filler words, then your dictionary.
+/// Dictated text on its way out: filler words, question marks, then your dictionary.
+/// `asked`: the voice went up at the end.
 /// Returns it with how many words the dictionary changed.
-fn finish_text(raw: &str, lang: &str, words: &Words) -> (String, u32) {
+fn finish_text(raw: &str, lang: &str, asked: bool, words: &Words) -> (String, u32) {
     if raw.is_empty() {
         return (String::new(), 0);
     }
     let clean = if Settings::load().fillers { crate::text::drop_fillers(raw, lang) } else { raw.to_string() };
+    let clean = crate::text::mark_questions(&clean, lang, asked);
     let text = words.apply(&clean);
     let fixes = crate::words::changed_words(&clean, &text);
     (text, fixes)
@@ -420,7 +422,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         let res = streams.finish(rec.take, &rec.samples_16k, &rec.cuts, lang, hint.as_deref(), &mut write);
                         match res {
                             Ok(d) => {
-                                let (text, fixes) = finish_text(&d.text, d.language, &words);
+                                let (text, fixes) = finish_text(&d.text, d.language, stt::sounds_asked(&rec.samples_16k), &words);
                                 post(main, &events, Event::Text { text, lang: d.language.to_string(), pt_share: d.pt_share, fixes })
                             }
                             Err(e) => {
@@ -447,7 +449,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                     }
                     match res {
                         Ok(t) => {
-                            let (text, fixes) = finish_text(&t.text, t.language, &words);
+                            let (text, fixes) = finish_text(&t.text, t.language, stt::sounds_asked(&rec.samples_16k), &words);
                             post(main, &events, Event::Text { text, lang: t.language.to_string(), pt_share: t.pt_share, fixes })
                         }
                         Err(e) => post(main, &events, Event::Failed(e)),

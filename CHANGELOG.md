@@ -5,6 +5,11 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-25
+
+### Fixed
+- Questions get their question mark more often: when your voice goes up at the end ("My build uses the AI?"), and when the sentence is worded as a question. English and Portuguese.
+
 ## [1.8.0] - 2026-12-25
 
 ### Added
