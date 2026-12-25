@@ -5,6 +5,17 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-25
+
+### Added
+- Leave out filler words (Settings, on by default): um, uh and hum go, and like, you know, tipo, sabes and pronto when they're only filler. English and Portuguese, no AI and no wait. It only removes words, never changes them.
+- Free memory when idle (Settings › Speech engine, on by default): after 10 minutes without dictating the speech model leaves memory, about 1.2 GB on the graphics card. It loads again when you press the talk key, while you talk. Closing the window frees it straight away, and opening the window loads it.
+- Drag the pill anywhere. It snaps to the middle of the screen, to the sides and to its usual spot, with the screen softly blurred while you drag, and stays there after a restart. Holding it still to talk works as before.
+
+### Fixed
+- Dictating into a browser's address bar keeps the space between words. The address bar strips the spaces around anything pasted, so they are typed now.
+- Clicking somewhere else in the text within 20 s of a dictation no longer makes the next one behave as if the cursor hadn't moved (missing space after, or a letter deleted).
+
 ## [1.7.0] - 2026-12-17
 
 ### Added
@@ -55,7 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - "More accurate" is now how every dictation works: Sussurro weighs five possible sentences and keeps the best one. The Experimental section in Settings is gone.
 
-## [Unreleased]
+## [1.8.0] - 2026-12-25
 
 ## [1.6.5] - 2026-12-16
 

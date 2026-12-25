@@ -157,6 +157,8 @@ pub struct Around {
     pub after: String,
     /// Read from a terminal: only the space rule applies.
     pub terminal: bool,
+    /// A browser's address bar: it strips the spaces around anything pasted.
+    pub strips_spaces: bool,
 }
 
 struct Req {
@@ -239,6 +241,20 @@ fn read_element(el: &IUIAutomationElement) -> Option<Around> {
         // Terminals: a prompt before the caret isn't a sentence (see `fit_space`).
         let class = el.CachedClassName().map(|s| s.to_string()).unwrap_or_default();
         let terminal = matches!(class.as_str(), "TermControl" | "ConsoleWindowClass" | "PseudoConsoleWindow");
+        // Chrome, Brave and the like: "OmniboxViewViews", "BraveOmniboxViewViews".
+        let strips_spaces = class.contains("Omnibox");
+        match text_around(el) {
+            Some((before, after)) => Some(Around { before, after, terminal, strips_spaces }),
+            // Not readable, but how to paste there is still worth knowing.
+            None if strips_spaces => Some(Around { before: String::new(), after: String::new(), terminal, strips_spaces }),
+            None => None,
+        }
+    }
+}
+
+/// The text before and after the caret of `el`.
+fn text_around(el: &IUIAutomationElement) -> Option<(String, String)> {
+    unsafe {
         // The selection (the dictation replaces it), or else the caret.
         let tp = el.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok();
         let sel = match tp.as_ref().and_then(selection) {
@@ -257,7 +273,7 @@ fn read_element(el: &IUIAutomationElement) -> Option<Around> {
         a.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, AFTER).ok()?;
         let before = b.GetText(BEFORE * 2).ok()?.to_string();
         let after = a.GetText(AFTER * 2).ok()?.to_string();
-        Some(Around { before, after, terminal })
+        Some((before, after))
     }
 }
 

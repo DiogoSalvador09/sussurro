@@ -505,6 +505,9 @@ fn open_width(text_w: f32) -> f32 {
     LIQ_RIM1 + 2.0 + LIQ_W1 + 9.0 + text_w + 12.0 + LIQ_RIM1
 }
 
+/// Half the round logo at rest, in logical px.
+pub const LOGO_RADIUS: f32 = LIQ_D0 / 2.0 + LIQ_RIM0;
+
 /// Canvas size in device pixels for this label (fixed while it shows, so the window never jumps).
 pub fn liquid_size(scale: f32, text_w: f32) -> (usize, usize) {
     let tw = text_w.max(150.0);

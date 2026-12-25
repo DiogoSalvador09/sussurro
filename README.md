@@ -63,6 +63,8 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Write while I talk** | Long dictations are transcribed in pieces while you speak, so a minute of talking is ready about a quarter of a second after you let go. |
 | **Start and stop sounds** | An optional soft tap when Sussurro starts and stops listening. |
 | **Mutes other audio** | Apps that are playing go quiet while you talk and come back when you stop. Apps you muted yourself stay muted. |
+| **Leave out filler words** | Drops um, uh and hum, and like, you know and tipo when they're only filler, in English and Portuguese. Only removes words, never rewrites them. |
+| **Free memory when idle** | After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, while you talk. |
 | **Smart spacing and capitals** | Reads the text around your cursor: adds a space only when needed, starts lowercase mid-sentence, and skips the full stop if the sentence carries on. Stop mid-sentence and talk again within 20 s, and it picks up where you left off, even in a terminal. |
 | **Stutters written once** | Say the same words twice by accident ("is it, is it possible") and they're written once. Repeats you mean, like "No, no", stay. |
 | **Your look, your language** | Light, dark or follow Windows. The window comes in English or Portuguese (Portugal). Keyboard shortcuts for every page. |
@@ -118,7 +120,7 @@ Time from releasing the talk key to having the text, measured with `sussurro ben
 | 7 s, English | 0.26 s | word-perfect |
 | 12 s, Portuguese | 0.29 s | word-perfect |
 
-Measured on an NVIDIA GeForce RTX 3070 Ti (8 GB) through Vulkan, with the default q8 model (about 0.9 GB of graphics memory). Loading the model takes about 1.5 s once, when Sussurro starts. On the CPU alone it is several times slower.
+Measured on an NVIDIA GeForce RTX 3070 Ti (8 GB) through Vulkan, with the default q8 model (about 0.9 GB of graphics memory). Loading the model takes about 1 to 2 s, when Sussurro starts and on the first dictation after it left memory. On the CPU alone it is several times slower.
 <!-- /BENCH -->
 
 ## Requirements

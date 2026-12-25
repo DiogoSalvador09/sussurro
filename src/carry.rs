@@ -22,6 +22,22 @@ pub struct Last {
     pub open: bool,
     /// It ends on a "." that stood in for a trailing "...": take it back.
     pub dot: bool,
+    /// How it ended, to see that the cursor is still there (`still_there`).
+    pub tail: String,
+}
+
+/// The last letters and digits of `text`: spaces and marks may change on the way in.
+pub fn tail(text: &str) -> String {
+    let t: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    t[t.len().saturating_sub(12)..].iter().collect()
+}
+
+/// Is the cursor still right after the last dictation? A click elsewhere types
+/// nothing, so `carries` can't see it. `before` is the text before the cursor;
+/// when nothing could be read there, it is taken to be.
+pub fn still_there(last: &Last, before: &str) -> bool {
+    let b = tail(before);
+    b.is_empty() || last.tail.is_empty() || b.ends_with(&last.tail) || last.tail.ends_with(&b)
 }
 
 /// Turns a trailing "..." into "." and says whether the sentence was left open.
@@ -62,7 +78,7 @@ mod tests {
     use super::*;
 
     fn last(open: bool, ago: u64, typed: u32) -> Last {
-        Last { window: 7, at: Instant::now() - Duration::from_secs(ago), typed, open, dot: open }
+        Last { window: 7, at: Instant::now() - Duration::from_secs(ago), typed, open, dot: open, tail: tail("what are you") }
     }
 
     #[test]
@@ -83,6 +99,16 @@ mod tests {
         assert!(!carries(Some(&last(true, 3, 5)), 7, now, 6), "a key was typed (Enter too)");
         assert!(!carries(Some(&last(true, 25, 5)), 7, now, 5), "too long ago");
         assert!(!carries(None, 7, now, 5));
+    }
+
+    #[test]
+    fn a_click_elsewhere_ends_the_carry() {
+        let l = last(true, 3, 5);
+        assert!(still_there(&l, "I don't understand what are you"));
+        assert!(still_there(&l, "I don't understand what are you. "));
+        assert!(still_there(&l, ""), "nothing readable: as before");
+        assert!(!still_there(&l, "I don't underst"), "clicked inside a word");
+        assert!(!still_there(&l, "I don't understand what are"));
     }
 
     #[test]

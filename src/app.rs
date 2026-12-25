@@ -168,6 +168,10 @@ pub enum WorkerMsg {
     SetEngine(EnginePref),
     /// Try the model download (or load) again now (tray menu).
     Retry,
+    /// The talk key went down: have the model in memory by the time you stop.
+    Wake,
+    /// The window closed: leave memory now instead of after `FREE_AFTER`.
+    Free,
 }
 
 pub enum Event {
@@ -192,7 +196,7 @@ fn spawn_worker(main: HWND, events: Sender<Event>, pref: EnginePref) -> Sender<W
     let main = main as usize;
     std::thread::Builder::new()
         .name("sussurro-engine".into())
-        .spawn(move || worker(rx, events, main, pref))
+        .spawn(move || worker(rx, events, main, pref, || Settings::load().free_idle.then_some(FREE_AFTER)))
         .expect("worker thread");
     tx
 }
@@ -265,13 +269,30 @@ fn write_piece(engine: &mut Engine, pcm: &[f32], lang: Language, terms: &str, hi
     res
 }
 
-fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EnginePref) {
+/// Without a dictation for this long, the model leaves memory (Free memory when idle).
+const FREE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Dictated text on its way out: filler words, then your dictionary.
+/// Returns it with how many words the dictionary changed.
+fn finish_text(raw: &str, lang: &str, words: &Words) -> (String, u32) {
+    if raw.is_empty() {
+        return (String::new(), 0);
+    }
+    let clean = if Settings::load().fillers { crate::text::drop_fillers(raw, lang) } else { raw.to_string() };
+    let text = words.apply(&clean);
+    let fixes = crate::words::changed_words(&clean, &text);
+    (text, fixes)
+}
+
+/// `free_after`: how long without a dictation until the model leaves memory
+/// (None = never), asked again each time.
+fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EnginePref, free_after: impl Fn() -> Option<Duration>) {
     let mut pref = pref;
     let mut failures = 0usize;
     // Pieces already written, kept across an engine reload.
     let mut streams = crate::stream::Streams::default();
     loop {
-        let mut engine = match prepare(pref, &events, main) {
+        let engine = match prepare(pref, &events, main) {
             Ok(e) => {
                 failures = 0;
                 e
@@ -297,7 +318,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                             post(main, &events, Event::Failed("The speech model isn't ready yet".into()))
                         }
                         // The final recording carries all the audio: pieces can wait.
-                        Ok(WorkerMsg::Chunk(_)) => {}
+                        Ok(WorkerMsg::Chunk(_) | WorkerMsg::Wake | WorkerMsg::Free) => {}
                         Ok(WorkerMsg::SetEngine(p)) => {
                             pref = p;
                             break;
@@ -310,19 +331,65 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
             }
         };
 
+        // None = freed while idle.
+        let mut slot = Some(engine);
         loop {
-            let Ok(msg) = rx.recv() else { return };
-            match msg {
-                WorkerMsg::Retry => {}
-                WorkerMsg::SetEngine(p) => {
-                    if p == pref {
+            let wait = if slot.is_some() { free_after() } else { None };
+            let msg = match wait {
+                Some(w) => match rx.recv_timeout(w) {
+                    Ok(m) => m,
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Still "ready" to the window: the next key press brings it back.
+                        if free_after().is_some() {
+                            slot = None;
+                        }
                         continue;
                     }
-                    pref = p;
-                    // Free the old one (graphics memory) before loading the new one.
-                    drop(engine);
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => return,
+                },
+            };
+            if slot.is_none() && matches!(msg, WorkerMsg::Wake | WorkerMsg::Chunk(_) | WorkerMsg::Audio { .. }) {
+                post(main, &events, Event::Loading);
+                // No warm-up pass: your own words are next.
+                match load_engine(pref) {
+                    Ok(e) => {
+                        post(main, &events, Event::Ready { backend: e.backend, gpu: e.gpu_name.clone() });
+                        slot = Some(e);
+                    }
+                    Err(e) => {
+                        // Answer the recording, then start over (the file may need a new download).
+                        if let WorkerMsg::Audio { rec, .. } = msg {
+                            streams.forget(rec.take);
+                            post(main, &events, Event::Failed(e));
+                        }
+                        break;
+                    }
+                }
+            }
+            let engine = match (&msg, &mut slot) {
+                (WorkerMsg::SetEngine(p), _) => {
+                    if *p == pref {
+                        continue;
+                    }
+                    pref = *p;
+                    // Leaving the loop frees the old one (graphics memory) before loading the new one.
                     break;
                 }
+                (WorkerMsg::Free, s) => {
+                    if free_after().is_some() {
+                        *s = None;
+                    }
+                    continue;
+                }
+                (WorkerMsg::Retry | WorkerMsg::Wake, _) | (_, None) => continue,
+                (_, Some(e)) => e,
+            };
+            match msg {
+                WorkerMsg::Retry | WorkerMsg::Wake | WorkerMsg::Free | WorkerMsg::SetEngine(_) => {}
                 WorkerMsg::Chunk(c) => {
                     let take = c.tag.take;
                     // Thrown away meanwhile: skip it, a new dictation shouldn't wait.
@@ -333,7 +400,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                     let terms = Words::load().prompt_terms();
                     let app = c.tag.app.clone();
                     let mut write = |pcm: &[f32], l: Language, h: Option<&str>, before: &str| {
-                        write_piece(&mut engine, pcm, l, &terms, h, before, main, &events)
+                        write_piece(engine, pcm, l, &terms, h, before, main, &events)
                     };
                     streams.piece(take, c.index, &c.samples_16k, c.tag.lang, || history::recent_lang(&app, 15 * 60 * 1000), &mut write);
                 }
@@ -348,13 +415,12 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         let words = Words::load();
                         let terms = words.prompt_terms();
                         let mut write = |pcm: &[f32], l: Language, h: Option<&str>, before: &str| {
-                            write_piece(&mut engine, pcm, l, &terms, h, before, main, &events)
+                            write_piece(engine, pcm, l, &terms, h, before, main, &events)
                         };
                         let res = streams.finish(rec.take, &rec.samples_16k, &rec.cuts, lang, hint.as_deref(), &mut write);
                         match res {
                             Ok(d) => {
-                                let text = if d.text.is_empty() { d.text.clone() } else { words.apply(&d.text) };
-                                let fixes = crate::words::changed_words(&d.text, &text);
+                                let (text, fixes) = finish_text(&d.text, d.language, &words);
                                 post(main, &events, Event::Text { text, lang: d.language.to_string(), pt_share: d.pt_share, fixes })
                             }
                             Err(e) => {
@@ -374,15 +440,14 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                     if res.is_err() && engine.backend == Backend::Gpu {
                         // GPU trouble mid-session: switch to the CPU and try once more.
                         if let Ok(cpu) = Engine::load(&config::model_path(), Backend::Cpu) {
-                            engine = cpu;
+                            *engine = cpu;
                             post(main, &events, Event::Ready { backend: Backend::Cpu, gpu: None });
                             res = engine.transcribe_hinted(&rec.samples_16k, lang, &terms, hint.as_deref());
                         }
                     }
                     match res {
                         Ok(t) => {
-                            let text = if t.text.is_empty() { t.text.clone() } else { words.apply(&t.text) };
-                            let fixes = crate::words::changed_words(&t.text, &text);
+                            let (text, fixes) = finish_text(&t.text, t.language, &words);
                             post(main, &events, Event::Text { text, lang: t.language.to_string(), pt_share: t.pt_share, fixes })
                         }
                         Err(e) => post(main, &events, Event::Failed(e)),
@@ -426,6 +491,12 @@ pub struct Pill {
     hov: f32,
     /// Gathering into one grey dot for a notice, eased.
     notice: f32,
+    /// Where it was dragged to; None = bottom centre.
+    spot: Option<crate::pillpos::Spot>,
+    /// Being dragged right now.
+    drag: Option<Drag>,
+    /// The screen it was dropped on, until another window comes to the front.
+    screen: Option<HMONITOR>,
     /// "Hide for 1 hour".
     hidden_until: Option<Instant>,
 }
@@ -439,6 +510,12 @@ const PILL_SIZE: f32 = 0.9;
 /// The dots pill draws these; loading and downloading keep the capsule with a label.
 fn is_liquid(state: &Option<PillState>) -> bool {
     !matches!(state, Some(PillState::Loading) | Some(PillState::Downloading(_)))
+}
+
+struct Drag {
+    /// From the pointer to the pill's middle.
+    grab: (f32, f32),
+    blur: crate::pillpos::Blur,
 }
 
 impl Pill {
@@ -470,7 +547,7 @@ impl Pill {
                 ex, class.as_ptr(), title.as_ptr(), WS_POPUP,
                 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null(),
             );
-            Pill { hwnd, state: None, since: Instant::now(), bars: [0.0; BARS], opacity: 0.0, fading_out: false, topmost, idle: false, open: 0.0, level: 0.0, clock: 0.0, last: Instant::now(), shown: false, flat: 0.0, label: String::new(), label_mask: None, label_fade: 0.0, text_w: 0.0, closing_fast: false, hover: false, hov: 0.0, notice: 0.0, hidden_until: None }
+            Pill { hwnd, state: None, since: Instant::now(), bars: [0.0; BARS], opacity: 0.0, fading_out: false, topmost, idle: false, open: 0.0, level: 0.0, clock: 0.0, last: Instant::now(), shown: false, flat: 0.0, label: String::new(), label_mask: None, label_fade: 0.0, text_w: 0.0, closing_fast: false, hover: false, hov: 0.0, notice: 0.0, hidden_until: None, spot: crate::pillpos::load(), drag: None, screen: None }
         }
     }
 
@@ -696,19 +773,91 @@ impl Pill {
         true
     }
 
-    fn present(&self, c: &render::Canvas, slide: i32) {
+    fn dpi_scale(&self) -> f32 {
+        unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0
+    }
+
+    /// The work area of the screen it belongs on: the one it was just dropped
+    /// on, or the one you are working on.
+    fn area(&self) -> RECT {
         unsafe {
-            // Bottom centre of the screen you are working on, above the taskbar.
-            let fg = GetForegroundWindow();
-            let mon = MonitorFromWindow(if fg.is_null() { self.hwnd } else { fg }, MONITOR_DEFAULTTOPRIMARY);
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if self.screen.is_some_and(|m| GetMonitorInfoW(m, &mut mi) != 0) {
+                return mi.rcWork;
+            }
+            let fg = GetForegroundWindow();
+            let mon = MonitorFromWindow(if fg.is_null() { self.hwnd } else { fg }, MONITOR_DEFAULTTOPRIMARY);
             GetMonitorInfoW(mon, &mut mi);
-            let scale = GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0;
+            mi.rcWork
+        }
+    }
+
+    /// The top left corner for a picture of `w` by `h`: where it was dragged
+    /// to, or bottom centre above the taskbar.
+    fn place(&self, w: i32, h: i32) -> (i32, i32) {
+        let area = self.area();
+        let Some(spot) = self.spot else {
+            return ((area.left + area.right) / 2 - w / 2, area.bottom - h - (22.0 * self.dpi_scale()) as i32);
+        };
+        // The round logo may sit right at a side; the open pill needs more room.
+        let r = render::LOGO_RADIUS * self.dpi_scale() * PILL_SIZE;
+        let open = if is_liquid(&self.state) { self.open } else { 1.0 };
+        let half = |full: i32| r + (full as f32 / 2.0 - r) * open;
+        let (x, y) = crate::pillpos::from_spot(spot, &area, half(w), half(h));
+        ((x - w as f32 / 2.0).round() as i32, (y - h as f32 / 2.0).round() as i32)
+    }
+
+    fn size(&self) -> (i32, i32, RECT) {
+        let mut r: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(self.hwnd, &mut r) };
+        (r.right - r.left, r.bottom - r.top, r)
+    }
+
+    /// Picks the pill up with the pointer at `at`.
+    fn drag_start(&mut self, at: POINT) {
+        let (_, _, r) = self.size();
+        let mid = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+        self.drag = Some(Drag { grab: (mid.0 - at.x as f32, mid.1 - at.y as f32), blur: crate::pillpos::Blur::new() });
+    }
+
+    /// The pointer moved to `at` with the pill in hand. Only moves the window:
+    /// nothing is drawn again.
+    fn drag_to(&mut self, at: POINT) {
+        let Some(grab) = self.drag.as_ref().map(|d| d.grab) else { return };
+        self.screen = Some(unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) });
+        let (area, scale) = (self.area(), self.dpi_scale());
+        let (w, h, now) = self.size();
+        let (_, resting_h) = render::liquid_size(scale * PILL_SIZE, self.text_w);
+        let home_y = area.bottom as f32 - (22.0 * scale).trunc() - resting_h as f32 / 2.0;
+        let s = crate::pillpos::snap(at.x as f32 + grab.0, at.y as f32 + grab.1, &area, home_y, render::LOGO_RADIUS * scale * PILL_SIZE, scale);
+        self.spot = if s.home { None } else { Some(crate::pillpos::to_spot(s.x, s.y, &area)) };
+        let (x, y) = self.place(w, h);
+        if let Some(d) = &mut self.drag {
+            let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if self.screen.is_some_and(|m| unsafe { GetMonitorInfoW(m, &mut mi) } != 0) {
+                d.blur.cover(&mi.rcMonitor, self.hwnd);
+            }
+        }
+        if (x, y) != (now.left, now.top) {
+            unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+    }
+
+    /// Lets go: it stays here, also after a restart.
+    fn drag_end(&mut self) {
+        if self.drag.take().is_some() {
+            crate::pillpos::save(self.spot);
+        }
+    }
+
+    fn present(&self, c: &render::Canvas, slide: i32) {
+        unsafe {
             let w = c.w as i32;
             let h = c.h as i32;
-            let x = (mi.rcWork.left + mi.rcWork.right) / 2 - w / 2;
-            let y = mi.rcWork.bottom - h - (22.0 * scale) as i32 + slide;
+            let (x, y) = self.place(w, h);
+            let y = y + slide;
 
             let screen = GetDC(std::ptr::null_mut());
             let mem = CreateCompatibleDC(screen);
@@ -771,7 +920,10 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             unsafe { TrackMouseEvent(&mut tme) };
-            pill_app(&mut |app| app.pill.set_hover(true));
+            pill_app(&mut |app| {
+                app.pill.set_hover(true);
+                app.on_pill_drag();
+            });
             0
         }
         PILL_MOUSE_LEAVE => {
@@ -797,6 +949,10 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_CAPTURECHANGED => {
             if PILL_HELD.with(|h| h.replace(false)) {
                 pill_app(&mut |app| {
+                    if app.press.take().is_some_and(|p| p.recording) || app.pill.drag.is_some() {
+                        app.pill.drag_end();
+                        return;
+                    }
                     if app.flow.recording {
                         app.cut_recording();
                     }
@@ -814,7 +970,12 @@ unsafe extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         follow_focus::MOVED => {
             // Another window came to the front (maybe on another screen): move now.
-            pill_app(&mut |app| app.pill.idle_tick());
+            pill_app(&mut |app| {
+                if app.pill.drag.is_none() {
+                    app.pill.screen = None;
+                }
+                app.pill.idle_tick();
+            });
             0
         }
         WM_TIMER if wp == TIMER_IDLE => {
@@ -963,8 +1124,23 @@ struct PendingRestore {
     streak: u32,
 }
 
+/// The mouse went down on the pill.
+struct Press {
+    at: POINT,
+    since: Instant,
+    /// Already listening then (hands-free), so a drag doesn't stop it.
+    recording: bool,
+}
+
+/// Moving this far with the button down is a drag (at 100% scale)...
+const DRAG_AFTER_PX: f32 = 6.0;
+/// ...if it starts this soon after pressing. Later, you're holding it to talk.
+const DRAG_WITHIN: Duration = Duration::from_millis(700);
+
 struct App {
     main: HWND,
+    /// The mouse button is down on the pill.
+    press: Option<Press>,
     pill: Pill,
     recorder: Recorder,
     worker: Sender<WorkerMsg>,
@@ -1250,12 +1426,49 @@ impl App {
     }
 
     /// Mouse held on the pill: talk while it's down, write when it comes up.
+    /// Moved right after pressing, it's a drag instead.
     fn on_pill_press(&mut self, down: bool) {
+        if down {
+            let mut at = POINT { x: 0, y: 0 };
+            unsafe { GetCursorPos(&mut at) };
+            self.press = Some(Press { at, since: Instant::now(), recording: self.flow.recording });
+        } else {
+            self.press = None;
+            if self.pill.drag.is_some() {
+                self.pill.drag_end();
+                return;
+            }
+        }
         if down && !self.flow.recording {
             self.on_hotkey(Action::Start);
         } else if !down && self.flow.recording {
             self.on_hotkey(Action::Stop);
         }
+    }
+
+    /// The mouse moved over the pill: with the button down it may be a drag.
+    fn on_pill_drag(&mut self) {
+        let Some(p) = &self.press else { return };
+        let (from, recording) = (p.at, p.recording);
+        let mut at = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut at) };
+        if self.pill.drag.is_none() {
+            let far = (DRAG_AFTER_PX * self.pill.dpi_scale()) as i32;
+            if (at.x - from.x).abs().max((at.y - from.y).abs()) < far {
+                return;
+            }
+            // Held still for a while first: you're talking, so the words are safe.
+            if !recording && p.since.elapsed() > DRAG_WITHIN {
+                return;
+            }
+            self.pill.drag_start(from);
+            if !recording {
+                // The press had started listening: it was never meant to.
+                self.ticked = false;
+                self.drop_recording();
+            }
+        }
+        self.pill.drag_to(at);
     }
 
     fn on_lock(&mut self) {
@@ -1289,6 +1502,8 @@ impl App {
                     }
                     _ => {}
                 }
+                // Loads the model while you talk, if it left memory.
+                let _ = self.worker.send(WorkerMsg::Wake);
                 unsafe { KillTimer(self.main, TIMER_NOTICE) };
                 // Stop watching the last dictation's box before this one is written.
                 crate::uia::cancel();
@@ -1389,7 +1604,8 @@ impl App {
                 if self.pill.state == Some(PillState::Loading) {
                     self.pill.show(PillState::Transcribing);
                 }
-                if first && FIRST_RUN.with(|f| *f.borrow()) {
+                // Once: the model also comes back after being freed while idle.
+                if first && FIRST_RUN.with(|f| f.replace(false)) {
                     let how = format!("Hold {}, talk, let go.", self.settings.talk_key.label());
                     self.update_tray(Some(("Sussurro is ready", &how)));
                 } else {
@@ -1509,8 +1725,14 @@ impl App {
         let (text, open, dot) = crate::carry::finish(&text);
         let window = unsafe { GetForegroundWindow() } as isize;
         let now = Instant::now();
+        let around = if self.settings.smart_text { crate::context::around_caret(crate::context::BUDGET) } else { None };
         let carries = self.settings.smart_text
-            && crate::carry::carries(self.carry.as_ref(), window, now, crate::hotkey::typed_count());
+            && crate::carry::carries(self.carry.as_ref(), window, now, crate::hotkey::typed_count())
+            // A terminal's screen text wraps and has prompts: not comparable.
+            && match (&around, &self.carry) {
+                (Some(a), Some(l)) if !a.terminal => crate::carry::still_there(l, &a.before),
+                _ => true,
+            };
         // Carry on the sentence left open a moment ago (taking back its full
         // stop), or fit it to the text around the cursor.
         let take_back = carries && self.carry.as_ref().is_some_and(|l| l.dot);
@@ -1518,11 +1740,12 @@ impl App {
             let keep = keep_words();
             let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
             crate::carry::continue_text(&text, &keep)
-        } else if self.settings.smart_text {
-            fit_to_caret(text)
+        } else if let Some(a) = &around {
+            fit_to_caret(text, a)
         } else {
             text
         };
+        let strips = around.is_some_and(|a| a.strips_spaces);
         if text.trim().is_empty() {
             self.settle_pill();
             return;
@@ -1533,7 +1756,7 @@ impl App {
         // History keeps what went in (without the spacing added around it).
         let kept = text.trim().to_string();
         self.last_text = Some(kept.clone());
-        self.carry = Some(crate::carry::Last { window, at: now, typed: crate::hotkey::typed_count(), open, dot });
+        self.carry = Some(crate::carry::Last { window, at: now, typed: crate::hotkey::typed_count(), open, dot, tail: crate::carry::tail(&kept) });
         self.settle_pill();
         if self.settings.keep_history {
             history::append(&history::Entry {
@@ -1552,8 +1775,10 @@ impl App {
             // A restore still pending from the last dictation: finish it first.
             self.do_restore();
             let saved = paste::save(self.main);
-            match paste::set_text(self.main, &text) {
-                Some(seq) if paste::send_ctrl_v() => {
+            let (lead, trail) = (strips && text.starts_with(' '), strips && text.ends_with(' '));
+            let body = if strips { text.trim() } else { text.as_str() };
+            match paste::set_text(self.main, body) {
+                Some(seq) if paste::send_ctrl_v_with_spaces(lead, trail) => {
                     if let Some(saved) = saved {
                         let target = unsafe { GetForegroundWindow() };
                         self.restore = Some(PendingRestore { saved, seq, target, since: Instant::now(), streak: 0 });
@@ -1601,6 +1826,16 @@ impl App {
         }
     }
 
+    /// The window opened or closed: the model comes or goes with it.
+    fn on_window(&mut self, open: bool) {
+        if open {
+            let _ = self.worker.send(WorkerMsg::Wake);
+        } else if self.flow.phase(self.paste.is_some()) == Phase::Idle {
+            // Mid-dictation it stays, and leaves after `FREE_AFTER` as usual.
+            let _ = self.worker.send(WorkerMsg::Free);
+        }
+    }
+
     /// The window changed settings: pick them up without a restart.
     fn reload(&mut self) {
         let new = Settings::load();
@@ -1644,8 +1879,7 @@ fn keep_words() -> Vec<String> {
         .collect()
 }
 
-fn fit_to_caret(text: String) -> String {
-    let Some(around) = crate::context::around_caret(crate::context::BUDGET) else { return text };
+fn fit_to_caret(text: String, around: &crate::context::Around) -> String {
     if around.terminal {
         return crate::context::fit_space(&around.before, &text);
     }
@@ -1901,7 +2135,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => {
             let reload = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.reload_msg)));
             if reload == Some(msg) && msg != 0 {
-                with_app(&mut |app| app.reload());
+                with_app(&mut |app| match wp {
+                    config::WINDOW_OPENED => app.on_window(true),
+                    config::WINDOW_CLOSED => app.on_window(false),
+                    _ => app.reload(),
+                });
                 return 0;
             }
             let tb = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|x| x.taskbar_created)));
@@ -2005,6 +2243,7 @@ pub fn run() -> i32 {
 
     let app = App {
         main,
+        press: None,
         pill,
         recorder,
         worker,
@@ -2127,6 +2366,121 @@ pub fn main_hwnd_for_tests(instance: HINSTANCE) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drags a real pill window of its own around (never focused, gone in a
+    /// second): it lands where asked, snaps, and stays there. SUSSURRO_DATA
+    /// must point at a scratch folder. SUSSURRO_DRAG_HOLD=<ms> pauses at the middle.
+    #[test]
+    #[ignore]
+    fn pill_drags_and_snaps() {
+        let dir = std::env::var("SUSSURRO_DATA").expect("a scratch SUSSURRO_DATA");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hold = std::env::var("SUSSURRO_DRAG_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        unsafe {
+            windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut pill = Pill::create(GetModuleHandleW(std::ptr::null()), true);
+            pill.spot = None;
+            pill.idle = true;
+            pill.idle_tick();
+            let mid = |p: &Pill| {
+                let (_, _, r) = p.size();
+                ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+            };
+            let (home, area) = (mid(&pill), pill.area());
+            let (cx, cy) = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+            let near = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1;
+            let to = |x, y| POINT { x, y };
+            let pump = |ms: u64| {
+                let end = Instant::now() + Duration::from_millis(ms);
+                let mut m: MSG = std::mem::zeroed();
+                while Instant::now() < end {
+                    while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            };
+            pill.drag_start(to(home.0 + 4, home.1 - 3));
+            pill.drag_to(to(area.left + 400, area.top + 300));
+            assert!(near(mid(&pill), (area.left + 396, area.top + 303)), "follows the pointer: {:?}", mid(&pill));
+            pill.drag_to(to(cx + 14, cy - 12));
+            assert!(near(mid(&pill), (cx, cy)), "snaps to the middle: {:?}", mid(&pill));
+            pump(hold);
+            pill.drag_end();
+            pump(400);
+            let blur = FindWindowW(wide("sussurro_blur").as_ptr(), std::ptr::null());
+            assert!(blur.is_null(), "the blur is gone after letting go");
+            pill.idle_tick();
+            assert!(near(mid(&pill), (cx, cy)), "stays after a redraw: {:?}", mid(&pill));
+            assert!(crate::pillpos::load().is_some(), "remembered");
+            pill.drag_start(to(cx, cy));
+            pill.drag_to(to(home.0 + 9, home.1 - 9));
+            pill.drag_end();
+            pill.idle_tick();
+            assert!(near(mid(&pill), home) && pill.spot.is_none(), "back home: {:?} vs {home:?}", mid(&pill));
+            assert!(crate::pillpos::load().is_none(), "nothing left to remember");
+            DestroyWindow(pill.hwnd);
+        }
+    }
+
+    /// The real model leaves memory when idle and comes back on the talk key:
+    /// SUSSURRO_TEST_WAV=<clip.wav>, needs the model file. Prints the timings.
+    #[test]
+    #[ignore]
+    fn model_leaves_and_comes_back() {
+        let Ok(wav) = std::env::var("SUSSURRO_TEST_WAV") else { return };
+        let vram = || {
+            std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.used", "--format=csv,noheader"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+        };
+        let (pcm, _) = audio::read_wav_16k(std::path::Path::new(&wav)).unwrap();
+        let (tx, rx) = channel::<WorkerMsg>();
+        let (ev_tx, ev) = channel::<Event>();
+        println!("before start     {}", vram());
+        let h = std::thread::spawn(move || worker(rx, ev_tx, 0, EnginePref::Auto, || Some(Duration::from_millis(1500))));
+        let text = |tx: &Sender<WorkerMsg>| {
+            let t0 = Instant::now();
+            let rec = audio::Recording { samples_16k: pcm.clone(), error: None, take: 0, cuts: Vec::new() };
+            tx.send(WorkerMsg::Audio { rec, lang: Language::English, hint: None }).unwrap();
+            let mut loads = 0;
+            loop {
+                match ev.recv_timeout(Duration::from_secs(60)).expect("an answer") {
+                    Event::Text { text, .. } => return (text, loads, t0.elapsed()),
+                    Event::Loading => loads += 1,
+                    Event::Failed(e) | Event::ModelError(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+        };
+        let (first, _, _) = text(&tx);
+        assert!(!first.is_empty());
+        let (warm, loads, took) = text(&tx);
+        assert_eq!((&warm, loads), (&first, 0), "still loaded");
+        println!("loaded           {}, answer in {took:?}", vram());
+        for (name, talk) in [("instant clip", 0), ("0.5 s of talking", 500), ("1.4 s of talking", 1400)] {
+            std::thread::sleep(Duration::from_millis(3000));
+            println!("idle, freed      {}", vram());
+            tx.send(WorkerMsg::Wake).unwrap();
+            std::thread::sleep(Duration::from_millis(talk));
+            let (again, loads, took) = text(&tx);
+            assert_eq!((&again, loads), (&first, 1), "came back once, same text");
+            println!("{name:<16} answer {took:?} after letting go, {}", vram());
+        }
+        // The window closing frees it at once, and opening brings it back.
+        tx.send(WorkerMsg::Free).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        println!("window closed    {}", vram());
+        tx.send(WorkerMsg::Wake).unwrap();
+        std::thread::sleep(Duration::from_millis(1300));
+        println!("window opened    {}", vram());
+        // Changing the processor while freed still answers.
+        std::thread::sleep(Duration::from_millis(3000));
+        tx.send(WorkerMsg::SetEngine(EnginePref::Auto)).unwrap();
+        tx.send(WorkerMsg::Retry).unwrap();
+        assert_eq!(text(&tx).0, first);
+        drop(tx);
+        h.join().unwrap();
+        println!("closed           {}", vram());
+    }
 
     #[test]
     fn flow_never_leaves_the_mic_open() {

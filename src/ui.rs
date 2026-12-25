@@ -2677,6 +2677,12 @@ impl Hub {
                     changed |= switch(ui, &p, &mut smart);
                 });
                 self.settings.smart_text = smart;
+
+                let mut fillers = self.settings.fillers;
+                setting_row(ui, &p, false, t("Leave out filler words"), t("Drops um, uh and hum, and like, you know and tipo when they're only filler. Your other words stay as you said them."), |ui| {
+                    changed |= switch(ui, &p, &mut fillers);
+                });
+                self.settings.fillers = fillers;
             });
 
             group(ui, &p, t("Speech engine"), |ui| {
@@ -2691,6 +2697,12 @@ impl Hub {
                     changed |= switch(ui, &p, &mut stream);
                 });
                 self.settings.stream = stream;
+
+                let mut free = self.settings.free_idle;
+                setting_row(ui, &p, false, t("Free memory when idle"), t("After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, so the first dictation can take a second or two longer."), |ui| {
+                    changed |= switch(ui, &p, &mut free);
+                });
+                self.settings.free_idle = free;
             });
 
             let mut look = false;
@@ -4246,6 +4258,14 @@ pub fn run() -> i32 {
             return 0;
         }
     }
+    // The model is in memory while the window is open, and leaves when it closes.
+    config::tell_engine(config::WINDOW_OPENED);
+    let code = run_window();
+    config::tell_engine(config::WINDOW_CLOSED);
+    code
+}
+
+fn run_window() -> i32 {
     // Mica needs a see-through window, and wgpu only gives one on Windows through
     // DX12 drawing into a DirectComposition visual. If that can't start, open the
     // window the usual way with a solid sidebar.

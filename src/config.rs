@@ -324,6 +324,11 @@ pub struct Settings {
     /// Fit the text to where the cursor is: spacing, a lowercase start
     /// mid-sentence, no closing full stop when the sentence carries on.
     pub smart_text: bool,
+    /// Leave out "um", "uh", "hum" and filler "like", "you know", "tipo".
+    pub fillers: bool,
+    /// Free the model's memory after a while without dictating; it loads again
+    /// the moment you press the talk key.
+    pub free_idle: bool,
     /// The window's colours.
     pub theme: Theme,
     /// The window's language.
@@ -364,6 +369,8 @@ impl Default for Settings {
             mute_audio: true,
             pill_idle: false,
             smart_text: true,
+            fillers: true,
+            free_idle: true,
             theme: Theme::System,
             ui_lang: UiLang::System,
         }
@@ -427,6 +434,10 @@ impl Settings {
                 ("pill_idle", "off") => s.pill_idle = false,
                 ("smart_text", "on") => s.smart_text = true,
                 ("smart_text", "off") => s.smart_text = false,
+                ("fillers", "on") => s.fillers = true,
+                ("fillers", "off") => s.fillers = false,
+                ("free_idle", "on") => s.free_idle = true,
+                ("free_idle", "off") => s.free_idle = false,
                 ("theme", "system") => s.theme = Theme::System,
                 ("theme", "light") => s.theme = Theme::Light,
                 ("theme", "dark") => s.theme = Theme::Dark,
@@ -484,7 +495,7 @@ impl Settings {
             UiLang::English => "en",
             UiLang::Portuguese => "pt",
         };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\n", pill_idle = if self.pill_idle { "on" } else { "off" })
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\nfillers={fillers}\nfree_idle={free_idle}\n", pill_idle = if self.pill_idle { "on" } else { "off" }, fillers = if self.fillers { "on" } else { "off" }, free_idle = if self.free_idle { "on" } else { "off" })
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -537,6 +548,12 @@ impl Settings {
         if mine.smart_text != base.smart_text {
             out.smart_text = mine.smart_text;
         }
+        if mine.fillers != base.fillers {
+            out.fillers = mine.fillers;
+        }
+        if mine.free_idle != base.free_idle {
+            out.free_idle = mine.free_idle;
+        }
         if mine.theme != base.theme {
             out.theme = mine.theme;
         }
@@ -547,8 +564,20 @@ impl Settings {
     }
 }
 
+/// What the reload message says in WPARAM.
+pub const RELOAD_SETTINGS: usize = 0;
+/// The window opened: have the model in memory.
+pub const WINDOW_OPENED: usize = 1;
+/// The window closed: the model can leave memory now.
+pub const WINDOW_CLOSED: usize = 2;
+
 /// Tells a running engine to re-read settings and words. Returns false when none is running.
 pub fn notify_engine() -> bool {
+    tell_engine(RELOAD_SETTINGS)
+}
+
+/// Sends a running engine one of the messages above. Returns false when none is running.
+pub fn tell_engine(what: usize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, RegisterWindowMessageW};
     let class: Vec<u16> = ENGINE_CLASS.encode_utf16().chain(Some(0)).collect();
     let msg: Vec<u16> = RELOAD_MESSAGE.encode_utf16().chain(Some(0)).collect();
@@ -558,7 +587,7 @@ pub fn notify_engine() -> bool {
             return false;
         }
         let id = RegisterWindowMessageW(msg.as_ptr());
-        PostMessageW(hwnd, id, 0, 0);
+        PostMessageW(hwnd, id, what, 0);
     }
     true
 }
@@ -722,6 +751,20 @@ mod tests {
         assert!(approved_flag_on(0x06));
         assert!(!approved_flag_on(0x03));
         assert!(!approved_flag_on(0x07));
+    }
+
+    #[test]
+    fn fillers_and_free_idle_round_trip_and_merge() {
+        let d = Settings::parse("");
+        assert!(d.fillers && d.free_idle);
+        let mut mine = d.clone();
+        mine.fillers = false;
+        let back = Settings::parse(&mine.to_ini());
+        assert!(!back.fillers && back.free_idle);
+        let mut disk = d.clone();
+        disk.free_idle = false;
+        let out = Settings::merged(&d, &mine, disk);
+        assert!(!out.fillers && !out.free_idle);
     }
 
     #[test]

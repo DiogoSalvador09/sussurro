@@ -30,6 +30,7 @@ mod keycapture;
 mod livelevel;
 mod model;
 mod paste;
+mod pillpos;
 mod render;
 mod selftest;
 mod sounds;

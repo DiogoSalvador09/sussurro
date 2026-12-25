@@ -203,6 +203,101 @@ pub fn drop_stutters(s: &str) -> String {
     words.join(" ")
 }
 
+/// Sounds of hesitation. "um" is a word in Portuguese, so each language has its own.
+const HESITATION_EN: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "hmm"];
+const HESITATION_PT: &[&str] = &["hum", "humm", "hmm", "uh", "uhm", "ãh", "ahn"];
+/// Real words that are filler only when fenced by commas: "to be, like, bigger".
+const FENCED_EN: &[&[&str]] = &[&["you", "know"], &["like"]];
+const FENCED_PT: &[&[&str]] = &[&["tipo"], &["sabes"], &["pronto"], &["ah"]];
+/// Words that open a clause: the comma before the filler stays for them.
+const OPENS_CLAUSE: &[&str] = &[
+    "i", "i'm", "it", "it's", "you", "we", "they", "he", "she", "if", "but", "because", "when", "so", "there's", "that's",
+    "you're", "we're", "they're", "he's", "she's", "i've", "i'll", "please", "don't", "come",
+    "eu", "ele", "ela", "nós", "eles", "elas", "se", "mas", "porque", "quando", "então",
+];
+/// After these the comma was only there for the filler.
+const LEADS_ON: &[&str] = &["and", "but", "or", "because", "that", "if", "when", "e", "mas", "ou", "porque", "que", "se", "quando"];
+
+/// Leaves out filler: "I want it to be, like, um, bigger" -> "I want it to be
+/// bigger". Only ever removes words, never changes or adds one, and when a word
+/// could be meant ("I like it", "que tipo de letra") it stays.
+pub fn drop_fillers(s: &str, lang: &str) -> String {
+    let pt = lang == "pt";
+    let (sounds, fenced) = if pt { (HESITATION_PT, FENCED_PT) } else { (HESITATION_EN, FENCED_EN) };
+    let core = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    // A plain word with only punctuation after it (not "um", (um) or UM).
+    let plain = |w: &str| w.starts_with(char::is_alphanumeric) && !(w.chars().count() > 1 && w.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase));
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    let mut dropped = false;
+    let mut i = 0;
+    while i < words.len() {
+        // A run of fillers: "like, um, you know,".
+        let mut j = i;
+        while j < words.len() {
+            let w = core(words[j]);
+            let next = words.get(j + 1).map(|w| core(w)).unwrap_or_default();
+            if plain(words[j]) && sounds.contains(&w.as_str()) && !matches!(next.as_str(), "huh" | "oh") {
+                j += 1;
+                continue;
+            }
+            let open = if j > i { true } else { out.last().is_some_and(|p| p.ends_with(',')) };
+            let hit = fenced.iter().find(|f| {
+                words.len() >= j + f.len()
+                    && f.iter().enumerate().all(|(k, x)| core(words[j + k]) == *x && plain(words[j + k]))
+                    && words[j + f.len() - 1].ends_with(',')
+                    // "look, like, and share": a list, not filler.
+                    && !words.get(j + f.len()).is_some_and(|n| ["and", "or", "e", "ou"].contains(&core(n).as_str()))
+            });
+            match hit {
+                Some(f) if open => j += f.len(),
+                _ => break,
+            }
+        }
+        if j == i {
+            out.push(words[i].to_string());
+            i += 1;
+            continue;
+        }
+        dropped = true;
+        let tail: String = words[j - 1].chars().skip_while(|c| c.is_alphanumeric()).collect();
+        let next = words.get(j).map(|w| core(w)).unwrap_or_default();
+        if let Some(prev) = out.last_mut() {
+            if tail.contains(['.', '?', '!']) {
+                let keep = prev.trim_end_matches(',').len();
+                prev.truncate(keep);
+                if !prev.ends_with(['.', '?', '!']) {
+                    prev.push_str(&tail);
+                }
+            } else if prev.ends_with(',') && tail == "," {
+                let comma = OPENS_CLAUSE.contains(&next.as_str()) && !LEADS_ON.contains(&core(prev).as_str());
+                if !comma {
+                    prev.pop();
+                }
+            }
+        }
+        let starts = out.last().is_none_or(|p| p.ends_with(['.', '?', '!']));
+        let capital = words[i].starts_with(char::is_uppercase);
+        i = j;
+        // The next word starts the sentence now.
+        if starts && capital && i < words.len() {
+            let mut c = words[i].chars();
+            let first: String = c.next().map(|f| f.to_uppercase().collect()).unwrap_or_default();
+            // Unless it's filler itself, seen on the next turn.
+            if !sounds.contains(&core(words[i]).as_str()) {
+                out.push(format!("{first}{}", c.as_str()));
+                i += 1;
+            }
+        }
+    }
+    // Nothing but "Hmm.": then it was meant.
+    if !dropped || out.is_empty() {
+        return s.to_string();
+    }
+    // "and, uh, and do it" is a stutter once the "uh" is gone.
+    drop_stutters(&out.join(" "))
+}
+
 /// Whisper writes a pause as "...". In the middle of a sentence it goes (or
 /// becomes a full stop before a capital); at the start it goes; at the end it
 /// stays "..." so the next dictation can carry the sentence on (see carry.rs).
@@ -318,6 +413,76 @@ mod tests {
         assert_eq!(to_pt_pt("Estou fazendo o registro de fato."), "Estou a fazer o registo de facto.");
         assert_eq!(to_pt_pt("O usuário perdeu o celular no ônibus"), "O utilizador perdeu o telemóvel no autocarro");
         assert_eq!(tidy("  [BLANK_AUDIO]  olá   mundo "), "olá mundo");
+    }
+
+    /// Dry run over real dictations: SUSSURRO_FILLER_FILE=<lang TAB text per line>.
+    #[test]
+    #[ignore]
+    fn fillers_dry_run() {
+        let Ok(p) = std::env::var("SUSSURRO_FILLER_FILE") else { return };
+        for l in std::fs::read_to_string(p).unwrap().lines() {
+            let Some((lang, text)) = l.split_once('\t') else { continue };
+            let out = drop_fillers(text, lang);
+            if out != text {
+                println!("- {text}\n+ {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn fillers_go_in_english() {
+        for (said, want) in [
+            ("Um, can you check the logs?", "Can you check the logs?"),
+            ("I want the button to be, like, a bit bigger.", "I want the button to be a bit bigger."),
+            ("Go ahead and, uh, and do the thing.", "Go ahead and do the thing."),
+            ("I was, you know, wondering.", "I was wondering."),
+            ("It's, like, um, you know, hard.", "It's hard."),
+            ("Um, uh, yes.", "Yes."),
+            ("It broke, um.", "It broke."),
+            ("Done. Uh, next one.", "Done. Next one."),
+            ("It crashed, you know, it just stops.", "It crashed, it just stops."),
+            ("But, like, I said so.", "But I said so."),
+            ("It's not matching, like, you're being unfair.", "It's not matching, you're being unfair."),
+        ] {
+            assert_eq!(drop_fillers(said, "en"), want);
+        }
+    }
+
+    #[test]
+    fn fillers_go_in_portuguese() {
+        for (said, want) in [
+            ("Hum, podes ver isto?", "Podes ver isto?"),
+            ("Eu queria, tipo, mudar a cor.", "Eu queria mudar a cor."),
+            ("Eu acho que, pronto, devíamos ir.", "Eu acho que devíamos ir."),
+            ("Vamos, hum, vamos marcar para sexta.", "Vamos marcar para sexta."),
+            ("Quero um, hum, um bilhete.", "Quero um bilhete."),
+        ] {
+            assert_eq!(drop_fillers(said, "pt"), want);
+        }
+    }
+
+    #[test]
+    fn meant_words_are_not_fillers() {
+        for (lang, s) in [
+            ("en", "I like the way it looks."),
+            ("en", "Do you know what I mean?"),
+            ("en", "Look, like, and share."),
+            ("en", "It looks like, you know what, never mind."),
+            ("en", "Hmm."),
+            ("en", "Uh huh, sure."),
+            ("en", "The word \"um\" stays."),
+            ("en", "It was very, very good."),
+            ("en", "The UM campus."),
+            ("pt", "Escreve-me um poema sobre o mar."),
+            ("pt", "Quero um, não dois."),
+            ("pt", "Que tipo de letra é este?"),
+            ("pt", "O jantar já está pronto."),
+            ("pt", "Pronto, já acabei."),
+            ("pt", "Sabes a que horas chega o autocarro?"),
+            ("pt", "Ah, que bom!"),
+        ] {
+            assert_eq!(drop_fillers(s, lang), s);
+        }
     }
 
     #[test]

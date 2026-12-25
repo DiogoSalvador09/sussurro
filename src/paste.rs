@@ -180,6 +180,26 @@ pub fn send_ctrl_v() -> bool {
     send(&[key(VK_CONTROL, false), key(b'V' as u16, false), key(b'V' as u16, true), key(VK_CONTROL, true)])
 }
 
+/// Pastes into a box that strips the spaces around pasted text (a browser's
+/// address bar): those spaces are typed, the clipboard holds the rest.
+/// The one after goes in first, with the cursor put back before it, since
+/// the paste itself may land later than a key sent after it.
+pub fn send_ctrl_v_with_spaces(lead: bool, trail: bool) -> bool {
+    if lead && !type_text(" ") {
+        return false;
+    }
+    if trail {
+        let mut left = [key(VK_LEFT, false), key(VK_LEFT, true)];
+        for i in &mut left {
+            unsafe { i.Anonymous.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY };
+        }
+        if !type_text(" ") || !send(&left) {
+            return false;
+        }
+    }
+    send_ctrl_v()
+}
+
 /// Types the text as Unicode key events (the fallback).
 pub fn type_text(text: &str) -> bool {
     let mut inputs = Vec::new();
