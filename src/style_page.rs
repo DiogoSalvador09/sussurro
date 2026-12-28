@@ -187,7 +187,6 @@ impl State {
         const GAP: f32 = 12.0;
         const PAD: f32 = 16.0;
         const IN: f32 = 13.0;
-        const BADGE: f32 = 15.0;
         let before = *value;
         let accent = accent(kind, look.dark);
         // The letters and marks that make the difference.
@@ -212,11 +211,9 @@ impl State {
             .collect();
         let head = laid.iter().map(|(n, d, _)| n.size().y + 4.0 + d.size().y).fold(0.0, f32::max);
         let text = laid.iter().map(|(_, _, s)| s.size().y).fold(0.0, f32::max);
-        // The badge hangs from the bubble's corner, like who sent it.
-        let h = PAD * 2.0 + head + 16.0 + text + IN * 2.0 + BADGE + 4.0;
+        let h = PAD * 2.0 + head + 16.0 + text + IN * 2.0;
         let total = if row { vec2(avail, h) } else { vec2(avail, h * 3.0 + GAP * 2.0) };
         let (area, _) = ui.allocate_exact_size(total, Sense::hover());
-        let list = apps(kind);
         for (i, ((style, name, ..), (g_name, g_what, g_sample))) in cards.iter().zip(laid).enumerate() {
             let k = i as f32;
             let at = if row { area.min + vec2(k * (w + GAP), 0.0) } else { area.min + vec2(0.0, k * (h + GAP)) };
@@ -237,9 +234,8 @@ impl State {
             painter.galley(top, g_name, look.ink);
             painter.galley(top + vec2(0.0, name_h + 4.0), g_what, look.muted);
             let bubble = Rect::from_min_size(pos2(rect.left() + PAD, top.y + head + 16.0), vec2(inner, text + IN * 2.0));
-            painter.rect_filled(bubble, CornerRadius { nw: 14, ne: 14, sw: 14, se: 4 }, bubble_fill);
+            painter.rect_filled(bubble, CornerRadius { nw: 12, ne: 12, sw: 12, se: 4 }, bubble_fill);
             painter.galley(bubble.min + vec2(IN, IN), g_sample, look.ink);
-            self.badge(ui, list[i % list.len()].0, pos2(bubble.right() - BADGE - 6.0, bubble.bottom() + 3.0), BADGE, 1.0, look.card);
             let c = pos2(rect.right() - PAD - 10.0, top.y + name_h / 2.0);
             if sel > 0.0 {
                 let g = pop(sel);
