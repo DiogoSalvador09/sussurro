@@ -37,6 +37,8 @@ mod sounds;
 mod spell;
 mod stream;
 mod stt;
+mod style;
+mod style_page;
 mod text;
 mod traymenu;
 mod ui;

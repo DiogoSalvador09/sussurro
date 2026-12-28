@@ -1,4 +1,4 @@
-//! Smart text at the cursor (Settings › Dictation, on by default): before a
+//! Smart text at the cursor (Settings › Text, on by default): before a
 //! dictation goes in, the text right around the caret is read (UI Automation,
 //! a few tens of milliseconds at most) and the dictation is fitted to it:
 //! - a space in front when it would otherwise stick to the word before;

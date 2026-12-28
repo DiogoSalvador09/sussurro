@@ -22,6 +22,8 @@ pub struct Last {
     pub open: bool,
     /// It ends on a "." that stood in for a trailing "...": take it back.
     pub dot: bool,
+    /// The writing style left out its closing full stop (`full_stop_first`).
+    pub cut: bool,
     /// How it ended, to see that the cursor is still there (`still_there`).
     pub tail: String,
 }
@@ -63,6 +65,18 @@ pub fn carries(last: Option<&Last>, window: isize, now: Instant, typed: u32) -> 
     }
 }
 
+/// Does the full stop the style left out go in now, before another sentence in
+/// the same message? `before`: the text before the cursor, None when it can't
+/// be read (or is a terminal's, which wraps and has prompts).
+pub fn full_stop_first(last: Option<&Last>, before: Option<&str>, window: isize, now: Instant, typed: u32) -> bool {
+    let Some(l) = last.filter(|l| l.cut && l.window == window) else { return false };
+    match before {
+        // Right after the last dictation, however long ago that was.
+        Some(b) => b.ends_with(char::is_alphanumeric) && !l.tail.is_empty() && tail(b).ends_with(&l.tail),
+        None => l.typed == typed && now.duration_since(l.at) <= WINDOW,
+    }
+}
+
 /// The new piece, joined to the open sentence before it.
 pub fn continue_text(text: &str, keep: &[&str]) -> String {
     let body = text.trim_start();
@@ -78,7 +92,7 @@ mod tests {
     use super::*;
 
     fn last(open: bool, ago: u64, typed: u32) -> Last {
-        Last { window: 7, at: Instant::now() - Duration::from_secs(ago), typed, open, dot: open, tail: tail("what are you") }
+        Last { window: 7, at: Instant::now() - Duration::from_secs(ago), typed, open, dot: open, cut: !open, tail: tail("what are you") }
     }
 
     #[test]
@@ -99,6 +113,25 @@ mod tests {
         assert!(!carries(Some(&last(true, 3, 5)), 7, now, 6), "a key was typed (Enter too)");
         assert!(!carries(Some(&last(true, 25, 5)), 7, now, 5), "too long ago");
         assert!(!carries(None, 7, now, 5));
+    }
+
+    #[test]
+    fn the_full_stop_goes_back_between_two_sentences() {
+        let now = Instant::now();
+        let l = last(false, 3, 5);
+        let old = last(false, 300, 5);
+        assert!(full_stop_first(Some(&l), Some("so what are you"), 7, now, 5));
+        assert!(full_stop_first(Some(&old), Some("so what are you"), 7, now, 9), "still right there");
+        assert!(!full_stop_first(Some(&l), Some(""), 7, now, 5), "sent: the box is empty");
+        assert!(!full_stop_first(Some(&l), Some("so what are you."), 7, now, 6), "you typed it");
+        assert!(!full_stop_first(Some(&l), Some("so what are you\n"), 7, now, 5), "a new line");
+        assert!(!full_stop_first(Some(&l), Some("so what"), 7, now, 5), "clicked elsewhere");
+        assert!(full_stop_first(Some(&l), None, 7, now, 5));
+        assert!(!full_stop_first(Some(&l), None, 7, now, 6), "Enter was pressed");
+        assert!(!full_stop_first(Some(&old), None, 7, now, 5), "too long ago");
+        assert!(!full_stop_first(Some(&l), None, 8, now, 5), "other window");
+        assert!(!full_stop_first(Some(&last(true, 3, 5)), None, 7, now, 5), "nothing was left out");
+        assert!(!full_stop_first(None, None, 7, now, 5));
     }
 
     #[test]

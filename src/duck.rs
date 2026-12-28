@@ -1,4 +1,4 @@
-//! Mute other apps while you dictate (Settings › Dictation, on by default).
+//! Mute other apps while you dictate (Settings › Sound and pill, on by default).
 //!
 //! When a dictation starts, every app that is audibly playing on the default
 //! output device right then is muted (never turned down); when it ends, exactly

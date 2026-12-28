@@ -563,6 +563,7 @@ impl Pill {
         }
         self.fading_out = false;
         self.last = Instant::now();
+        self.stay_in_front();
         vsync::start(self.hwnd);
         self.frame(None);
     }
@@ -607,8 +608,48 @@ impl Pill {
         }
     }
 
-    /// Once a second while idle: hide under full-screen apps, follow the active monitor.
+    /// Is another window lying over the pill? Not our own (its menu, the blur
+    /// while dragging), and not a menu or tooltip, which goes by itself.
+    fn covered(&self) -> bool {
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        let (_, _, me) = self.size();
+        unsafe {
+            let mut w = GetWindow(self.hwnd, GW_HWNDPREV);
+            while !w.is_null() {
+                let (mut r, mut both): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
+                if IsWindowVisible(w) != 0 && GetWindowRect(w, &mut r) != 0 && IntersectRect(&mut both, &me, &r) != 0 {
+                    let mut cloaked = 0u32;
+                    DwmGetWindowAttribute(w, DWMWA_CLOAKED as _, &mut cloaked as *mut u32 as *mut _, 4);
+                    let mut buf = [0u16; 64];
+                    let n = GetClassNameW(w, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+                    let class = String::from_utf16_lossy(&buf[..n]);
+                    if cloaked == 0 && !class.starts_with("sussurro") && class != "#32768" && class != "tooltips_class32" {
+                        return true;
+                    }
+                }
+                w = GetWindow(w, GW_HWNDPREV);
+            }
+        }
+        false
+    }
+
+    /// Windows puts whichever always-on-top window was raised last in front (the
+    /// taskbar, a game's overlay), so the pill takes its place back when covered.
+    fn stay_in_front(&self) {
+        if !self.topmost || !self.shown {
+            return;
+        }
+        unsafe {
+            let lost = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0;
+            if lost || self.covered() {
+                SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    /// Once a second while idle: stay in front, follow the active monitor.
     pub fn idle_tick(&mut self) {
+        self.stay_in_front();
         if self.state.is_some() {
             return;
         }
@@ -1738,10 +1779,15 @@ impl App {
         // Carry on the sentence left open a moment ago (taking back its full
         // stop), or fit it to the text around the cursor.
         let take_back = carries && self.carry.as_ref().is_some_and(|l| l.dot);
+        // Two sentences in one message: the full stop the style left out goes in now.
+        let seen = around.as_ref().filter(|a| !a.terminal).map(|a| a.before.as_str());
+        let stop_first = self.settings.smart_text && !carries && crate::carry::full_stop_first(self.carry.as_ref(), seen, window, now, crate::hotkey::typed_count());
+        let keep = keep_words();
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
         let text = if carries {
-            let keep = keep_words();
-            let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
             crate::carry::continue_text(&text, &keep)
+        } else if stop_first {
+            text
         } else if let Some(a) = &around {
             fit_to_caret(text, a)
         } else {
@@ -1755,10 +1801,14 @@ impl App {
         if take_back {
             paste::send_backspace();
         }
+        // How you write in this kind of app.
+        let style = self.settings.style_for(crate::style::kind_of(&foreground_app(), &foreground_title()));
+        let (text, cut) = crate::style::apply(&text, style, &keep);
         // History keeps what went in (without the spacing added around it).
         let kept = text.trim().to_string();
+        let text = if stop_first { format!(". {}", text.trim_start()) } else { text };
         self.last_text = Some(kept.clone());
-        self.carry = Some(crate::carry::Last { window, at: now, typed: crate::hotkey::typed_count(), open, dot, tail: crate::carry::tail(&kept) });
+        self.carry = Some(crate::carry::Last { window, at: now, typed: crate::hotkey::typed_count(), open, dot: dot && !cut, cut: cut && !open, tail: crate::carry::tail(&kept) });
         self.settle_pill();
         if self.settings.keep_history {
             history::append(&history::Entry {
@@ -1960,6 +2010,13 @@ fn foreground_app() -> String {
             None => stem,
         }
     }
+}
+
+/// The title of the window in front: tells which site a browser is on.
+fn foreground_title() -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(GetForegroundWindow(), buf.as_mut_ptr(), buf.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
 }
 
 /// Right-click on the tray icon: a plain Windows menu (Open, Hide for 1 hour, Quit).
@@ -2368,6 +2425,46 @@ pub fn main_hwnd_for_tests(instance: HINSTANCE) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another always-on-top window lands over the logo: it comes back in front
+    /// by itself. Never focused, gone in a second.
+    #[test]
+    #[ignore]
+    fn logo_comes_back_in_front() {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let mut pill = Pill::create(instance, true);
+            pill.spot = None;
+            pill.idle = true;
+            pill.idle_tick();
+            // A plain system class: treated like another app's window.
+            let (_, _, r) = pill.size();
+            let class = wide("STATIC");
+            let over = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP,
+                r.left, r.top, r.right - r.left, r.bottom - r.top, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null(),
+            );
+            SetWindowPos(over, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let above = |a: HWND, b: HWND| {
+                let mut w = GetWindow(b, GW_HWNDPREV);
+                while !w.is_null() && w != a {
+                    w = GetWindow(w, GW_HWNDPREV);
+                }
+                w == a
+            };
+            assert!(above(over, pill.hwnd), "the test window starts in front");
+            pill.idle_tick();
+            let fixed = above(pill.hwnd, over);
+            DestroyWindow(over);
+            // Something took "always on top" away from it altogether.
+            SetWindowPos(pill.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            pill.idle_tick();
+            let topmost = GetWindowLongPtrW(pill.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+            DestroyWindow(pill.hwnd);
+            assert!(fixed, "in front again");
+            assert!(topmost, "always on top again");
+        }
+    }
 
     /// Drags a real pill window of its own around (never focused, gone in a
     /// second): it lands where asked, snaps, and stays there. SUSSURRO_DATA

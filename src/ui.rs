@@ -1,7 +1,8 @@
-//! The Sussurro window: Home, History, Dictionary, Snippets, Settings.
+//! The Sussurro window: Home, History, Dictionary, Snippets, Style, Settings.
 //! Runs as its own process (`sussurro --window`); the engine keeps dictating
 //! whether it's open or not. Both share the files in %LOCALAPPDATA%\sussurro.
 
+use crate::style::{Kind, Style};
 use crate::audio::BackgroundMeter;
 use crate::config::{self, EnginePref, InsertMode, Language, Settings, TalkKey, Theme, UiLang};
 use crate::fix;
@@ -291,11 +292,12 @@ enum Page {
     History,
     Dictionary,
     Snippets,
+    Style,
     Settings,
 }
 
 impl Page {
-    const ALL: [Page; 6] = [Page::Home, Page::Insights, Page::History, Page::Dictionary, Page::Snippets, Page::Settings];
+    const ALL: [Page; 7] = [Page::Home, Page::Insights, Page::History, Page::Dictionary, Page::Snippets, Page::Style, Page::Settings];
     /// The page's name in the sidebar, in the window's language.
     fn label(self) -> &'static str {
         match self {
@@ -304,6 +306,7 @@ impl Page {
             Page::History => t("History"),
             Page::Dictionary => t("Dictionary"),
             Page::Snippets => t("Snippets"),
+            Page::Style => t("Style"),
             Page::Settings => t("Settings"),
         }
     }
@@ -316,6 +319,7 @@ impl Page {
             Page::History => "history",
             Page::Dictionary => "dictionary",
             Page::Snippets => "snippets",
+            Page::Style => "style",
             Page::Settings => "settings",
         }
     }
@@ -324,6 +328,41 @@ impl Page {
     fn step(self, dir: i32) -> Option<Page> {
         let i = Page::ALL.iter().position(|p| *p == self)? as i32 + dir;
         (0..Page::ALL.len() as i32).contains(&i).then(|| Page::ALL[i as usize])
+    }
+}
+
+/// The sections of Settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsTab {
+    General,
+    Text,
+    Sound,
+    App,
+    Advanced,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 5] = [SettingsTab::General, SettingsTab::Text, SettingsTab::Sound, SettingsTab::App, SettingsTab::Advanced];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => t("General"),
+            SettingsTab::Text => t("Text"),
+            SettingsTab::Sound => t("Sound and pill"),
+            SettingsTab::App => t("App"),
+            SettingsTab::Advanced => t("Advanced"),
+        }
+    }
+
+    /// For screenshot file names.
+    fn key(self) -> &'static str {
+        match self {
+            SettingsTab::General => "general",
+            SettingsTab::Text => "text",
+            SettingsTab::Sound => "sound",
+            SettingsTab::App => "app",
+            SettingsTab::Advanced => "advanced",
+        }
     }
 }
 
@@ -466,6 +505,10 @@ struct Hub {
     /// A field to give keyboard focus to next frame (from an empty page's button).
     focus_next: Option<egui::Id>,
     /// Settings shows the update log ("What's new") instead of the settings.
+    /// The open section of Settings, and the kind of app open in Style.
+    settings_tab: SettingsTab,
+    style_tab: Kind,
+    style_art: crate::style_page::State,
     whats_new: bool,
     releases: Vec<Release>,
     // Updates
@@ -587,6 +630,8 @@ struct ShotItem {
     welcome: Option<u8>,
     listening: bool,
     whats_new: bool,
+    tab: SettingsTab,
+    kind: Kind,
     fix: FixShot,
     /// Window size for this picture (None: the default).
     size: Option<egui::Vec2>,
@@ -692,6 +737,9 @@ impl Hub {
             welcome_base: 0,
             focus_next: None,
             whats_new: false,
+            settings_tab: SettingsTab::General,
+            style_tab: Kind::Chat,
+            style_art: Default::default(),
             releases: parse_changelog(CHANGELOG),
             update: None,
             update_polled: Instant::now() - Duration::from_secs(60),
@@ -1126,6 +1174,13 @@ fn nav_icon(painter: &egui::Painter, page: Page, c: egui::Pos2, color: Color32) 
             poly(&[(8.0, 13.0), (16.0, 13.0)], false);
             poly(&[(8.0, 17.0), (13.0, 17.0)], false);
         }
+        // "Aa".
+        Page::Style => {
+            poly(&[(2.5, 19.0), (8.0, 5.0), (13.5, 19.0)], false);
+            poly(&[(4.6, 14.0), (11.4, 14.0)], false);
+            painter.circle_stroke(at(18.0, 15.6), 3.2 * k, st);
+            poly(&[(21.4, 12.0), (21.4, 19.0)], false);
+        }
         Page::Settings => {
             poly(&[(4.0, 7.0), (13.0, 7.0)], false);
             poly(&[(17.0, 7.0), (20.0, 7.0)], false);
@@ -1395,6 +1450,68 @@ fn engine_running() -> bool {
 // -------------------------------------------------------------- widgets ----
 
 
+/// A page's sections: names in a row, the open one underlined. True when it changed.
+fn tabs<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T, options: &[(T, &str)]) -> bool {
+    const H: f32 = 36.0;
+    let before = *value;
+    let avail = ui.available_width();
+    // Closer together when the window is narrow or the names are long.
+    let names: f32 = options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), semi(14.5), p.ink).size().x).sum();
+    let gap = ((avail - names) / (options.len().max(2) - 1) as f32).clamp(10.0, 26.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(avail, H), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
+    let mut x = rect.left();
+    for (v, l) in options {
+        let on = before == *v;
+        // As wide as in bold, so nothing moves when another one opens.
+        let w = ui.painter().layout_no_wrap(l.to_string(), semi(14.5), p.ink).size().x;
+        let r = egui::Rect::from_min_size(pos2(x, rect.top()), vec2(w, H));
+        let id = ui.scope_id().with(("tab", *l));
+        let resp = ui.interact(r.expand2(vec2(gap / 2.0, 0.0)), id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, *l));
+        let color = if on { p.ink } else { lerp_color(p.muted, p.ink, hover_fade(ui, id, resp.hovered())) };
+        ui.painter().text(pos2(r.center().x, r.center().y - 3.0), egui::Align2::CENTER_CENTER, *l, if on { semi(14.5) } else { body(14.5) }, color);
+        if on {
+            ui.painter().rect_filled(egui::Rect::from_min_max(pos2(r.left(), r.bottom() - 2.5), r.max), CornerRadius::same(1), p.ink);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r.expand2(vec2(5.0, -4.0)), CornerRadius::same(6), Stroke::new(1.5, p.ink), egui::StrokeKind::Middle);
+        }
+        if resp.clicked() {
+            *value = *v;
+        }
+        x += w + gap;
+    }
+    *value != before
+}
+
+/// The small (i) after a setting's name: the full story, on hover or keyboard focus.
+fn info_mark(ui: &mut egui::Ui, p: &Palette, detail: &str) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::Help);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, detail));
+    let color = lerp_color(p.faint, p.ink, hover_fade(ui, resp.id, resp.hovered() || resp.has_focus()));
+    let c = rect.center() + vec2(0.0, 1.0);
+    ui.painter().circle_stroke(c, 6.5, Stroke::new(1.2, color));
+    ui.painter().circle_filled(c + vec2(0.0, -2.9), 0.9, color);
+    ui.painter().line_segment([c + vec2(0.0, -0.7), c + vec2(0.0, 3.4)], Stroke::new(1.3, color));
+    focus_ring(ui, &resp, rect.shrink(2.0), 9, p.ink);
+    let show = |ui: &mut egui::Ui| {
+        ui.set_max_width(300.0);
+        ui.label(RichText::new(detail).font(body(13.0)));
+    };
+    // Screenshots: the first one on the page is open.
+    let shot = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("shot-tip"))).is_some();
+    if resp.has_focus() || shot {
+        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), resp.id, &resp).show(show);
+    } else {
+        // At once: you pointed at it to read it.
+        let mut tip = egui::Tooltip::for_enabled(&resp);
+        tip.popup = tip.popup.open(resp.hovered());
+        tip.show(show);
+    }
+}
+
 /// A row of choices; the chosen one is filled.
 fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, p: &Palette, value: &mut T, options: &[(T, &str)]) -> bool {
     let before = *value;
@@ -1591,19 +1708,21 @@ fn card<R>(ui: &mut egui::Ui, p: &Palette, margin: Margin, add: impl FnOnce(&mut
         .inner
 }
 
-/// Settings that belong together: a small heading and one card holding the rows.
+/// Settings that belong together: a small heading (if any) and one card holding the rows.
 fn group(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.label(RichText::new(title).font(semi(13.0)).color(p.muted));
-    ui.add_space(2.0);
+    if !title.is_empty() {
+        ui.label(RichText::new(title).font(semi(13.0)).color(p.muted));
+        ui.add_space(2.0);
+    }
     card(ui, p, Margin::symmetric(20, 0), add);
     ui.add_space(26.0);
 }
 
-/// A settings row inside a group: name and a short explanation on the left, the
-/// control on the right. Rows after the first get a divider above them.
+/// A settings row inside a group: name and one short line on the left, the
+/// control on the right. `detail` is the full story, behind an (i); "" for none. Rows after the first get a divider above them.
 /// When the window is too narrow for both side by side, the control goes under
 /// the text. (The control's width is measured each frame and used the next.)
-fn setting_row(ui: &mut egui::Ui, p: &Palette, first: bool, name: &str, help: &str, control: impl FnOnce(&mut egui::Ui)) {
+fn setting_row(ui: &mut egui::Ui, p: &Palette, first: bool, name: &str, help: &str, detail: &str, control: impl FnOnce(&mut egui::Ui)) {
     if !first {
         hairline(ui, p);
     }
@@ -1611,10 +1730,19 @@ fn setting_row(ui: &mut egui::Ui, p: &Palette, first: bool, name: &str, help: &s
     let id = egui::Id::NULL.with(("setting-row-width", name));
     let control_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(0.0);
     let avail = ui.available_width();
-    let text_w = (avail - control_w - 24.0).min(300.0);
+    let text_w = (avail - control_w - 24.0).min(380.0);
     let stacked = control_w > 0.0 && text_w < 180.0;
     let text = |ui: &mut egui::Ui| {
-        ui.label(RichText::new(name).font(semi(14.5)).color(p.ink));
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Only as tall as the name, so its line sits close under it.
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.label(RichText::new(name).font(semi(14.5)).color(p.ink));
+            if !detail.is_empty() {
+                info_mark(ui, p, detail);
+            }
+        });
         ui.add(egui::Label::new(RichText::new(help).font(body(13.0)).color(p.muted)).wrap());
     };
     let measured = if stacked {
@@ -2495,7 +2623,26 @@ impl Hub {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let p = self.p;
         page_title(ui, &p, t("Settings"), t("Changes apply straight away."));
-        // The level meter listens only while this page is open. It opens on its own
+        let names = SettingsTab::ALL.map(|tab| (tab, tab.label()));
+        tabs(ui, &p, &mut self.settings_tab, &names);
+        ui.add_space(22.0);
+        let changed = match self.settings_tab {
+            SettingsTab::General => self.settings_general(ui),
+            SettingsTab::Text => self.settings_text(ui),
+            SettingsTab::Sound => self.settings_sound(ui),
+            SettingsTab::App => self.settings_app(ui),
+            SettingsTab::Advanced => self.settings_advanced(ui),
+        };
+        if changed {
+            self.save_settings();
+        }
+    }
+
+    /// Talk key, hands-free, microphone and language. True when something changed.
+    fn settings_general(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.p;
+        let mut changed = false;
+        // The level meter listens only while this tab is open. It opens on its own
         // thread (opening a device can take a moment) and lists the mics every few seconds.
         if self.meter_for.as_ref() != Some(&self.settings.mic) {
             self.meter = Some(BackgroundMeter::spawn(self.settings.mic.clone()));
@@ -2521,276 +2668,294 @@ impl Hub {
         };
         let level = self.mic_level;
 
-        ui.scope(|ui| {
-            let mut changed = false;
-            let status = self.status.clone();
-            let now = if status.starts_with("ready on GPU") {
-                t("running on your graphics card").to_string()
-            } else if status.starts_with("ready on CPU") {
-                t("running on your processor").to_string()
-            } else if status.is_empty() {
-                t("starting").to_string()
-            } else if status.starts_with("downloading") {
-                t("downloading the speech model").to_string()
-            } else if status.starts_with("loading") {
-                t("loading the speech model").to_string()
-            } else if status == NOT_RUNNING {
-                t("not running").to_string()
-            } else if engine_failed(&status) {
-                t("stopped by an error (see Home)").to_string()
-            } else {
-                status.to_lowercase()
-            };
-
-            group(ui, &p, t("Dictation"), |ui| {
-                // A combination just recorded for "Custom".
-                match crate::keycapture::poll() {
-                    Some(crate::keycapture::Outcome::Keys(list)) => match config::Keys::new(&list) {
-                        Some(k) => match k.problem() {
-                            Some(why) => self.flash_error(t(why)),
-                            None => {
-                                self.settings.talk_key = TalkKey::Custom(k);
-                                changed = true;
-                            }
-                        },
-                        None => self.flash_error(t("Use up to four keys.")),
-                    },
-                    Some(crate::keycapture::Outcome::Cancelled) | None => {}
-                }
-                let capturing = crate::keycapture::active();
-                if capturing {
-                    ui.ctx().request_repaint_after(Duration::from_millis(50));
-                }
-                let mut key = self.settings.talk_key;
-                let custom = match key {
-                    TalkKey::Custom(k) => TalkKey::Custom(k),
-                    _ => TalkKey::Custom(config::Keys::default()),
-                };
-                let custom_label = match key {
-                    TalkKey::Custom(k) => k.list().iter().map(|&vk| t(config::key_name(vk as u32))).collect::<Vec<_>>().join(" + "),
-                    _ => t("Custom").to_string(),
-                };
-                let help = if capturing {
-                    t("Hold the keys you want, then let go. Esc cancels.")
-                } else if matches!(key, TalkKey::Custom(_)) {
-                    t("Hold it, talk, let go. Click your keys to pick others.")
-                } else {
-                    t("Hold it, talk, let go. Caps Lock stops working as Caps Lock.")
-                };
-                let mut record = false;
-                setting_row(ui, &p, true, t("Talk key"), help, |ui| {
-                    if capturing {
-                        ui.label(RichText::new(t("Press your keys…")).font(semi(14.0)).color(p.ink));
-                    } else {
-                        let before = key;
-                        let clicked = segmented_clicked(ui, &p, &mut key, &[(TalkKey::CtrlWin, t("Left Ctrl + Win")), (TalkKey::RightCtrl, t("Right Ctrl")), (TalkKey::CapsLock, "Caps Lock"), (custom, &custom_label)]);
-                        if clicked == Some(3) {
-                            // Custom: record new keys (also when it's already chosen).
-                            key = before;
-                            record = true;
-                        } else if key != before {
+        group(ui, &p, t("Talking"), |ui| {
+            // A combination just recorded for "Custom".
+            match crate::keycapture::poll() {
+                Some(crate::keycapture::Outcome::Keys(list)) => match config::Keys::new(&list) {
+                    Some(k) => match k.problem() {
+                        Some(why) => self.flash_error(t(why)),
+                        None => {
+                            self.settings.talk_key = TalkKey::Custom(k);
                             changed = true;
                         }
-                    }
-                });
-                self.settings.talk_key = key;
-                if record {
-                    crate::keycapture::start();
-                    ui.ctx().request_repaint();
+                    },
+                    None => self.flash_error(t("Use up to four keys.")),
+                },
+                Some(crate::keycapture::Outcome::Cancelled) | None => {}
+            }
+            let capturing = crate::keycapture::active();
+            if capturing {
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+            let mut key = self.settings.talk_key;
+            let custom = match key {
+                TalkKey::Custom(k) => TalkKey::Custom(k),
+                _ => TalkKey::Custom(config::Keys::default()),
+            };
+            let custom_label = match key {
+                TalkKey::Custom(k) => k.list().iter().map(|&vk| t(config::key_name(vk as u32))).collect::<Vec<_>>().join(" + "),
+                _ => t("Custom").to_string(),
+            };
+            let help = if capturing {
+                t("Hold the keys you want, then let go. Esc cancels.")
+            } else {
+                match key {
+                    TalkKey::Custom(_) => t("Hold it, talk, let go. Click your keys to pick others."),
+                    TalkKey::CapsLock => t("Hold it, talk, let go. Caps Lock stops working as Caps Lock."),
+                    _ => t("Hold it, talk, let go."),
                 }
-
-                let mut mic = self.settings.mic.clone();
-                let mics = self.mics.clone();
-                setting_row(ui, &p, false, t("Microphone"), &mic_help, |ui| {
-                    let shown = mic.clone().unwrap_or_else(|| t("Windows default").into());
-                    egui::ComboBox::from_id_salt("mic").width(260.0).selected_text(shown).show_ui(ui, |ui| {
-                        if ui.selectable_label(mic.is_none(), t("Windows default")).clicked() {
-                            mic = None;
-                        }
-                        for m in &mics {
-                            if ui.selectable_label(mic.as_deref() == Some(m.as_str()), m).clicked() {
-                                mic = Some(m.clone());
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-                    level_meter(ui, &p, level);
-                });
-                if mic != self.settings.mic {
-                    self.settings.mic = mic;
-                    changed = true;
-                }
-
-                let mut lang = self.settings.language;
-                setting_row(ui, &p, false, t("Dictation language"), t("Auto picks English or Portuguese each time. Portuguese is always written the European way."), |ui| {
-                    changed |= segmented(ui, &p, &mut lang, &[(Language::Auto, t("Auto")), (Language::English, t("English")), (Language::Portuguese, "Português")]);
-                });
-                self.settings.language = lang;
-
-                let mut ins = self.settings.insert;
-                setting_row(ui, &p, false, t("Insert text by"), t("Pasting is instant and puts your clipboard back. Typing works in apps that block pasting."), |ui| {
-                    changed |= segmented(ui, &p, &mut ins, &[(InsertMode::Paste, t("Pasting")), (InsertMode::Type, t("Typing"))]);
-                });
-                self.settings.insert = ins;
-
-                let mut learn = self.settings.learn_words;
-                let help = if self.settings.keep_history {
-                    t("After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC.")
+            };
+            let mut record = false;
+            setting_row(ui, &p, true, t("Talk key"), help, "", |ui| {
+                if capturing {
+                    ui.label(RichText::new(t("Press your keys…")).font(semi(14.0)).color(p.ink));
                 } else {
-                    t("After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC. Paused while Keep history is off.")
-                };
-                setting_row(ui, &p, false, t("Learn from my corrections"), help, |ui| {
-                    changed |= switch(ui, &p, &mut learn);
-                });
-                self.settings.learn_words = learn;
-
-                let mut hf = self.settings.hands_free;
-                setting_row(ui, &p, false, t("Hands-free"), t("Double-tap the talk key to keep recording without holding it. Tap once more to stop."), |ui| {
-                    changed |= switch(ui, &p, &mut hf);
-                });
-                self.settings.hands_free = hf;
-
-                let mut snd = self.settings.sounds;
-                setting_row(ui, &p, false, t("Sounds"), t("A soft tap when Sussurro starts and stops listening."), |ui| {
-                    changed |= switch(ui, &p, &mut snd);
-                    ui.add_space(6.0);
-                    if play_button(ui, &p).on_hover_text(t("Hear it")).clicked() {
-                        crate::sounds::preview();
+                    let before = key;
+                    let clicked = segmented_clicked(ui, &p, &mut key, &[(TalkKey::CtrlWin, t("Left Ctrl + Win")), (TalkKey::RightCtrl, t("Right Ctrl")), (TalkKey::CapsLock, "Caps Lock"), (custom, &custom_label)]);
+                    if clicked == Some(3) {
+                        // Custom: record new keys (also when it's already chosen).
+                        key = before;
+                        record = true;
+                    } else if key != before {
+                        changed = true;
                     }
-                });
-                self.settings.sounds = snd;
-
-                let mut mute = self.settings.mute_audio;
-                setting_row(ui, &p, false, t("Mute other audio while I talk"), t("Apps that are playing go quiet while you dictate and come back when you stop."), |ui| {
-                    changed |= switch(ui, &p, &mut mute);
-                });
-                self.settings.mute_audio = mute;
-
-                let mut idle = self.settings.pill_idle;
-                setting_row(ui, &p, false, t("Keep the pill on screen"), t("Shows the small round logo above the taskbar when you're not talking."), |ui| {
-                    changed |= switch(ui, &p, &mut idle);
-                });
-                self.settings.pill_idle = idle;
-
-                let mut smart = self.settings.smart_text;
-                setting_row(ui, &p, false, t("Smart spacing and capitals"), t("Fits the text to where your cursor is: adds a space when needed, starts lowercase mid-sentence, skips the full stop if the sentence carries on."), |ui| {
-                    changed |= switch(ui, &p, &mut smart);
-                });
-                self.settings.smart_text = smart;
-
-                let mut fillers = self.settings.fillers;
-                setting_row(ui, &p, false, t("Leave out filler words"), t("Drops um, uh and hum, and like, you know and tipo when they're only filler. Your other words stay as you said them."), |ui| {
-                    changed |= switch(ui, &p, &mut fillers);
-                });
-                self.settings.fillers = fillers;
+                }
             });
-
-            group(ui, &p, t("Speech engine"), |ui| {
-                let mut eng = self.settings.engine;
-                setting_row(ui, &p, true, t("Run on"), &tf!("Now {now}. The processor works on any PC but is slower.", now = now), |ui| {
-                    changed |= segmented(ui, &p, &mut eng, &[(EnginePref::Auto, t("Graphics card")), (EnginePref::CpuOnly, t("Processor only"))]);
-                });
-                self.settings.engine = eng;
-
-                let mut stream = self.settings.stream;
-                setting_row(ui, &p, false, t("Write while I talk"), t("Long dictations are written in pieces while you talk, so they're ready the moment you let go."), |ui| {
-                    changed |= switch(ui, &p, &mut stream);
-                });
-                self.settings.stream = stream;
-
-                let mut free = self.settings.free_idle;
-                setting_row(ui, &p, false, t("Free memory when idle"), t("After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, so the first dictation can take a second or two longer."), |ui| {
-                    changed |= switch(ui, &p, &mut free);
-                });
-                self.settings.free_idle = free;
-            });
-
-            let mut look = false;
-            group(ui, &p, t("Window"), |ui| {
-                let mut theme = self.settings.theme;
-                setting_row(ui, &p, true, t("Appearance"), t("System follows the light or dark mode of Windows."), |ui| {
-                    look |= segmented(ui, &p, &mut theme, &[(Theme::System, t("System")), (Theme::Light, i18n::pick("Light", "Claro")), (Theme::Dark, t("Dark"))]);
-                });
-                self.settings.theme = theme;
-
-                let mut ui_lang = self.settings.ui_lang;
-                setting_row(ui, &p, false, t("Window language"), t("This window and the tray menu. System follows the language of Windows."), |ui| {
-                    // Each language under its own name, whatever the window is in.
-                    look |= segmented(ui, &p, &mut ui_lang, &[(UiLang::System, t("System")), (UiLang::English, "English"), (UiLang::Portuguese, "Português")]);
-                });
-                self.settings.ui_lang = ui_lang;
-            });
-            if look {
-                changed = true;
-                let ctx = ui.ctx().clone();
-                self.apply_look(&ctx);
+            self.settings.talk_key = key;
+            if record {
+                crate::keycapture::start();
+                ui.ctx().request_repaint();
             }
 
-            group(ui, &p, t("Privacy and startup"), |ui| {
-                let mut hist = self.settings.keep_history;
-                setting_row(ui, &p, true, t("Keep history"), t("Save what you dictate so you can find it again. Stays on this PC."), |ui| {
-                    changed |= switch(ui, &p, &mut hist);
-                });
-                self.settings.keep_history = hist;
+            setting_row(ui, &p, false, t("Hands-free"), t("Double-tap the talk key to keep recording. Tap again to stop."), "", |ui| {
+                changed |= switch(ui, &p, &mut self.settings.hands_free);
+            });
+        });
 
-                let mut auto = self.autostart;
-                let mut auto_changed = false;
-                setting_row(ui, &p, false, t("Start with Windows"), t("Runs quietly in the tray after you sign in."), |ui| {
-                    auto_changed = switch(ui, &p, &mut auto);
-                });
-                if auto_changed {
-                    match config::set_autostart(auto) {
-                        Ok(()) => {
-                            self.autostart = auto;
-                            self.flash(if auto { t("Starts with Windows") } else { t("Won't start with Windows") });
+        group(ui, &p, t("Your voice"), |ui| {
+            let mut mic = self.settings.mic.clone();
+            let mics = self.mics.clone();
+            setting_row(ui, &p, true, t("Microphone"), &mic_help, "", |ui| {
+                let shown = mic.clone().unwrap_or_else(|| t("Windows default").into());
+                egui::ComboBox::from_id_salt("mic").width(260.0).selected_text(shown).show_ui(ui, |ui| {
+                    if ui.selectable_label(mic.is_none(), t("Windows default")).clicked() {
+                        mic = None;
+                    }
+                    for m in &mics {
+                        if ui.selectable_label(mic.as_deref() == Some(m.as_str()), m).clicked() {
+                            mic = Some(m.clone());
                         }
-                        Err(e) => self.flash_error(&e),
                     }
-                }
-
-                let mut open = false;
-                setting_row(ui, &p, false, t("Your files"), t("Settings, history, dictionary and the speech model."), |ui| {
-                    open = text_button(ui, &p, t("Open folder"), p.ink);
                 });
-                if open {
-                    let _ = std::process::Command::new("explorer").arg(config::data_dir()).spawn();
+                ui.add_space(10.0);
+                level_meter(ui, &p, level);
+            });
+            if mic != self.settings.mic {
+                self.settings.mic = mic;
+                changed = true;
+            }
+
+            setting_row(ui, &p, false, t("Dictation language"), t("The language you speak."), t("Auto picks English or Portuguese each time. Portuguese is always written the European way."), |ui| {
+                changed |= segmented(ui, &p, &mut self.settings.language, &[(Language::Auto, t("Auto")), (Language::English, t("English")), (Language::Portuguese, "Português")]);
+            });
+        });
+        changed
+    }
+
+    /// What happens to the words before they go in.
+    fn settings_text(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.p;
+        let mut changed = false;
+        group(ui, &p, "", |ui| {
+            setting_row(ui, &p, true, t("Smart spacing and capitals"), t("Fits the text to where your cursor is."), t("Adds a space when needed, starts lowercase mid-sentence, and skips the full stop if the sentence carries on."), |ui| {
+                changed |= switch(ui, &p, &mut self.settings.smart_text);
+            });
+            setting_row(ui, &p, false, t("Leave out filler words"), t("Drops um, uh and hum."), t("Also like, you know and tipo when they're only filler. Your other words stay as you said them."), |ui| {
+                changed |= switch(ui, &p, &mut self.settings.fillers);
+            });
+            let help = if self.settings.keep_history { t("Remembers the words you fix after a dictation.") } else { t("Paused while Keep history is off.") };
+            setting_row(ui, &p, false, t("Learn from my corrections"), help, t("After a dictation, Sussurro reads back the text box for a few seconds to spot words you fix. Nothing leaves this PC."), |ui| {
+                changed |= switch(ui, &p, &mut self.settings.learn_words);
+            });
+        });
+        changed
+    }
+
+    /// What you hear and see while dictating.
+    fn settings_sound(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.p;
+        let mut changed = false;
+        group(ui, &p, t("Sound"), |ui| {
+            setting_row(ui, &p, true, t("Start and stop sounds"), t("A soft tap when listening starts and stops."), "", |ui| {
+                changed |= switch(ui, &p, &mut self.settings.sounds);
+                ui.add_space(6.0);
+                if play_button(ui, &p).on_hover_text(t("Hear it")).clicked() {
+                    crate::sounds::preview();
                 }
             });
-
-            group(ui, &p, t("About"), |ui| {
-                let running = self.job_running();
-                let mut check = false;
-                let mut log = false;
-                let line = tf!("Version {v}. Checks for new versions while it runs; nothing is installed until you say so.", v = update::current());
-                setting_row(ui, &p, true, t("Updates"), &line, |ui| {
-                    if let Some(job) = running {
-                        let what = if job == "updating" { t("Updating…") } else { t("Checking…") };
-                        ui.label(RichText::new(what).font(body(13.0)).color(p.muted));
-                    } else {
-                        check = text_button(ui, &p, t("Check now"), p.ink);
-                    }
-                    log = text_button(ui, &p, t("What's new"), p.ink);
-                });
-                if check {
-                    self.check_for_updates();
-                }
-                if log {
-                    self.whats_new = true;
-                    self.page_at = Instant::now();
-                }
-                let mut site = false;
-                setting_row(ui, &p, false, t("Source code"), t("Free and open source under the MIT license."), |ui| {
-                    site = text_button(ui, &p, t("Open on GitHub"), p.ink);
-                });
-                if site {
-                    let _ = std::process::Command::new("explorer").arg(format!("https://github.com/{}", update::REPO)).spawn();
-                }
+            setting_row(ui, &p, false, t("Mute other audio while I talk"), t("Other apps go quiet, then come back when you stop."), "", |ui| {
+                changed |= switch(ui, &p, &mut self.settings.mute_audio);
             });
+        });
+        group(ui, &p, t("Pill"), |ui| {
+            setting_row(ui, &p, true, t("Keep the pill on screen"), t("Shows the small round logo when you're not talking."), "", |ui| {
+                changed |= switch(ui, &p, &mut self.settings.pill_idle);
+            });
+        });
+        changed
+    }
 
-            if changed {
-                self.save_settings();
+    /// The app itself: startup, looks, your data, updates.
+    fn settings_app(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.p;
+        let mut changed = false;
+        let mut look = false;
+        group(ui, &p, t("Startup and look"), |ui| {
+            let mut auto = self.autostart;
+            let mut auto_changed = false;
+            setting_row(ui, &p, true, t("Start with Windows"), t("Runs quietly in the tray."), "", |ui| {
+                auto_changed = switch(ui, &p, &mut auto);
+            });
+            if auto_changed {
+                match config::set_autostart(auto) {
+                    Ok(()) => {
+                        self.autostart = auto;
+                        self.flash(if auto { t("Starts with Windows") } else { t("Won't start with Windows") });
+                    }
+                    Err(e) => self.flash_error(&e),
+                }
+            }
+            setting_row(ui, &p, false, t("Appearance"), t("System follows Windows."), "", |ui| {
+                look |= segmented(ui, &p, &mut self.settings.theme, &[(Theme::System, t("System")), (Theme::Light, i18n::pick("Light", "Claro")), (Theme::Dark, t("Dark"))]);
+            });
+            setting_row(ui, &p, false, t("Window language"), t("This window and the pill's menu."), "", |ui| {
+                // Each language under its own name, whatever the window is in.
+                look |= segmented(ui, &p, &mut self.settings.ui_lang, &[(UiLang::System, t("System")), (UiLang::English, "English"), (UiLang::Portuguese, "Português")]);
+            });
+        });
+        if look {
+            changed = true;
+            let ctx = ui.ctx().clone();
+            self.apply_look(&ctx);
+        }
+
+        group(ui, &p, t("Your data"), |ui| {
+            setting_row(ui, &p, true, t("Keep history"), t("Saves what you dictate, only on this PC."), "", |ui| {
+                changed |= switch(ui, &p, &mut self.settings.keep_history);
+            });
+            let mut open = false;
+            setting_row(ui, &p, false, t("Your files"), t("Settings, history, dictionary and the speech model."), "", |ui| {
+                open = text_button(ui, &p, t("Open folder"), p.ink);
+            });
+            if open {
+                let _ = std::process::Command::new("explorer").arg(config::data_dir()).spawn();
             }
         });
+
+        group(ui, &p, t("About"), |ui| {
+            let running = self.job_running();
+            let mut check = false;
+            let mut log = false;
+            let line = tf!("Version {v}", v = update::current());
+            setting_row(ui, &p, true, t("Updates"), &line, t("Checks for new versions while it runs. Nothing is installed until you say so."), |ui| {
+                if let Some(job) = running {
+                    let what = if job == "updating" { t("Updating…") } else { t("Checking…") };
+                    ui.label(RichText::new(what).font(body(13.0)).color(p.muted));
+                } else {
+                    check = text_button(ui, &p, t("Check now"), p.ink);
+                }
+                log = text_button(ui, &p, t("What's new"), p.ink);
+            });
+            if check {
+                self.check_for_updates();
+            }
+            if log {
+                self.whats_new = true;
+                self.page_at = Instant::now();
+            }
+            let mut site = false;
+            setting_row(ui, &p, false, t("Source code"), t("Free and open source under the MIT license."), "", |ui| {
+                site = text_button(ui, &p, t("Open on GitHub"), p.ink);
+            });
+            if site {
+                let _ = std::process::Command::new("explorer").arg(format!("https://github.com/{}", update::REPO)).spawn();
+            }
+        });
+        changed
+    }
+
+    /// Settings most people never touch.
+    fn settings_advanced(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.p;
+        let mut changed = false;
+        let status = self.status.clone();
+        let now = if status.starts_with("ready on GPU") {
+            t("running on your graphics card").to_string()
+        } else if status.starts_with("ready on CPU") {
+            t("running on your processor").to_string()
+        } else if status.is_empty() {
+            t("starting").to_string()
+        } else if status.starts_with("downloading") {
+            t("downloading the speech model").to_string()
+        } else if status.starts_with("loading") {
+            t("loading the speech model").to_string()
+        } else if status == NOT_RUNNING {
+            t("not running").to_string()
+        } else if engine_failed(&status) {
+            t("stopped by an error (see Home)").to_string()
+        } else {
+            status.to_lowercase()
+        };
+        group(ui, &p, "", |ui| {
+            setting_row(ui, &p, true, t("Insert text by"), t("Try Typing if an app blocks pasting."), t("Pasting is instant and puts your clipboard back. Typing works in apps that block pasting."), |ui| {
+                changed |= segmented(ui, &p, &mut self.settings.insert, &[(InsertMode::Paste, t("Pasting")), (InsertMode::Type, t("Typing"))]);
+            });
+        });
+        group(ui, &p, t("Speech engine"), |ui| {
+            setting_row(ui, &p, true, t("Run on"), &tf!("Now {now}.", now = now), t("The processor works on any PC but is slower."), |ui| {
+                changed |= segmented(ui, &p, &mut self.settings.engine, &[(EnginePref::Auto, t("Graphics card")), (EnginePref::CpuOnly, t("Processor only"))]);
+            });
+            setting_row(ui, &p, false, t("Write while I talk"), t("Long dictations are ready the moment you let go."), t("Long dictations are written in pieces while you talk, so they're ready the moment you let go."), |ui| {
+                changed |= switch(ui, &p, &mut self.settings.stream);
+            });
+            setting_row(ui, &p, false, t("Free memory when idle"), t("Unloads the speech model after 10 minutes."), t("After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, so the first dictation can take a second or two longer."), |ui| {
+                changed |= switch(ui, &p, &mut self.settings.free_idle);
+            });
+        });
+        changed
+    }
+
+    /// Writing style: where you're writing, then a card for each way to write.
+    fn style_page(&mut self, ui: &mut egui::Ui) {
+        let p = self.p;
+        page_title(ui, &p, t("Style"), t("How your words look in each kind of app."));
+        tabs(ui, &p, &mut self.style_tab, &[(Kind::Chat, t("Chats")), (Kind::Work, t("Work chat")), (Kind::Email, t("Email")), (Kind::Other, t("Everything else"))]);
+        ui.add_space(18.0);
+        let look = crate::style_page::Look { dark: self.dark, card: p.card, ink: p.ink, muted: p.muted, line: p.line, title: bold(20.0), name: semi(15.5), small: body(13.0), sample: body(14.5) };
+        let kind = self.style_tab;
+        let (title, line) = match kind {
+            Kind::Chat => (t("For chats with friends"), "Discord, WhatsApp, Instagram, Telegram, Messenger, Signal"),
+            Kind::Work => (t("For work chat"), "Slack, Teams"),
+            Kind::Email => (t("For your email"), "Gmail, Outlook, Proton Mail, Thunderbird"),
+            Kind::Other => (t("For everything else"), t("All other apps and sites.")),
+        };
+        let still = self.shot.is_some();
+        self.style_art.banner(ui, &look, kind, title, line, still);
+        ui.add_space(14.0);
+        let now = match kind {
+            Kind::Chat => &mut self.settings.style_chat,
+            Kind::Work => &mut self.settings.style_work,
+            Kind::Email => &mut self.settings.style_email,
+            Kind::Other => &mut self.settings.style_other,
+        };
+        let cards = [
+            (Style::Formal, t("Formal"), t("Capitals and punctuation"), t("Hey, are you free tomorrow? Let's do 12, if that works.")),
+            (Style::Casual, t("Casual"), t("Capitals, less punctuation"), t("Hey are you free tomorrow? Let's do 12 if that works")),
+            (Style::VeryCasual, t("Very casual"), t("No capitals, less punctuation"), t("hey are you free tomorrow? let's do 12 if that works")),
+        ];
+        if self.style_art.cards(ui, &look, kind, now, &cards) {
+            self.save_settings();
+        }
     }
 }
 
@@ -3022,7 +3187,8 @@ mod tests {
         assert_eq!(Page::Home.step(-1), None);
         assert_eq!(Page::Home.step(1), Some(Page::Insights));
         assert_eq!(Page::Settings.step(1), None);
-        assert_eq!(Page::Settings.step(-1), Some(Page::Snippets));
+        assert_eq!(Page::Settings.step(-1), Some(Page::Style));
+        assert_eq!(Page::Style.step(-1), Some(Page::Snippets));
     }
 
     #[test]
@@ -3062,12 +3228,17 @@ impl Hub {
             self.page_at = Instant::now() - Duration::from_secs(1);
             self.welcome = item.welcome;
             self.whats_new = item.whats_new;
+            self.settings_tab = item.tab;
+            self.style_tab = item.kind;
             if item.welcome == Some(2) {
                 self.welcome_base = self.history.len();
             }
             // Every picture at its own size (the default unless it asks for another).
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(item.size.unwrap_or(vec2(980.0, 660.0))));
             self.shot_fix(item.fix);
+        }
+        if item.name == "settings-text" {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("shot-tip"), true));
         }
         let shot = self.shot.as_mut().unwrap();
         shot.frames += 1;
@@ -3640,7 +3811,7 @@ impl eframe::App for Hub {
         if let Some(id) = self.focus_next.take() {
             ctx.memory_mut(|m| m.request_focus(id));
         }
-        if (self.page != Page::Settings || self.welcome.is_some() || self.whats_new) && self.meter.is_some() {
+        if (self.page != Page::Settings || self.settings_tab != SettingsTab::General || self.welcome.is_some() || self.whats_new) && self.meter.is_some() {
             self.meter = None;
             self.meter_for = None;
         }
@@ -3699,7 +3870,7 @@ impl eframe::App for Hub {
             }
             ui.scope_builder(egui::UiBuilder::new().max_rect(page_rect), |ui| {
                 ui.set_clip_rect(page_rect);
-                egui::ScrollArea::vertical().id_salt(self.page.key()).auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt((self.page.key(), self.settings_tab.key())).auto_shrink([false, false]).show(ui, |ui| {
                     let width = (page_rect.width() - 80.0).clamp(200.0, 760.0);
                     // A new page fades in and slides up 8 px.
                     ui.multiply_opacity(k);
@@ -3720,6 +3891,7 @@ impl eframe::App for Hub {
                             Page::Dictionary => self.dictionary(ui),
                             Page::Snippets => self.snippets(ui),
                             Page::Settings if self.whats_new => self.whats_new_page(ui),
+                            Page::Style => self.style_page(ui),
                             Page::Settings => self.settings_page(ui),
                         }
                     });
@@ -3832,7 +4004,7 @@ impl eframe::App for Hub {
         // second. Minimized or in the background: at most once a second.
         self.resize_edges(&ctx);
         let moving = self.phase != "idle"
-            || self.page == Page::Settings
+            || (self.page == Page::Settings && self.settings_tab == SettingsTab::General)
             || self.notice.as_ref().is_some_and(|n| !n.error)
             || self.job_running().is_some()
             || self.welcome == Some(1)
@@ -3920,8 +4092,8 @@ impl Hub {
 /// The app icon (assets/icon-256.png), built into the exe.
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
-fn decode_icon() -> Option<(Vec<u8>, u32, u32)> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
+fn decode_png(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(png));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
@@ -3938,7 +4110,7 @@ fn decode_icon() -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn window_icon() -> egui::IconData {
-    match decode_icon() {
+    match decode_png(ICON_PNG) {
         Some((rgba, width, height)) => egui::IconData { rgba, width, height },
         None => egui::IconData::default(),
     }
@@ -3962,7 +4134,12 @@ fn area_weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
 /// The app icon shrunk on the CPU to exactly `px` screen pixels (averaging every
 /// source pixel), so the sidebar logo has smooth edges at any display scale.
 fn load_logo(ctx: &egui::Context, px: usize) -> Option<egui::TextureHandle> {
-    let (rgba, w, h) = decode_icon()?;
+    Some(ctx.load_texture("logo", shrink_png(ICON_PNG, px)?, egui::TextureOptions::LINEAR))
+}
+
+/// A square PNG at exactly `px` by `px`.
+pub(crate) fn shrink_png(png: &[u8], px: usize) -> Option<egui::ColorImage> {
+    let (rgba, w, h) = decode_png(png)?;
     let (w, h, px) = (w as usize, h as usize, px.clamp(8, 256));
     let (wx, wy) = (area_weights(w, px), area_weights(h, px));
     let norm = (w as f32 / px as f32) * (h as f32 / px as f32);
@@ -3985,8 +4162,7 @@ fn load_logo(ctx: &egui::Context, px: usize) -> Option<egui::TextureHandle> {
             out.extend(acc.iter().map(|v| (v / norm).round().clamp(0.0, 255.0) as u8));
         }
     }
-    let img = egui::ColorImage::from_rgba_premultiplied([px, px], &out);
-    Some(ctx.load_texture("logo", img, egui::TextureOptions::LINEAR))
+    Some(egui::ColorImage::from_rgba_premultiplied([px, px], &out))
 }
 
 /// Saves a picture of every page into `dir` without showing a window: each page,
@@ -4017,14 +4193,20 @@ pub fn shots(dir: &std::path::Path) -> i32 {
                 let (w, h) = v.split_once('x')?;
                 Some(vec2(w.trim().parse().ok()?, h.trim().parse().ok()?))
             });
-            let item = |name: &str, page: Page, welcome: Option<u8>, listening: bool| ShotItem { name: name.into(), page, welcome, listening, whats_new: false, fix: FixShot::None, size: base };
+            let item = |name: &str, page: Page, welcome: Option<u8>, listening: bool| ShotItem { name: name.into(), page, welcome, listening, whats_new: false, tab: SettingsTab::General, kind: Kind::Chat, fix: FixShot::None, size: base };
             let mut queue: Vec<ShotItem> = Page::ALL.iter().map(|&pg| item(pg.key(), pg, None, false)).collect();
             queue.push(item("home-listening", Page::Home, None, true));
             queue.push(ShotItem { size: Some(vec2(980.0, 1120.0)), ..item("insights-tall", Page::Insights, None, false) });
-            queue.push(ShotItem { size: Some(vec2(980.0, 2200.0)), ..item("settings-tall", Page::Settings, None, false) });
+            // Every section of Settings, and Style: as usual, and in the narrowest window (760 wide).
+            for tab in SettingsTab::ALL {
+                queue.push(ShotItem { tab, size: Some(vec2(980.0, 860.0)), ..item(&format!("settings-{}", tab.key()), Page::Settings, None, false) });
+                queue.push(ShotItem { tab, size: Some(vec2(760.0, 1000.0)), ..item(&format!("settings-{}-narrow", tab.key()), Page::Settings, None, false) });
+            }
+            queue.push(ShotItem { size: Some(vec2(760.0, 860.0)), ..item("style-narrow", Page::Style, None, false) });
+            for (name, kind) in [("style-work", Kind::Work), ("style-email", Kind::Email), ("style-other", Kind::Other)] {
+                queue.push(ShotItem { kind, ..item(name, Page::Style, None, false) });
+            }
             queue.push(ShotItem { whats_new: true, ..item("whats-new", Page::Settings, None, false) });
-            // The narrowest window (760 wide, see open_window), every row in sight.
-            queue.push(ShotItem { size: Some(vec2(760.0, 2600.0)), ..item("settings-narrow-tall", Page::Settings, None, false) });
             queue.push(ShotItem { size: Some(vec2(760.0, 1400.0)), ..item("insights-narrow-tall", Page::Insights, None, false) });
             // Fix a word: the tip, a word under the pointer, the popover, the notice after.
             if !first_run {

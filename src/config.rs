@@ -1,6 +1,7 @@
 //! Where Sussurro keeps its files, and the settings it remembers.
 //! The tray engine and the window are separate processes; they share these files.
 
+use crate::style::{Kind, Style};
 use std::path::PathBuf;
 
 /// The speech model. Same Whisper large-v3-turbo in every case; the compressed
@@ -326,6 +327,11 @@ pub struct Settings {
     pub smart_text: bool,
     /// Leave out "um", "uh", "hum" and filler "like", "you know", "tipo".
     pub fillers: bool,
+    /// How to write in chats, work chat, email and everything else.
+    pub style_chat: Style,
+    pub style_work: Style,
+    pub style_email: Style,
+    pub style_other: Style,
     /// Free the model's memory after a while without dictating; it loads again
     /// the moment you press the talk key.
     pub free_idle: bool,
@@ -370,6 +376,10 @@ impl Default for Settings {
             pill_idle: false,
             smart_text: true,
             fillers: true,
+            style_chat: Style::Casual,
+            style_work: Style::Formal,
+            style_email: Style::Formal,
+            style_other: Style::Formal,
             free_idle: true,
             theme: Theme::System,
             ui_lang: UiLang::System,
@@ -436,6 +446,10 @@ impl Settings {
                 ("smart_text", "off") => s.smart_text = false,
                 ("fillers", "on") => s.fillers = true,
                 ("fillers", "off") => s.fillers = false,
+                ("style_chat", v) => s.style_chat = Style::from_key(v).unwrap_or(s.style_chat),
+                ("style_work", v) => s.style_work = Style::from_key(v).unwrap_or(s.style_work),
+                ("style_email", v) => s.style_email = Style::from_key(v).unwrap_or(s.style_email),
+                ("style_other", v) => s.style_other = Style::from_key(v).unwrap_or(s.style_other),
                 ("free_idle", "on") => s.free_idle = true,
                 ("free_idle", "off") => s.free_idle = false,
                 ("theme", "system") => s.theme = Theme::System,
@@ -452,7 +466,20 @@ impl Settings {
 
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(data_dir());
-        let _ = std::fs::write(settings_path(), self.to_ini());
+        // Atomic, so the engine and the window never read half a file.
+        let ini = self.to_ini();
+        if crate::update::write_atomic(&settings_path(), ini.as_bytes()).is_err() {
+            let _ = std::fs::write(settings_path(), ini);
+        }
+    }
+
+    pub fn style_for(&self, kind: Kind) -> Style {
+        match kind {
+            Kind::Chat => self.style_chat,
+            Kind::Work => self.style_work,
+            Kind::Email => self.style_email,
+            Kind::Other => self.style_other,
+        }
     }
 
     fn to_ini(&self) -> String {
@@ -495,7 +522,7 @@ impl Settings {
             UiLang::English => "en",
             UiLang::Portuguese => "pt",
         };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\nfillers={fillers}\nfree_idle={free_idle}\n", pill_idle = if self.pill_idle { "on" } else { "off" }, fillers = if self.fillers { "on" } else { "off" }, free_idle = if self.free_idle { "on" } else { "off" })
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\nfillers={fillers}\nfree_idle={free_idle}\nstyle_chat={}\nstyle_work={}\nstyle_email={}\nstyle_other={}\n", self.style_chat.key(), self.style_work.key(), self.style_email.key(), self.style_other.key(), pill_idle = if self.pill_idle { "on" } else { "off" }, fillers = if self.fillers { "on" } else { "off" }, free_idle = if self.free_idle { "on" } else { "off" })
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -550,6 +577,18 @@ impl Settings {
         }
         if mine.fillers != base.fillers {
             out.fillers = mine.fillers;
+        }
+        if mine.style_chat != base.style_chat {
+            out.style_chat = mine.style_chat;
+        }
+        if mine.style_work != base.style_work {
+            out.style_work = mine.style_work;
+        }
+        if mine.style_email != base.style_email {
+            out.style_email = mine.style_email;
+        }
+        if mine.style_other != base.style_other {
+            out.style_other = mine.style_other;
         }
         if mine.free_idle != base.free_idle {
             out.free_idle = mine.free_idle;
@@ -765,6 +804,22 @@ mod tests {
         disk.free_idle = false;
         let out = Settings::merged(&d, &mine, disk);
         assert!(!out.fillers && !out.free_idle);
+    }
+
+    #[test]
+    fn styles_round_trip_and_merge() {
+        // Files from before 1.9.0 have no style lines; a bad one keeps the default.
+        let d = Settings::parse("fillers=on\nstyle_other=loud\n");
+        assert_eq!((d.style_chat, d.style_work, d.style_email, d.style_other), (Style::Casual, Style::Formal, Style::Formal, Style::Formal));
+        let mut mine = d.clone();
+        mine.style_chat = Style::VeryCasual;
+        mine.style_other = Style::Casual;
+        assert_eq!(Settings::parse(&mine.to_ini()), mine);
+        let mut disk = d.clone();
+        disk.style_email = Style::Casual;
+        let out = Settings::merged(&d, &mine, disk);
+        assert_eq!((out.style_chat, out.style_work, out.style_email, out.style_other), (Style::VeryCasual, Style::Formal, Style::Casual, Style::Casual));
+        assert_eq!(out.style_for(Kind::Chat), Style::VeryCasual);
     }
 
     #[test]

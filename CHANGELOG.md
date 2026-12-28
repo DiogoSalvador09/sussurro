@@ -5,6 +5,18 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-28
+
+### Added
+- Writing style (the new Style page): Formal, Casual (less punctuation) or Very casual (no capitals either), set separately for chats, work chat, email and everything else. Sussurro sees which app you're in, and which site in a browser (WhatsApp Web, Gmail). English and Portuguese, no AI and no wait. Lists keep their commas, and your dictionary words keep their capitals. Each kind of app shows the logos of the apps it covers, and each card shows a sample message with what changes picked out in orange.
+
+### Changed
+- Chats (Discord, WhatsApp, Telegram, Signal, Messenger, Instagram) now start as Casual. Pick Formal on the Style page to keep them as before. Everything else stays Formal.
+- Settings is split into five short sections: General, Text, Sound and pill, App and Advanced. Each setting has one short line, with the full explanation behind the small (i).
+
+### Fixed
+- The always-on logo no longer stays hidden behind the taskbar or another always-on-top window: it comes back in front within a second.
+
 ## [1.8.1] - 2026-12-25
 
 ### Fixed
