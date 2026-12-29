@@ -4,7 +4,7 @@
 
 use crate::style::{Kind, Style};
 use crate::audio::BackgroundMeter;
-use crate::config::{self, EnginePref, InsertMode, Language, Settings, SpeechModel, TalkKey, Theme, UiLang};
+use crate::config::{self, InsertMode, Language, Settings, TalkKey, Theme, UiLang};
 use crate::fix;
 use crate::history::{self, Entry, Stats};
 use crate::i18n::{self, t};
@@ -2395,7 +2395,7 @@ impl Hub {
             ui,
             &p,
             t("Dictionary"),
-            t("Names, slang and rare words, spelled the way you want them. Sussurro gives these to the speech model and fixes them after."),
+            t("Names, slang and rare words, spelled the way you want them. Sussurro fixes them in every dictation."),
         );
         let mut add = false;
         card(ui, &p, Margin::same(16), |ui| {
@@ -2888,45 +2888,13 @@ impl Hub {
     fn settings_advanced(&mut self, ui: &mut egui::Ui) -> bool {
         let p = self.p;
         let mut changed = false;
-        let status = self.status.clone();
-        let now = if status.starts_with("ready on GPU") {
-            t("running on your graphics card").to_string()
-        } else if status.starts_with("ready on CPU") {
-            t("running on your processor").to_string()
-        } else if status.is_empty() {
-            t("starting").to_string()
-        } else if status.starts_with("downloading") {
-            t("downloading the speech model").to_string()
-        } else if status.starts_with("loading") {
-            t("loading the speech model").to_string()
-        } else if status == NOT_RUNNING {
-            t("not running").to_string()
-        } else if engine_failed(&status) {
-            t("stopped by an error (see Home)").to_string()
-        } else {
-            status.to_lowercase()
-        };
         group(ui, &p, "", |ui| {
             setting_row(ui, &p, true, t("Insert text by"), t("Try Typing if an app blocks pasting."), t("Pasting is instant and puts your clipboard back. Typing works in apps that block pasting."), |ui| {
                 changed |= segmented(ui, &p, &mut self.settings.insert, &[(InsertMode::Paste, t("Pasting")), (InsertMode::Type, t("Typing"))]);
             });
         });
         group(ui, &p, t("Speech engine"), |ui| {
-            let tiny = self.settings.model == SpeechModel::Tiny;
-            let line = if tiny { tf!("Now {now}.", now = now) } else { t("Whisper is the most accurate.").to_string() };
-            setting_row(ui, &p, true, t("Speech model"), &line, t("TinyASR is experimental. It's a 38 MB download, very fast on any processor and leaves the graphics card free, but it gets more words wrong, mostly names and technical words."), |ui| {
-                changed |= segmented(ui, &p, &mut self.settings.model, &[(SpeechModel::Whisper, "Whisper"), (SpeechModel::Tiny, t("TinyASR (experimental)"))]);
-            });
-            // TinyASR always runs on the processor and writes everything at the end.
-            if !tiny {
-                setting_row(ui, &p, false, t("Run on"), &tf!("Now {now}.", now = now), t("The processor works on any PC but is slower."), |ui| {
-                    changed |= segmented(ui, &p, &mut self.settings.engine, &[(EnginePref::Auto, t("Graphics card")), (EnginePref::CpuOnly, t("Processor only"))]);
-                });
-                setting_row(ui, &p, false, t("Write while I talk"), t("Long dictations are ready the moment you let go."), t("Long dictations are written in pieces while you talk, so they're ready the moment you let go."), |ui| {
-                    changed |= switch(ui, &p, &mut self.settings.stream);
-                });
-            }
-            setting_row(ui, &p, false, t("Free memory when idle"), t("Unloads the speech model after 10 minutes."), t("After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, so the first dictation can take a second or two longer."), |ui| {
+            setting_row(ui, &p, true, t("Free memory when idle"), t("Unloads the speech model after 10 minutes."), t("After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, so the first dictation can take a moment longer."), |ui| {
                 changed |= switch(ui, &p, &mut self.settings.free_idle);
             });
         });

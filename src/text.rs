@@ -129,7 +129,7 @@ pub fn to_pt_pt(s: &str) -> String {
     t.concat()
 }
 
-/// Collapses whitespace and drops the bracketed non-speech tags whisper sometimes emits.
+/// Collapses whitespace and drops the bracketed non-speech tags a speech model can emit.
 pub fn tidy(s: &str) -> String {
     let out = s.to_string();
     // Remove whole tags like [BLANK_AUDIO], [Música], (risos)
@@ -237,7 +237,7 @@ fn worded_as_question(words: &[String], pt: bool) -> bool {
         && at(0) != "when"
 }
 
-/// Gives questions the "?" Whisper left as a full stop: sentences worded as a
+/// Gives questions the "?" the model left as a full stop: sentences worded as a
 /// question, and the last one when the voice went up at the end (`asked`).
 /// Only ever swaps a "." for a "?".
 pub fn mark_questions(s: &str, lang: &str, asked: bool) -> String {
@@ -343,7 +343,7 @@ pub fn drop_fillers(s: &str, lang: &str) -> String {
     drop_stutters(&out.join(" "))
 }
 
-/// Whisper writes a pause as "...". In the middle of a sentence it goes (or
+/// The model writes a pause as "...". In the middle of a sentence it goes (or
 /// becomes a full stop before a capital); at the start it goes; at the end it
 /// stays "..." so the next dictation can carry the sentence on (see carry.rs).
 /// A spoken "dot dot dot" / "ponto ponto ponto" becomes "…", which is kept.
@@ -378,14 +378,14 @@ pub fn ellipses(s: &str) -> String {
     out.replace('\u{E000}', "…").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Phrases whisper invents from silence or noise that nobody dictates
+/// Phrases a speech model invents from silence or noise that nobody dictates
 /// (video outros, subtitle credits): always dropped.
 const ALWAYS_INVENTED: &[&str] = &[
     "thanks for watching", "thank you for watching", "legendas pela comunidade amara.org",
     "subtitles by the amara.org community",
 ];
 
-/// Short phrases whisper also invents from noise, but that people really say
+/// Short phrases it also invents from noise, but that people really say
 /// ("Obrigado.", "Thank you."): dropped only when the audio backs that up.
 const OFTEN_INVENTED: &[&str] = &[
     "thank you", "thank you very much", "thanks", "you", "bye", "obrigado", "obrigada", "muito obrigado",
@@ -403,38 +403,22 @@ pub struct Evidence {
     pub peak: f32,
     /// Seconds of audio above the speech level.
     pub voiced_secs: f32,
-    /// Highest no-speech probability whisper gave a segment it kept.
-    pub no_speech: f32,
 }
 
 /// Quiet: a peak under about -34 dBFS is background noise, not a voice at the mic.
 const WEAK_PEAK: f32 = 0.02;
 /// Short: even "Bye." takes longer than this.
 const SHORT_VOICED_SECS: f32 = 0.2;
-/// Whisper itself doubts there was speech.
-const DOUBTFUL_NO_SPEECH: f32 = 0.4;
 
 /// True when `s` should be thrown away as invented: always for the stock
-/// outro phrases, and for the short ones only when the audio was weak or short,
-/// or whisper thought it was probably not speech.
+/// outro phrases, and for the short ones only when the audio was weak or short.
 pub fn drop_as_hallucination(s: &str, ev: &Evidence) -> bool {
     let l = normalise(s);
     if l.is_empty() || ALWAYS_INVENTED.contains(&l.as_str()) {
         return true;
     }
     OFTEN_INVENTED.contains(&l.as_str())
-        && (ev.peak < WEAK_PEAK || ev.voiced_secs < SHORT_VOICED_SECS || ev.no_speech > DOUBTFUL_NO_SPEECH)
-}
-
-/// Whisper sometimes "hears" a line of its own prompt in noise ("I just carry on.").
-/// A short dictation that is just a piece of the prompt is dropped.
-pub fn echoes_prompt(s: &str, prompts: &[&str], voiced_secs: f32) -> bool {
-    let l = normalise(s);
-    let l = l.trim_matches(|c: char| !c.is_alphanumeric());
-    if l.split_whitespace().count() < 2 || voiced_secs >= 1.0 {
-        return false;
-    }
-    prompts.iter().any(|p| p.to_lowercase().contains(l))
+        && (ev.peak < WEAK_PEAK || ev.voiced_secs < SHORT_VOICED_SECS)
 }
 
 #[cfg(test)]
@@ -571,14 +555,13 @@ mod tests {
 
     #[test]
     fn hallucinations_need_weak_audio() {
-        let clear = Evidence { peak: 0.2, voiced_secs: 0.6, no_speech: 0.05 };
+        let clear = Evidence { peak: 0.2, voiced_secs: 0.6 };
         // Really said, clearly: kept.
         assert!(!drop_as_hallucination("Obrigado.", &clear));
         assert!(!drop_as_hallucination("Thank you.", &clear));
-        // Same words from a quiet room, a blip, or audio whisper doubts: dropped.
+        // Same words from a quiet room, or a blip: dropped.
         assert!(drop_as_hallucination("Obrigado.", &Evidence { peak: 0.01, ..clear }));
         assert!(drop_as_hallucination("Thank you.", &Evidence { voiced_secs: 0.1, ..clear }));
-        assert!(drop_as_hallucination("you", &Evidence { no_speech: 0.6, ..clear }));
         // Video outros and subtitle credits are never dictation.
         assert!(drop_as_hallucination("Thanks for watching!", &clear));
         // Stutters from real dictations.
@@ -599,11 +582,8 @@ mod tests {
         assert_eq!(drop_stutters("Room 10 10 times"), "Room 10 10 times");
         assert_eq!(drop_stutters("muito muito bom"), "muito muito bom");
         assert_eq!(drop_stutters("Olá, olá, tudo bem?"), "Olá, tudo bem?");
-        assert!(echoes_prompt("I just carry on.", &["and when I pause, I just carry on."], 0.1));
-        assert!(!echoes_prompt("I just carry on.", &["and when I pause, I just carry on."], 1.5));
-        assert!(!echoes_prompt("Hello.", &["Hello, how are you?"], 0.1));
         assert!(drop_as_hallucination("  ", &clear));
         // Ordinary text is never touched.
-        assert!(!drop_as_hallucination("Obrigado pela ajuda.", &Evidence { peak: 0.01, voiced_secs: 0.0, no_speech: 0.7 }));
+        assert!(!drop_as_hallucination("Obrigado pela ajuda.", &Evidence { peak: 0.01, voiced_secs: 0.0 }));
     }
 }

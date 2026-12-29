@@ -1,4 +1,4 @@
-//! Your dictionary (words Whisper should know and spell your way) and snippets
+//! Your dictionary (words spelled your way) and snippets
 //! (say a short trigger, get a longer text). Stored in words.json.
 
 use crate::config;
@@ -82,22 +82,6 @@ impl Words {
         added
     }
 
-    /// Extra context for Whisper so it knows how your words are spelled.
-    pub fn prompt_terms(&self) -> String {
-        let mut out = String::new();
-        for w in &self.words {
-            let t = if w.replacement.is_empty() { &w.phrase } else { &w.replacement };
-            if out.len() + t.len() > 220 {
-                break;
-            }
-            if !out.is_empty() {
-                out.push_str(", ");
-            }
-            out.push_str(t);
-        }
-        out
-    }
-
     /// Applies spellings, replacements and snippets to a finished transcript.
     pub fn apply(&self, text: &str) -> String {
         // A whole dictation that is just a trigger becomes the snippet exactly.
@@ -155,7 +139,7 @@ pub fn replace_phrase(text: &str, pat: &str, with: &str) -> String {
     out
 }
 
-/// How many words differ between Whisper's text and the text after the dictionary
+/// How many words differ between the model's text and the text after the dictionary
 /// and snippets ran (for the Insights "fixes" count).
 pub fn changed_words(before: &str, after: &str) -> u32 {
     if before == after {
@@ -212,7 +196,6 @@ mod tests {
         assert_eq!(w.learn(&found, 5), ["Higgsfield", "Kaffeehaus"]);
         assert_eq!(w.words[1], Word { phrase: "Higsfield".into(), replacement: "Higgsfield".into(), learned: true, added: 5 });
         assert_eq!(w.apply("ask higsfield"), "ask Higgsfield");
-        assert!(w.prompt_terms().contains("Higgsfield"));
         // Learned again: nothing new.
         assert!(w.learn(&found, 6).is_empty());
         // Old files load, and words you typed in stay without the new fields.

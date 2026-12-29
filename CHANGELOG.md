@@ -5,10 +5,15 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-29
 
-### Added
-- Experimental speech model: TinyASR (Settings › Advanced › Speech model). A 38 MB download that runs on any processor, writes a sentence in about a tenth of a second and leaves the graphics card free. It gets more words wrong than Whisper, mostly names and technical words. Whisper stays the default.
+### Changed
+- New speech model: TinyASR replaces Whisper. It's a 38 MB download instead of 874 MB, runs on the processor of any PC and leaves the graphics card free. A sentence takes about a tenth of a second, with or without a good graphics card. It gets more words wrong than Whisper did, mostly names and technical words; the Dictionary helps with the ones you use often.
+- The program is about a quarter of its old size.
+- Your dictionary is applied after the text is written. It no longer guides the speech model while it listens.
+
+### Removed
+- Whisper, and with it two settings that only it needed: Run on (graphics card or processor) and Write while I talk.
 
 ## [1.9.0] - 2026-12-28
 

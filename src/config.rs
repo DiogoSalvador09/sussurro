@@ -4,35 +4,6 @@
 use crate::style::{Kind, Style};
 use std::path::PathBuf;
 
-/// The speech model. Same Whisper large-v3-turbo in every case; the compressed
-/// versions use less graphics memory. SUSSURRO_MODEL=f16|q8_0|q5_0 overrides (for benchmarks).
-pub const DEFAULT_MODEL: &str = "q8_0";
-
-/// (name, file, size in bytes of the published file)
-const MODELS: [(&str, &str, u64); 3] = [
-    ("f16", "ggml-large-v3-turbo.bin", 1_624_555_275),
-    ("q8_0", "ggml-large-v3-turbo-q8_0.bin", 874_188_075),
-    ("q5_0", "ggml-large-v3-turbo-q5_0.bin", 574_041_195),
-];
-
-fn model_entry() -> (&'static str, &'static str, u64) {
-    let want = std::env::var("SUSSURRO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-    MODELS.iter().copied().find(|m| m.0 == want).unwrap_or(MODELS[1])
-}
-
-pub fn model_file() -> &'static str {
-    model_entry().1
-}
-
-pub fn model_url() -> String {
-    format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}", model_file())
-}
-
-/// Anything far smaller than the published file is a broken download.
-pub fn model_min_bytes() -> u64 {
-    model_entry().2 * 95 / 100
-}
-
 /// Registered window message the window sends the engine after changing settings or words.
 pub const RELOAD_MESSAGE: &str = "Sussurro.Reload";
 /// Class name of the engine's hidden window (the window finds the engine with it).
@@ -55,10 +26,6 @@ pub fn models_dir() -> PathBuf {
     data_dir().join("models")
 }
 
-pub fn model_path() -> PathBuf {
-    models_dir().join(model_file())
-}
-
 pub fn history_path() -> PathBuf {
     data_dir().join("history.jsonl")
 }
@@ -70,12 +37,6 @@ pub fn words_path() -> PathBuf {
 /// One line the engine rewrites whenever its state changes, read by the window.
 pub fn status_path() -> PathBuf {
     data_dir().join("status.txt")
-}
-
-pub fn model_ready() -> bool {
-    std::fs::metadata(model_path())
-        .map(|m| m.len() >= model_min_bytes())
-        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -290,39 +251,6 @@ fn windows_key_name(vk: u32) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EnginePref {
-    /// Graphics card when there is one, processor otherwise.
-    Auto,
-    CpuOnly,
-}
-
-/// Which speech model writes your words.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SpeechModel {
-    /// Whisper large-v3-turbo: the most accurate.
-    Whisper,
-    /// Experimental: small and quick on any processor, with more mistakes.
-    Tiny,
-}
-
-impl SpeechModel {
-    /// Its files are on this PC.
-    pub fn ready(self) -> bool {
-        match self {
-            SpeechModel::Whisper => model_ready(),
-            SpeechModel::Tiny => crate::tiny::ready(),
-        }
-    }
-}
-
-/// What the engine loads: the model, and what it runs on (Whisper only).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct EngineChoice {
-    pub model: SpeechModel,
-    pub pref: EnginePref,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub language: Language,
@@ -330,8 +258,6 @@ pub struct Settings {
     pub talk_key: TalkKey,
     /// Microphone by name; None = the Windows default.
     pub mic: Option<String>,
-    pub engine: EnginePref,
-    pub model: SpeechModel,
     pub keep_history: bool,
     /// The first-run screens in the window were finished or skipped.
     pub welcomed: bool,
@@ -341,8 +267,6 @@ pub struct Settings {
     pub hands_free: bool,
     /// The History tip "click any word to fix how it's spelled" was dismissed.
     pub tip_fix_seen: bool,
-    /// Write while I talk: long dictations are written in pieces while recording.
-    pub stream: bool,
     /// A soft tick when listening starts and stops.
     pub sounds: bool,
     /// Mute other apps' sound while you talk (only ones playing), put back after.
@@ -391,14 +315,11 @@ impl Default for Settings {
             insert: InsertMode::Paste,
             talk_key: TalkKey::CtrlWin,
             mic: None,
-            engine: EnginePref::Auto,
-            model: SpeechModel::Whisper,
             keep_history: true,
             welcomed: false,
             learn_words: true,
             hands_free: true,
             tip_fix_seen: false,
-            stream: true,
             sounds: false,
             mute_audio: true,
             pill_idle: false,
@@ -425,10 +346,6 @@ pub fn settings_modified() -> Option<std::time::SystemTime> {
 }
 
 impl Settings {
-    pub fn engine_choice(&self) -> EngineChoice {
-        EngineChoice { model: self.model, pref: self.engine }
-    }
-
     pub fn load() -> Settings {
         Settings::parse(&std::fs::read_to_string(settings_path()).unwrap_or_default())
     }
@@ -454,10 +371,6 @@ impl Settings {
                 }
                 ("mic", "") => s.mic = None,
                 ("mic", name) => s.mic = Some(name.to_string()),
-                ("engine", "auto") => s.engine = EnginePref::Auto,
-                ("engine", "cpu") => s.engine = EnginePref::CpuOnly,
-                ("model", "whisper") => s.model = SpeechModel::Whisper,
-                ("model", "tinyasr") => s.model = SpeechModel::Tiny,
                 ("history", "on") => s.keep_history = true,
                 ("history", "off") => s.keep_history = false,
                 ("welcomed", "yes") => s.welcomed = true,
@@ -468,8 +381,6 @@ impl Settings {
                 ("hands_free", "no") => s.hands_free = false,
                 ("tip_fix", "seen") => s.tip_fix_seen = true,
                 ("tip_fix", "new") => s.tip_fix_seen = false,
-                ("stream", "on") => s.stream = true,
-                ("stream", "off") => s.stream = false,
                 ("sounds", "on") => s.sounds = true,
                 ("sounds", "off") => s.sounds = false,
                 ("mute_audio", "on") => s.mute_audio = true,
@@ -532,21 +443,12 @@ impl Settings {
             TalkKey::CapsLock => "caps_lock".to_string(),
             TalkKey::Custom(k) => k.to_setting(),
         };
-        let engine = match self.engine {
-            EnginePref::Auto => "auto",
-            EnginePref::CpuOnly => "cpu",
-        };
-        let model = match self.model {
-            SpeechModel::Whisper => "whisper",
-            SpeechModel::Tiny => "tinyasr",
-        };
         let mic = self.mic.clone().unwrap_or_default().replace(['\r', '\n'], " ");
         let history = if self.keep_history { "on" } else { "off" };
         let welcomed = if self.welcomed { "yes" } else { "no" };
         let learn = if self.learn_words { "on" } else { "off" };
         let hands_free = if self.hands_free { "yes" } else { "no" };
         let tip_fix = if self.tip_fix_seen { "seen" } else { "new" };
-        let stream = if self.stream { "on" } else { "off" };
         let sounds = if self.sounds { "on" } else { "off" };
         let mute_audio = if self.mute_audio { "on" } else { "off" };
         let smart_text = if self.smart_text { "on" } else { "off" };
@@ -560,7 +462,7 @@ impl Settings {
             UiLang::English => "en",
             UiLang::Portuguese => "pt",
         };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nmodel={model}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\nfillers={fillers}\nfree_idle={free_idle}\nstyle_chat={}\nstyle_work={}\nstyle_email={}\nstyle_other={}\n", self.style_chat.key(), self.style_work.key(), self.style_email.key(), self.style_other.key(), pill_idle = if self.pill_idle { "on" } else { "off" }, fillers = if self.fillers { "on" } else { "off" }, free_idle = if self.free_idle { "on" } else { "off" })
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\nfillers={fillers}\nfree_idle={free_idle}\nstyle_chat={}\nstyle_work={}\nstyle_email={}\nstyle_other={}\n", self.style_chat.key(), self.style_work.key(), self.style_email.key(), self.style_other.key(), pill_idle = if self.pill_idle { "on" } else { "off" }, fillers = if self.fillers { "on" } else { "off" }, free_idle = if self.free_idle { "on" } else { "off" })
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -580,12 +482,6 @@ impl Settings {
         if mine.mic != base.mic {
             out.mic = mine.mic.clone();
         }
-        if mine.engine != base.engine {
-            out.engine = mine.engine;
-        }
-        if mine.model != base.model {
-            out.model = mine.model;
-        }
         if mine.keep_history != base.keep_history {
             out.keep_history = mine.keep_history;
         }
@@ -600,9 +496,6 @@ impl Settings {
         }
         if mine.tip_fix_seen != base.tip_fix_seen {
             out.tip_fix_seen = mine.tip_fix_seen;
-        }
-        if mine.stream != base.stream {
-            out.stream = mine.stream;
         }
         if mine.sounds != base.sounds {
             out.sounds = mine.sounds;
@@ -803,13 +696,11 @@ mod tests {
     }
 
     #[test]
-    fn stream_and_sounds_round_trip_and_merge() {
-        // Files from before 1.3.0 have neither line: the defaults apply.
+    fn sounds_round_trip_and_merge() {
+        // Files from before 1.3.0 have no line: the default applies.
         let old = Settings::parse("language=en\nhands_free=no\ntip_fix=seen\n");
-        assert!(old.stream);
         assert!(!old.sounds);
         let mut mine = Settings::default();
-        mine.stream = false;
         mine.sounds = true;
         assert_eq!(Settings::parse(&mine.to_ini()), mine);
         // Switching them here keeps a change the tray made meanwhile, and the other way round.
@@ -817,7 +708,7 @@ mod tests {
         let mut disk = base.clone();
         disk.language = Language::Portuguese;
         let out = Settings::merged(&base, &mine, disk);
-        assert!(!out.stream && out.sounds);
+        assert!(out.sounds);
         assert_eq!(out.language, Language::Portuguese);
         let mut disk = mine.clone();
         disk.sounds = false;
@@ -848,15 +739,8 @@ mod tests {
     }
 
     #[test]
-    fn speech_model_round_trip_and_merge() {
-        // Files from before the choice existed, and unknown values, mean Whisper.
-        let d = Settings::parse("engine=cpu\nmodel=other\n");
-        assert_eq!(d.model, SpeechModel::Whisper);
-        let mut mine = d.clone();
-        mine.model = SpeechModel::Tiny;
-        assert_eq!(Settings::parse(&mine.to_ini()).model, SpeechModel::Tiny);
-        assert_eq!(Settings::merged(&d, &mine, d.clone()).model, SpeechModel::Tiny);
-        assert_eq!(Settings::merged(&d, &d, mine.clone()).model, SpeechModel::Tiny);
+    fn lines_from_the_whisper_days_are_ignored() {
+        assert_eq!(Settings::parse("engine=cpu\nmodel=whisper\nstream=off\n"), Settings::default());
     }
 
     #[test]

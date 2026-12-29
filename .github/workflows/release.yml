@@ -6,7 +6,7 @@
 # Pushes to main run the same build and tests without publishing. That keeps a
 # compiled cache on main, which tag builds can reuse: GitHub never shares a cache
 # saved by one tag with the next tag, so without it every release built
-# whisper.cpp and all crates from scratch (about 9 minutes).
+# all crates from scratch.
 #
 # The asset names are a fixed contract with the app's updater, which downloads
 # exactly `sussurro-windows-x64.exe` and checks it against
@@ -35,13 +35,9 @@ env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
   IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
   CARGO_TERM_COLOR: always
-  # Static C/C++ runtime, so the exe doesn't need MSVCP140/VCRUNTIME140 on the
+  # Static C runtime, so the exe doesn't need VCRUNTIME140 on the
   # user's PC (same as .cargo/config.example.toml, which CI doesn't read).
   RUSTFLAGS: "-C target-feature=+crt-static"
-  CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
-  CMAKE_POLICY_DEFAULT_CMP0091: NEW
-  # Pinned Vulkan SDK. 1.4.309.0 is the version install-vulkan-sdk lists as known working.
-  VULKAN_SDK_VERSION_PIN: "1.4.309.0"
 
 jobs:
   release:
@@ -81,55 +77,17 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
-      # Exports VULKAN_SDK and adds its bin folder (glslc) to PATH.
-      # whisper.cpp's ggml-vulkan backend needs both at build time.
-      - name: Install Vulkan SDK
-        uses: humbletim/install-vulkan-sdk@v1.2
-        with:
-          version: ${{ env.VULKAN_SDK_VERSION_PIN }}
-          # Its cache step uses actions/cache@v4 (Node 20, deprecated); the
-          # installer is downloaded each release instead.
-          cache: false
-
-      # cl.exe, link.exe and rc.exe on PATH for CMake, cc and embed-resource.
+      # cl.exe, link.exe and rc.exe on PATH for cc and embed-resource.
       # Maintained fork of ilammy/msvc-dev-cmd (which still runs on Node 20).
       - name: Set up MSVC developer environment
         uses: TheMrMilchmann/setup-msvc-dev@v4
         with:
           arch: x64
 
-      # Ninja instead of MSBuild: MSBuild hits Windows' 260-character path limit
-      # inside ggml-vulkan's shader generator. cmake/ninja.cmake reads
-      # CMAKE_MAKE_PROGRAM from the environment for every nested CMake run.
-      - name: Install Ninja
-        run: |
-          choco install ninja --no-progress -y
-          $ninja = (Get-Command ninja).Source
-          "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
-          "CMAKE_MAKE_PROGRAM=$ninja" >> $env:GITHUB_ENV
-          "CMAKE_TOOLCHAIN_FILE=${{ github.workspace }}\cmake\ninja.cmake" >> $env:GITHUB_ENV
-
-      # bindgen (whisper-rs-sys) needs libclang. LLVM ships on GitHub's Windows
-      # images; fall back to the libclang wheel if it is ever missing.
-      - name: Locate libclang
-        run: |
-          $llvm = "C:\Program Files\LLVM\bin"
-          if (Test-Path "$llvm\libclang.dll") {
-            "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
-          } else {
-            python -m pip install --quiet libclang
-            $native = python -c "import clang, os; print(os.path.join(os.path.dirname(clang.__file__), 'native'))"
-            "LIBCLANG_PATH=$native" >> $env:GITHUB_ENV
-          }
-
       - name: Show toolchain
         run: |
           rustc --version
           cargo --version
-          cmake --version
-          ninja --version
-          Write-Host "VULKAN_SDK=$env:VULKAN_SDK"
-          Write-Host "LIBCLANG_PATH=$env:LIBCLANG_PATH"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

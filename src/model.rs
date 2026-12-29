@@ -3,35 +3,14 @@
 //! so a cut-off download is never mistaken for a model. A cut-off download is
 //! resumed from where it stopped (HTTP Range), and a stalled one is retried.
 
-use crate::config;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
-
-/// The whisper.cpp model repository at a fixed commit, so the file can't change
-/// under us. Checked with a HEAD request: each file below answers 200 with the
-/// listed size.
-const REVISION: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
-
-/// Exact sizes of the files at [`REVISION`].
-const SIZES: &[(&str, u64)] = &[
-    ("ggml-large-v3-turbo.bin", 1_624_555_275),
-    ("ggml-large-v3-turbo-q8_0.bin", 874_188_075),
-    ("ggml-large-v3-turbo-q5_0.bin", 574_041_195),
-];
 
 /// Tries per [`download`] call before giving up (the engine tries again later).
 const ATTEMPTS: u32 = 5;
 /// No data for this long counts as a stalled connection.
 const STALL: Duration = Duration::from_secs(30);
-
-fn pinned_url(file: &str) -> String {
-    format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/{REVISION}/{file}")
-}
-
-fn expected_size(file: &str) -> Option<u64> {
-    SIZES.iter().find(|(f, _)| *f == file).map(|(_, n)| *n)
-}
 
 /// Wait before try number `attempt` (0-based): 2, 4, 8, 16 s, capped at 30.
 fn backoff(attempt: u32) -> Duration {
@@ -174,70 +153,9 @@ fn fetch_once(
     Ok(total)
 }
 
-/// Downloads the model, resuming and retrying with backoff. Errors are worth
-/// showing to the user; the caller decides when to try again.
-pub fn download(mut progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf, String> {
-    let dest = config::model_path();
-    if config::model_ready() {
-        return Ok(dest);
-    }
-    std::fs::create_dir_all(config::models_dir()).map_err(|e| format!("can't create models folder: {e}"))?;
-    let part = dest.with_extension("bin.part");
-    let file = config::model_file();
-    let want = expected_size(file);
-    let agent = agent();
-    let mut url = pinned_url(file);
-
-    let mut last_err = String::new();
-    let mut finished = None;
-    for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            std::thread::sleep(backoff(attempt - 1));
-        }
-        match fetch_once(&agent, &url, &part, want, &mut progress) {
-            Ok(total) => {
-                let got = file_len(&part);
-                match total {
-                    // Stopped short without an error: resume on the next try.
-                    Some(t) if got < t => last_err = format!("download incomplete ({got} of {t} bytes)"),
-                    Some(t) if got > t => {
-                        let _ = std::fs::remove_file(&part);
-                        last_err = format!("download too long ({got} of {t} bytes)");
-                    }
-                    _ => {
-                        finished = Some(got);
-                        break;
-                    }
-                }
-            }
-            Err(Failure::Fatal(e)) if e.contains("HTTP 404") && url != config::model_url() => {
-                // The pinned revision went away: fall back to the latest one.
-                url = config::model_url();
-                let _ = std::fs::remove_file(&part);
-                last_err = e;
-            }
-            Err(Failure::Fatal(e)) => return Err(e),
-            Err(Failure::Retry(e)) => last_err = e,
-        }
-    }
-    let Some(done) = finished else { return Err(last_err) };
-
-    // Final size check: exact when the file is known, otherwise "close enough".
-    let ok = match want {
-        Some(w) if url != config::model_url() => done == w,
-        _ => done >= config::model_min_bytes(),
-    };
-    if !ok {
-        let _ = std::fs::remove_file(&part);
-        return Err(format!("downloaded file has the wrong size ({done} bytes)"));
-    }
-    std::fs::rename(&part, &dest).map_err(|e| format!("can't finish model file: {e}"))?;
-    Ok(dest)
-}
-
-/// Downloads TinyASR's three small files, checks each against its SHA-256 and
+/// Downloads the model's three small files, resuming and retrying with backoff, checks each against its SHA-256 and
 /// unpacks it. Files already in place are kept.
-pub fn download_tiny(mut progress: impl FnMut(u64, Option<u64>)) -> Result<(), String> {
+pub fn download(mut progress: impl FnMut(u64, Option<u64>)) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let dir = crate::tiny::dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't create models folder: {e}"))?;
@@ -317,26 +235,17 @@ mod tests {
         assert_eq!(s, [2, 4, 8, 16, 30, 30]);
     }
 
-    #[test]
-    fn pinned_sizes_cover_every_model() {
-        for f in ["ggml-large-v3-turbo.bin", "ggml-large-v3-turbo-q8_0.bin", "ggml-large-v3-turbo-q5_0.bin"] {
-            assert!(expected_size(f).is_some(), "{f}");
-        }
-        assert_eq!(expected_size(config::model_file()).map(|n| n >= config::model_min_bytes()), Some(true));
-        assert!(pinned_url("x.bin").contains(REVISION));
-    }
-
-    /// Network: the last 75 bytes of the pinned model through the same Range
+    /// Network: the last 75 bytes of a model file through the same Range
     /// path. Run with `cargo test --release -- --ignored live_range`.
     #[test]
     #[ignore]
     fn live_range() {
-        let file = "ggml-large-v3-turbo-q8_0.bin";
-        let total = expected_size(file).unwrap();
+        let (file, total, ..) = crate::tiny::FILES[0];
+        let url = format!("{}/{file}.gz", crate::tiny::URL);
         let part = std::env::temp_dir().join(format!("sussurro-range-{}.part", std::process::id()));
         // set_len makes the big placeholder without writing it.
         std::fs::File::create(&part).unwrap().set_len(total - 75).unwrap();
-        let got = fetch_once(&agent(), &pinned_url(file), &part, Some(total), &mut |_, _| {});
+        let got = fetch_once(&agent(), &url, &part, Some(total), &mut |_, _| {});
         assert!(matches!(got, Ok(Some(t)) if t == total));
         assert_eq!(file_len(&part), total);
         let _ = std::fs::remove_file(&part);

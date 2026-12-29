@@ -62,8 +62,8 @@ fn step_move() -> Step {
     let masked = v.mask_win_up.is_some();
     log.push(format!("release -> {:?}, Start menu masked: {masked}", v.action.0));
     let raw = sink.take();
-    let pcm = audio::resample(&raw, rate, audio::WHISPER_RATE);
-    let expect = (secs * audio::WHISPER_RATE as f32) as usize;
+    let pcm = audio::resample(&raw, rate, audio::MODEL_RATE);
+    let expect = (secs * audio::MODEL_RATE as f32) as usize;
     let size_ok = pcm.len().abs_diff(expect) <= 2;
     let speech = stt::has_speech(&pcm);
     chord.key(hotkey::VK_LCONTROL, false);
@@ -117,7 +117,7 @@ fn step_act(instance: HINSTANCE) -> Step {
     }
     unsafe { DestroyWindow(owner) };
 
-    let model = if crate::config::Settings::load().model.ready() { "model on disk" } else { "model not downloaded yet (fetched on first run)" };
+    let model = if crate::tiny::ready() { "model on disk" } else { "model not downloaded yet (fetched on first run)" };
     Step {
         step: "act",
         passed: pt_ok && clip_ok,

@@ -1,22 +1,5 @@
-# Copy to .cargo/config.toml and point these at your own install.
-# whisper.cpp needs CMake, libclang and (for the GPU build) the Vulkan SDK.
-[env]
-CMAKE = "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"
-# pip install libclang, then point at its native folder:
-LIBCLANG_PATH = "C:\\path\\to\\site-packages\\clang\\native"
-VULKAN_SDK = "C:\\VulkanSDK\\1.4.363.0"
-# MSBuild hits Windows' 260-character path limit inside ggml-vulkan's shader
-# generator; Ninja (also shipped with Visual Studio) doesn't.
-CMAKE_GENERATOR = "Ninja"
-CMAKE_MAKE_PROGRAM = "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\Ninja\\ninja.exe"
-CMAKE_TOOLCHAIN_FILE = { value = "cmake/ninja.cmake", relative = true }
-# Link the C/C++ runtime into the exe (no MSVCP140/VCRUNTIME140 needed on the
-# user's PC). whisper-rs-sys passes CMAKE_* variables on to whisper.cpp's CMake;
-# CMP0091 makes CMake honour CMAKE_MSVC_RUNTIME_LIBRARY (/MT) for it.
-CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
-CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
-
-# Static C runtime for the Rust side too (matches the /MT whisper.cpp build).
+# Copy to .cargo/config.toml.
+# Static C runtime: no VCRUNTIME140 needed on the user's PC.
 # CI sets the same flag through RUSTFLAGS in .github/workflows/release.yml.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

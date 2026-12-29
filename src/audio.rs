@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-pub const WHISPER_RATE: u32 = 16_000;
+pub const MODEL_RATE: u32 = 16_000;
 
 /// Collects mono samples at the device rate and keeps a live loudness value for the pill.
 #[derive(Clone)]
@@ -45,11 +45,6 @@ impl Sink {
             let lvl = ((db + 55.0) / 43.0).clamp(0.0, 1.0);
             self.level.store(lvl.to_bits(), Ordering::Relaxed);
         }
-    }
-
-    /// A copy of the samples from `from` on (while recording, for the chunker).
-    pub fn copy_from(&self, from: usize) -> Vec<f32> {
-        self.samples.lock().map(|b| b.get(from..).map(<[f32]>::to_vec).unwrap_or_default()).unwrap_or_default()
     }
 
     pub fn take(&self) -> Vec<f32> {
@@ -117,30 +112,9 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
-/// Marks a recording that is written in pieces while you talk (stream.rs).
-#[derive(Clone, Debug)]
-pub struct ChunkTag {
-    pub take: u64,
-    pub lang: crate::config::Language,
-    /// The app you were talking into (for the language hint).
-    pub app: String,
-}
-
-/// One piece of a recording still going on, cut at a pause.
-pub struct Chunk {
-    pub tag: ChunkTag,
-    /// 0, 1, 2... in order.
-    pub index: usize,
-    pub samples_16k: Vec<f32>,
-}
-
-/// How often a recording written in pieces is checked for a pause.
-const CHUNK_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-
 pub enum Cmd {
-    /// Start recording from this microphone (None = Windows default); with a
-    /// tag, pieces are handed out while recording.
-    Start(Option<String>, Option<ChunkTag>),
+    /// Start recording from this microphone (None = Windows default).
+    Start(Option<String>),
     /// Stop and hand back the recording as 16 kHz mono.
     Stop(Sender<Recording>),
     /// Stop and throw the recording away.
@@ -150,10 +124,6 @@ pub enum Cmd {
 pub struct Recording {
     pub samples_16k: Vec<f32>,
     pub error: Option<String>,
-    /// The take it belongs to when it was written in pieces (0 otherwise).
-    pub take: u64,
-    /// Where the pieces already handed out end, at 16 kHz. Empty = one piece, as always.
-    pub cuts: Vec<usize>,
 }
 
 pub struct Recorder {
@@ -162,19 +132,19 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn spawn(on_error: impl Fn(String) + Send + 'static, on_chunk: impl Fn(Chunk) + Send + 'static) -> Recorder {
+    pub fn spawn(on_error: impl Fn(String) + Send + 'static) -> Recorder {
         let (tx, rx) = channel::<Cmd>();
         let sink = Sink::new();
         let level = sink.level_handle();
         std::thread::Builder::new()
             .name("sussurro-audio".into())
-            .spawn(move || audio_thread(rx, sink, on_error, on_chunk))
+            .spawn(move || audio_thread(rx, sink, on_error))
             .expect("audio thread");
         Recorder { tx, level }
     }
 
-    pub fn start(&self, mic: Option<String>, chunks: Option<ChunkTag>) {
-        let _ = self.tx.send(Cmd::Start(mic, chunks));
+    pub fn start(&self, mic: Option<String>) {
+        let _ = self.tx.send(Cmd::Start(mic));
     }
 
     pub fn stop(&self) -> Receiver<Recording> {
@@ -188,55 +158,20 @@ impl Recorder {
     }
 }
 
-/// A recording being cut into pieces: the chunker, its tag, how much of the
-/// sink it has read, and the next piece's number.
-struct Pieces {
-    chunker: crate::stream::Chunker,
-    tag: ChunkTag,
-    read: usize,
-    next: usize,
-}
-
-fn audio_thread(rx: Receiver<Cmd>, sink: Sink, on_error: impl Fn(String), on_chunk: impl Fn(Chunk)) {
-    use std::sync::mpsc::RecvTimeoutError;
+fn audio_thread(rx: Receiver<Cmd>, sink: Sink, on_error: impl Fn(String)) {
     let mut stream: Option<cpal::Stream> = None;
-    let mut rate = WHISPER_RATE;
+    let mut rate = MODEL_RATE;
     let mut last_error: Option<String> = None;
-    let mut pieces: Option<Pieces> = None;
-    loop {
-        // While a recording is cut into pieces, wake up now and then to look for a pause.
-        let cmd = if let (Some(p), true) = (pieces.as_mut(), stream.is_some()) {
-            match rx.recv_timeout(CHUNK_POLL) {
-                Ok(c) => c,
-                Err(RecvTimeoutError::Timeout) => {
-                    let new = sink.copy_from(p.read);
-                    p.read += new.len();
-                    if let Some(raw) = p.chunker.feed(&new) {
-                        let samples_16k = resample(&raw, rate, WHISPER_RATE);
-                        on_chunk(Chunk { tag: p.tag.clone(), index: p.next, samples_16k });
-                        p.next += 1;
-                    }
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match rx.recv() {
-                Ok(c) => c,
-                Err(_) => return,
-            }
-        };
+    while let Ok(cmd) = rx.recv() {
         match cmd {
-            Cmd::Start(mic, tag) => {
+            Cmd::Start(mic) => {
                 stream = None;
-                pieces = None;
                 sink.clear();
                 last_error = None;
                 match open_stream(&sink, mic.as_deref()) {
                     Ok((s, r)) => {
                         rate = r;
                         stream = Some(s);
-                        pieces = tag.map(|tag| Pieces { chunker: crate::stream::Chunker::new(r), tag, read: 0, next: 0 });
                     }
                     Err(e) => {
                         on_error(e.clone());
@@ -251,16 +186,11 @@ fn audio_thread(rx: Receiver<Cmd>, sink: Sink, on_error: impl Fn(String), on_chu
                 }
                 stream = None;
                 let raw = sink.take();
-                let samples_16k = resample(&raw, rate, WHISPER_RATE);
-                let (take, cuts) = match pieces.take() {
-                    Some(p) => (p.tag.take, p.chunker.cuts_16k()),
-                    None => (0, Vec::new()),
-                };
-                let _ = reply.send(Recording { samples_16k, error: last_error.take(), take, cuts });
+                let samples_16k = resample(&raw, rate, MODEL_RATE);
+                let _ = reply.send(Recording { samples_16k, error: last_error.take() });
             }
             Cmd::Cancel => {
                 stream = None;
-                pieces = None;
                 sink.clear();
             }
         }
@@ -472,5 +402,5 @@ pub fn read_wav_16k(path: &std::path::Path) -> Result<(Vec<f32>, f32), String> {
         .map(|f| f.iter().sum::<f32>() / ch.max(1) as f32)
         .collect();
     let secs = mono.len() as f32 / spec.sample_rate as f32;
-    Ok((resample(&mono, spec.sample_rate, WHISPER_RATE), secs))
+    Ok((resample(&mono, spec.sample_rate, MODEL_RATE), secs))
 }

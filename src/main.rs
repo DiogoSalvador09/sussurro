@@ -3,7 +3,7 @@
 //!   sussurro                      start the tray engine (if needed) and open the window
 //!   sussurro --tray               tray engine only (used when starting with Windows)
 //!   sussurro --window             the window only
-//!   sussurro bench <wav>          transcription + latency, GPU vs CPU
+//!   sussurro bench <wav>          transcription + latency
 //!   sussurro --screenshot <png>   draw the pill and save a picture
 //!   sussurro --self-test <json>   scripted check of the core loop
 //!   sussurro --check-update       ask GitHub for a newer release and print the answer
@@ -35,7 +35,6 @@ mod render;
 mod selftest;
 mod sounds;
 mod spell;
-mod stream;
 mod stt;
 mod style;
 mod style_page;
@@ -45,7 +44,6 @@ mod ui;
 mod uia;
 mod update;
 mod tiny;
-mod vulkan;
 mod words;
 
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -154,7 +152,7 @@ fn main() {
             println!("  sussurro                      run in the tray and open the window");
             println!("  sussurro --tray               run in the tray only");
             println!("  sussurro --window             open the window only");
-            println!("  sussurro bench <file.wav>     transcribe a file on GPU and CPU, print latency");
+            println!("  sussurro bench <file.wav>     transcribe a file, print latency");
             println!("        [--lang auto|en|pt]");
             println!("  sussurro --screenshot <png>   save a picture of the listening pill");
             println!("  sussurro --self-test <json>   run the scripted self-test");
@@ -162,7 +160,7 @@ fn main() {
             println!("  sussurro --uninstall          remove the app (keeps your data and the model)");
             println!("        [--purge]               also remove your data and the model");
             println!("\nVersion: {}", update::current());
-            println!("Model: {}", config::model_path().display());
+            println!("Model: {}", tiny::dir().display());
             0
         }
         Some("--check-update") => {

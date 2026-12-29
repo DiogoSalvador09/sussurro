@@ -18,7 +18,7 @@
 //!   of a sentence, lower-casing, words you deleted, and any dictation you mostly
 //!   rewrote.
 //! - Never learned: very common English/Portuguese words. So "voce" -> "você"
-//!   is seen as a fix but not learned: it is an ordinary accent fix, Whisper
+//!   is seen as a fix but not learned: it is an ordinary accent fix, the model
 //!   normally writes "você" itself, and a dictionary full of everyday words
 //!   would crowd out the names it is for. Accent fixes on rarer words
 //!   ("Conceicao" -> "Conceição") are learned.

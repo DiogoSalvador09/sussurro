@@ -25,7 +25,7 @@ Free and open source. One file, no account, no sign-up.
 
 <br>
 
-Hold a key, say what you want to write, let go. Sussurro turns your speech into text and puts it where your cursor is, in any app: email, chat, documents, code editors, the browser. The speech model runs on your own graphics card, so nothing you say ever leaves your computer.
+Hold a key, say what you want to write, let go. Sussurro turns your speech into text and puts it where your cursor is, in any app: email, chat, documents, code editors, the browser. The speech model runs on your own processor, so nothing you say ever leaves your computer.
 
 ## Contents
 
@@ -47,7 +47,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 - **Local.** Your voice is processed on your PC. No audio or text is sent anywhere.
 - **Free.** No subscription, no word limits, no trial. MIT licensed.
 - **No account.** Download, run, talk. There is nothing to sign in to.
-- **Fast.** Whisper large-v3-turbo on your GPU through Vulkan. A typical sentence is ready about as soon as you let go of the key.
+- **Fast on any PC.** The TinyASR speech model is a 38 MB download and runs on your processor, no graphics card needed. A typical sentence is ready about as soon as you let go of the key.
 
 ## Features
 
@@ -60,12 +60,10 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Snippets** | Say a short phrase and Sussurro inserts the full text: an address, a sign-off, a link. |
 | **History with search** | Find and copy anything you dictated before. Can be turned off. |
 | **Hands-free** | Double-tap the talk key to keep recording without holding it; tap once more to stop. |
-| **Write while I talk** | Long dictations are transcribed in pieces while you speak, so a minute of talking is ready about a quarter of a second after you let go. |
 | **Start and stop sounds** | An optional soft tap when Sussurro starts and stops listening. |
 | **Mutes other audio** | Apps that are playing go quiet while you talk and come back when you stop. Apps you muted yourself stay muted. |
 | **Leave out filler words** | Drops um, uh and hum, and like, you know and tipo when they're only filler, in English and Portuguese. Only removes words, never rewrites them. |
 | **Free memory when idle** | After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, while you talk. |
-| **Experimental model** | TinyASR: a 38 MB model that is very fast on any processor and leaves the graphics card free, but gets more words wrong. Pick it in Settings › Advanced; Whisper is the default. |
 | **Smart spacing and capitals** | Reads the text around your cursor: adds a space only when needed, starts lowercase mid-sentence, and skips the full stop if the sentence carries on. Stop mid-sentence and talk again within 20 s, and it picks up where you left off, even in a terminal. |
 | **Stutters written once** | Say the same words twice by accident ("is it, is it possible") and they're written once. Repeats you mean, like "No, no", stay. |
 | **Your look, your language** | Light, dark or follow Windows. The window comes in English or Portuguese (Portugal). Keyboard shortcuts for every page. |
@@ -94,18 +92,15 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 ## How it works
 
 1. You hold the talk key. Sussurro starts recording from your microphone.
-2. You let go. The audio goes to [whisper.cpp](https://github.com/ggml-org/whisper.cpp) running the Whisper large-v3-turbo model on your GPU through Vulkan. Without a usable GPU it falls back to the CPU.
+2. You let go. The audio goes to [TinyASR](https://github.com/dkaraush/tinyasr), a small speech model running on your processor.
 3. Your dictionary and snippets are applied to the text.
 4. The text is pasted into the app you are using, and your clipboard is put back the way it was.
 
 ```mermaid
 flowchart LR
     A[Hold talk key] --> B[Microphone]
-    B --> C["whisper.cpp<br/>large-v3-turbo"]
-    C -->|Vulkan| G[GPU]
-    C -.->|fallback| P[CPU]
-    G --> D[Dictionary and snippets]
-    P --> D
+    B --> C[TinyASR]
+    C --> D[Dictionary and snippets]
     D --> E[Paste into the active app]
     E --> F[Clipboard restored]
 ```
@@ -117,18 +112,21 @@ Time from releasing the talk key to having the text, measured with `sussurro ben
 <!-- BENCH -->
 | Speech length | Time to text | Result |
 |---|---|---|
-| 4 s, Portuguese | 0.25 s | word-perfect |
-| 7 s, English | 0.26 s | word-perfect |
-| 12 s, Portuguese | 0.29 s | word-perfect |
+| 4 s, Portuguese | 0.09 s | one word off |
+| 7 s, English | 0.08 s | word-perfect |
+| 12 s, Portuguese | 0.15 s | one word off |
+| 2 min 25 s, English | 1.5 s | not scored |
 
-Measured on an NVIDIA GeForce RTX 3070 Ti (8 GB) through Vulkan, with the default q8 model (about 0.9 GB of graphics memory). Loading the model takes about 1 to 2 s, when Sussurro starts and on the first dictation after it left memory. On the CPU alone it is several times slower.
+Measured on an AMD Ryzen 7 7800X3D, using four threads and no graphics card. Loading the model takes about 0.2 s.
+
+On harder recordings of real people it got about 21% of words wrong in European Portuguese (80 short voice commands, some noisy) and 9% in English (60 audiobook clips).
 <!-- /BENCH -->
 
 ## Requirements
 
 - Windows 10 or 11, 64-bit
-- A graphics card with Vulkan drivers (recommended; most NVIDIA, AMD and Intel GPUs from the last several years have them). Without one, Sussurro runs on the CPU, which is noticeably slower.
-- About 1 GB of free disk space for the speech model, downloaded once on first run
+- No graphics card needed
+- About 50 MB of free disk space for the speech model, downloaded once on first run (38 MB)
 
 ## Install
 
@@ -161,10 +159,9 @@ Choose the talk key, microphone, language and the rest in **Settings**. Click th
 
 ## Privacy
 
-Everything happens on your PC. Sussurro only uses the network for these:
+Everything happens on your PC. Sussurro only uses the network for two things:
 
-- **The speech model**, downloaded once from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) on first run.
-- **TinyASR**, only if you pick this experimental model in Settings: 38 MB, once, from its [GitHub repository](https://github.com/dkaraush/tinyasr).
+- **The speech model**, downloaded once from [TinyASR's GitHub repository](https://github.com/dkaraush/tinyasr) on first run.
 - **An update check**, every 5 minutes while Sussurro runs (an unchanged answer is a tiny "not modified" reply) and when you open its window, against this repository's [GitHub Releases](https://github.com/DiogoSalvador09/sussurro/releases).
 
 To learn from your corrections, Sussurro reads back the text box it just typed into for a few seconds after a dictation (never password fields or apps running as administrator), keeps only the corrected words, and can be switched off in Settings.
@@ -176,9 +173,7 @@ No audio, text, usage data or crash reports are ever sent. Your settings, histor
 You need:
 
 - [Rust](https://rustup.rs) (stable)
-- [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload, including **C++ CMake tools**
-- The [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows)
-- libclang, for example with `pip install libclang`
+- [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload
 
 Then:
 
@@ -186,7 +181,6 @@ Then:
 git clone https://github.com/DiogoSalvador09/sussurro.git
 cd sussurro
 copy .cargo\config.example.toml .cargo\config.toml
-# Edit .cargo\config.toml so the paths point at your CMake, libclang, Vulkan SDK and Ninja
 cargo build --release
 ```
 
@@ -216,10 +210,7 @@ It stops Sussurro and removes the program, the Start menu entry and the start-wi
 
 Sussurro is built on the work of others:
 
-- [whisper.cpp](https://github.com/ggml-org/whisper.cpp) by Georgi Gerganov and contributors (MIT)
-- [Whisper](https://github.com/openai/whisper) speech recognition model by OpenAI (MIT)
-- [whisper-rs](https://codeberg.org/tazz4843/whisper-rs) Rust bindings (Unlicense)
-- [tinyasr](https://github.com/dkaraush/tinyasr) by dkaraush, the experimental speech model (Apache-2.0)
+- [TinyASR](https://github.com/dkaraush/tinyasr) speech recognition library and models by dkaraush (Apache-2.0), with [Silero VAD](https://github.com/snakers4/silero-vad) (MIT); its source is in `vendor/tinyasr`
 - [egui / eframe](https://github.com/emilk/egui) for the window (MIT or Apache-2.0)
 - [cpal](https://github.com/RustAudio/cpal) for audio capture (Apache-2.0)
 - Start and stop sounds: Google's [Material Design product sounds](https://m2.material.io/design/sound/sound-resources.html) (CC BY 4.0), trimmed and turned down; see `assets/sounds/NOTICE`

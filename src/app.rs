@@ -2,13 +2,13 @@
 //! record -> transcribe -> paste loop.
 
 use crate::audio::{self, Recorder, Recording};
-use crate::config::{self, EngineChoice, EnginePref, InsertMode, Language, Settings, SpeechModel};
+use crate::config::{self, InsertMode, Language, Settings};
 use crate::history;
 use crate::words::Words;
 use crate::hotkey::{self, Action, Mode};
 use crate::paste;
 use crate::render::{self, BARS, PillFrame, PillState};
-use crate::stt::{self, Backend, Engine};
+use crate::stt::{self, Engine};
 use crate::traymenu;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -162,10 +162,6 @@ fn copy_wide(dst: &mut [u16], s: &str) {
 
 pub enum WorkerMsg {
     Audio { rec: Recording, lang: Language, hint: Option<String> },
-    /// A piece of a long recording still going on (Write while I talk).
-    Chunk(audio::Chunk),
-    /// Settings changed which processor runs the model: load it again.
-    SetEngine(EngineChoice),
     /// Try the model download (or load) again now (tray menu).
     Retry,
     /// The talk key went down: have the model in memory by the time you stop.
@@ -177,7 +173,7 @@ pub enum WorkerMsg {
 pub enum Event {
     Downloading(f32),
     Loading,
-    Ready { backend: Backend, gpu: Option<String> },
+    Ready,
     ModelError(String),
     /// The answer to one recording: its text (empty = nothing heard).
     Text { text: String, lang: String, pt_share: Option<f32>, fixes: u32 },
@@ -191,12 +187,12 @@ pub enum Event {
     Learned(Vec<String>),
 }
 
-fn spawn_worker(main: HWND, events: Sender<Event>, pref: EngineChoice) -> Sender<WorkerMsg> {
+fn spawn_worker(main: HWND, events: Sender<Event>) -> Sender<WorkerMsg> {
     let (tx, rx) = channel::<WorkerMsg>();
     let main = main as usize;
     std::thread::Builder::new()
         .name("sussurro-engine".into())
-        .spawn(move || worker(rx, events, main, pref, || Settings::load().free_idle.then_some(FREE_AFTER)))
+        .spawn(move || worker(rx, events, main, || Settings::load().free_idle.then_some(FREE_AFTER)))
         .expect("worker thread");
     tx
 }
@@ -227,53 +223,24 @@ fn spawn_update_checker(main: usize, events: Sender<Event>) {
     });
 }
 
-fn load_engine(pref: EngineChoice) -> Result<Engine, String> {
-    if pref.model == SpeechModel::Tiny {
-        return Engine::load_tiny();
-    }
-    match pref.pref {
-        EnginePref::Auto => Engine::load_best(&config::model_path()),
-        EnginePref::CpuOnly => Engine::load(&config::model_path(), Backend::Cpu),
-    }
-}
-
 /// After a failed download the engine tries again on its own after these waits
 /// (the last one repeats). "Retry download" in the tray menu skips the wait.
 const DOWNLOAD_RETRY: [Duration; 4] =
     [Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(300), Duration::from_secs(600)];
 
-/// Downloads the model if needed, loads it and warms it up.
-fn prepare(pref: EngineChoice, events: &Sender<Event>, main: usize) -> Result<Engine, String> {
-    if !pref.model.ready() {
+/// Downloads the model if needed and loads it.
+fn prepare(events: &Sender<Event>, main: usize) -> Result<Engine, String> {
+    if !crate::tiny::ready() {
         post(main, events, Event::Downloading(0.0));
-        let progress = |done: u64, total: Option<u64>| {
+        crate::model::download(|done, total| {
             let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
             post(main, events, Event::Downloading(p));
-        };
-        match pref.model {
-            SpeechModel::Whisper => crate::model::download(progress).map(|_| ())?,
-            SpeechModel::Tiny => crate::model::download_tiny(progress)?,
-        }
+        })?;
     }
     post(main, events, Event::Loading);
-    let engine = load_engine(pref)?;
-    engine.warm_up();
-    post(main, events, Event::Ready { backend: engine.backend, gpu: engine.gpu_name.clone() });
+    let engine = Engine::load()?;
+    post(main, events, Event::Ready);
     Ok(engine)
-}
-
-/// Writes one piece of a long dictation; on GPU trouble switches to the CPU
-/// and tries once more, as for a whole dictation.
-fn write_piece(engine: &mut Engine, pcm: &[f32], lang: Language, terms: &str, hint: Option<&str>, before: &str, main: usize, events: &Sender<Event>) -> Result<stt::Transcript, String> {
-    let res = engine.transcribe_after(pcm, lang, terms, hint, before);
-    if res.is_err() && engine.backend == Backend::Gpu {
-        if let Ok(cpu) = Engine::load(&config::model_path(), Backend::Cpu) {
-            *engine = cpu;
-            post(main, events, Event::Ready { backend: Backend::Cpu, gpu: None });
-            return engine.transcribe_after(pcm, lang, terms, hint, before);
-        }
-    }
-    res
 }
 
 /// Without a dictation for this long, the model leaves memory (Free memory when idle).
@@ -295,13 +262,10 @@ fn finish_text(raw: &str, lang: &str, asked: bool, words: &Words) -> (String, u3
 
 /// `free_after`: how long without a dictation until the model leaves memory
 /// (None = never), asked again each time.
-fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EngineChoice, free_after: impl Fn() -> Option<Duration>) {
-    let mut pref = pref;
+fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_after: impl Fn() -> Option<Duration>) {
     let mut failures = 0usize;
-    // Pieces already written, kept across an engine reload.
-    let mut streams = crate::stream::Streams::default();
     loop {
-        let engine = match prepare(pref, &events, main) {
+        let engine = match prepare(&events, main) {
             Ok(e) => {
                 failures = 0;
                 e
@@ -309,7 +273,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
             Err(e) => {
                 // Stay alive: show the error, answer dictations, try again later
                 // (a failed download on a timer; a failed load when asked).
-                let wait = (!pref.model.ready()).then(|| DOWNLOAD_RETRY[failures.min(DOWNLOAD_RETRY.len() - 1)]);
+                let wait = (!crate::tiny::ready()).then(|| DOWNLOAD_RETRY[failures.min(DOWNLOAD_RETRY.len() - 1)]);
                 failures += 1;
                 let shown = match wait {
                     Some(w) => format!("{e} (trying again in {} min)", w.as_secs().div_ceil(60)),
@@ -326,12 +290,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         Ok(WorkerMsg::Audio { .. }) => {
                             post(main, &events, Event::Failed("The speech model isn't ready yet".into()))
                         }
-                        // The final recording carries all the audio: pieces can wait.
-                        Ok(WorkerMsg::Chunk(_) | WorkerMsg::Wake | WorkerMsg::Free) => {}
-                        Ok(WorkerMsg::SetEngine(p)) => {
-                            pref = p;
-                            break;
-                        }
+                        Ok(WorkerMsg::Wake | WorkerMsg::Free) => {}
                         Ok(WorkerMsg::Retry) | Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -361,18 +320,16 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                     Err(_) => return,
                 },
             };
-            if slot.is_none() && matches!(msg, WorkerMsg::Wake | WorkerMsg::Chunk(_) | WorkerMsg::Audio { .. }) {
+            if slot.is_none() && matches!(msg, WorkerMsg::Wake | WorkerMsg::Audio { .. }) {
                 post(main, &events, Event::Loading);
-                // No warm-up pass: your own words are next.
-                match load_engine(pref) {
+                match Engine::load() {
                     Ok(e) => {
-                        post(main, &events, Event::Ready { backend: e.backend, gpu: e.gpu_name.clone() });
+                        post(main, &events, Event::Ready);
                         slot = Some(e);
                     }
                     Err(e) => {
                         // Answer the recording, then start over (the file may need a new download).
-                        if let WorkerMsg::Audio { rec, .. } = msg {
-                            streams.forget(rec.take);
+                        if let WorkerMsg::Audio { .. } = msg {
                             post(main, &events, Event::Failed(e));
                         }
                         break;
@@ -380,14 +337,6 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                 }
             }
             let engine = match (&msg, &mut slot) {
-                (WorkerMsg::SetEngine(p), _) => {
-                    if *p == pref {
-                        continue;
-                    }
-                    pref = *p;
-                    // Leaving the loop frees the old one (graphics memory) before loading the new one.
-                    break;
-                }
                 (WorkerMsg::Free, s) => {
                     if free_after().is_some() {
                         *s = None;
@@ -398,66 +347,18 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                 (_, Some(e)) => e,
             };
             match msg {
-                WorkerMsg::Retry | WorkerMsg::Wake | WorkerMsg::Free | WorkerMsg::SetEngine(_) => {}
-                // Quick enough to write it all at the end, which also reads better.
-                WorkerMsg::Chunk(_) if engine.is_tiny() => {}
-                WorkerMsg::Chunk(c) => {
-                    let take = c.tag.take;
-                    // Thrown away meanwhile: skip it, a new dictation shouldn't wait.
-                    if crate::stream::is_cancelled(take) {
-                        streams.forget(take);
-                        continue;
-                    }
-                    let terms = Words::load().prompt_terms();
-                    let app = c.tag.app.clone();
-                    let mut write = |pcm: &[f32], l: Language, h: Option<&str>, before: &str| {
-                        write_piece(engine, pcm, l, &terms, h, before, main, &events)
-                    };
-                    streams.piece(take, c.index, &c.samples_16k, c.tag.lang, || history::recent_lang(&app, 15 * 60 * 1000), &mut write);
-                }
+                WorkerMsg::Retry | WorkerMsg::Wake | WorkerMsg::Free => {}
                 WorkerMsg::Audio { rec, lang, hint } => {
                     if let Some(e) = rec.error {
-                        streams.forget(rec.take);
                         post(main, &events, Event::Failed(e));
                         continue;
                     }
-                    if !rec.cuts.is_empty() && !engine.is_tiny() {
-                        // Written in pieces while you talked: only the tail is left.
-                        let words = Words::load();
-                        let terms = words.prompt_terms();
-                        let mut write = |pcm: &[f32], l: Language, h: Option<&str>, before: &str| {
-                            write_piece(engine, pcm, l, &terms, h, before, main, &events)
-                        };
-                        let res = streams.finish(rec.take, &rec.samples_16k, &rec.cuts, lang, hint.as_deref(), &mut write);
-                        match res {
-                            Ok(d) => {
-                                let (text, fixes) = finish_text(&d.text, d.language, stt::sounds_asked(&rec.samples_16k), &words);
-                                post(main, &events, Event::Text { text, lang: d.language.to_string(), pt_share: d.pt_share, fixes })
-                            }
-                            Err(e) => {
-                                streams.forget(rec.take);
-                                post(main, &events, Event::Failed(e))
-                            }
-                        }
-                        continue;
-                    }
-                    // Pieces another model wrote before a switch mid-dictation.
-                    streams.forget(rec.take);
                     if !stt::has_voice(&rec.samples_16k) {
                         post(main, &events, Event::Text { text: String::new(), lang: String::new(), pt_share: None, fixes: 0 });
                         continue;
                     }
                     let words = Words::load();
-                    let terms = words.prompt_terms();
-                    let mut res = engine.transcribe_hinted(&rec.samples_16k, lang, &terms, hint.as_deref());
-                    if res.is_err() && engine.backend == Backend::Gpu {
-                        // GPU trouble mid-session: switch to the CPU and try once more.
-                        if let Ok(cpu) = Engine::load(&config::model_path(), Backend::Cpu) {
-                            *engine = cpu;
-                            post(main, &events, Event::Ready { backend: Backend::Cpu, gpu: None });
-                            res = engine.transcribe_hinted(&rec.samples_16k, lang, &terms, hint.as_deref());
-                        }
-                    }
+                    let res = engine.transcribe(&rec.samples_16k, lang, hint.as_deref());
                     match res {
                         Ok(t) => {
                             let (text, fixes) = finish_text(&t.text, t.language, stt::sounds_asked(&rec.samples_16k), &words);
@@ -1155,7 +1056,7 @@ fn restore_step(elapsed_ms: u64, streak: u32, copied_meanwhile: bool) -> Restore
 enum Engine_ {
     Downloading(f32),
     Loading,
-    Ready(Backend, Option<String>),
+    Ready,
     Failed(String),
 }
 
@@ -1223,8 +1124,6 @@ struct App {
     carry: Option<crate::carry::Last>,
     /// The window in front when the pill's menu opened: Paste last transcript goes there.
     menu_target: isize,
-    /// Numbers each recording, so pieces of a cancelled one can be skipped.
-    take: u64,
     /// The start tick played for the recording running now.
     ticked: bool,
 }
@@ -1304,10 +1203,7 @@ impl App {
         match &self.engine {
             Engine_::Downloading(p) => format!("Sussurro: downloading model {:.0}%", p * 100.0),
             Engine_::Loading => "Sussurro: loading model".into(),
-            Engine_::Ready(b, gpu) => match gpu {
-                Some(g) => format!("Sussurro: ready on {} ({g})", b.label()),
-                None => format!("Sussurro: ready on {}", b.label()),
-            },
+            Engine_::Ready => "Sussurro: ready on CPU".into(),
             Engine_::Failed(e) => format!("Sussurro: {e}"),
         }
     }
@@ -1323,7 +1219,7 @@ impl App {
             (Phase::Transcribing | Phase::Pasting, _) => traymenu::Status::Writing,
             (_, Engine_::Downloading(p)) => traymenu::Status::Downloading(*p),
             (_, Engine_::Loading) => traymenu::Status::Loading,
-            (_, Engine_::Ready(..)) => traymenu::Status::Ready,
+            (_, Engine_::Ready) => traymenu::Status::Ready,
             (_, Engine_::Failed(_)) => traymenu::Status::Error,
         }
     }
@@ -1331,7 +1227,7 @@ impl App {
     /// The tray menu's retry item, when the model failed.
     fn retry_label(&self) -> Option<String> {
         matches!(self.engine, Engine_::Failed(_))
-            .then(|| if self.settings.model.ready() { "Retry loading the model" } else { "Retry download" }.to_string())
+            .then(|| if crate::tiny::ready() { "Retry loading the model" } else { "Retry download" }.to_string())
     }
 
     /// A choice made in the tray menu (posted by traymenu as WM_MENU_ACTION).
@@ -1428,11 +1324,9 @@ impl App {
         }
     }
 
-    /// Closes the microphone without keeping anything: its queued pieces are
-    /// skipped, and if it ticked when it started, the cancel sound plays.
+    /// Closes the microphone without keeping anything; if it ticked when it started, the cancel sound plays.
     fn cancel_recorder(&mut self) {
         self.recorder.cancel();
-        crate::stream::cancel(self.take);
         unsafe { KillTimer(self.main, TIMER_START_SOUND) };
         if std::mem::take(&mut self.ticked) {
             crate::sounds::play(crate::sounds::Sound::Cancel);
@@ -1561,16 +1455,9 @@ impl App {
                 unsafe { KillTimer(self.main, TIMER_NOTICE) };
                 // Stop watching the last dictation's box before this one is written.
                 crate::uia::cancel();
-                self.take += 1;
                 self.ticked = false;
                 self.target_app = foreground_app();
-                // Write while I talk: the recorder hands out pieces of a long recording.
-                let tag = self.settings.stream.then(|| audio::ChunkTag {
-                    take: self.take,
-                    lang: self.settings.language,
-                    app: self.target_app.clone(),
-                });
-                self.recorder.start(self.settings.mic.clone(), tag);
+                self.recorder.start(self.settings.mic.clone());
                 self.rec_started = Instant::now();
                 self.flow.start();
                 // Other apps' sound off while you talk (on its own thread: never delays the recording).
@@ -1638,10 +1525,7 @@ impl App {
                     self.download_announced = true;
                     self.update_tray(Some((
                         "Sussurro",
-                        match self.settings.model {
-                            SpeechModel::Whisper => "Downloading the speech model once (under 1 GB). It stays on this PC.",
-                            SpeechModel::Tiny => "Downloading TinyASR once (38 MB). It stays on this PC.",
-                        },
+                        "Downloading the speech model once (38 MB). It stays on this PC.",
                     )));
                 } else {
                     self.update_tray(None);
@@ -1654,9 +1538,9 @@ impl App {
                 self.engine = Engine_::Loading;
                 self.update_tray(None);
             }
-            Event::Ready { backend, gpu } => {
-                let first = !matches!(self.engine, Engine_::Ready(..));
-                self.engine = Engine_::Ready(backend, gpu);
+            Event::Ready => {
+                let first = !matches!(self.engine, Engine_::Ready);
+                self.engine = Engine_::Ready;
                 self.failure_announced = false;
                 if self.pill.state == Some(PillState::Loading) {
                     self.pill.show(PillState::Transcribing);
@@ -1905,11 +1789,6 @@ impl App {
     /// The window changed settings: pick them up without a restart.
     fn reload(&mut self) {
         let new = Settings::load();
-        if new.engine_choice() != self.settings.engine_choice() {
-            // Another model's download gets its own message.
-            self.download_announced &= new.model == self.settings.model;
-            let _ = self.worker.send(WorkerMsg::SetEngine(new.engine_choice()));
-        }
         hotkey::set_mode(Mode::from_setting(new.talk_key));
         hotkey::set_hands_free(new.hands_free);
         self.pill.set_idle(new.pill_idle);
@@ -2088,7 +1967,7 @@ fn show_classic_menu(main: HWND) {
         add(menu, MF_STRING | MF_DEFAULT, ID_OPEN_WINDOW, "Open Sussurro");
         add(menu, MF_STRING, ID_HIDE_PILL, "Hide for 1 hour");
         if failed {
-            let retry = if Settings::load().model.ready() { "Retry loading the model" } else { "Retry download" };
+            let retry = if crate::tiny::ready() { "Retry loading the model" } else { "Retry download" };
             add(menu, MF_STRING, ID_RETRY, retry);
         }
         add(menu, MF_SEPARATOR, 0, "");
@@ -2277,8 +2156,7 @@ pub fn run() -> i32 {
         }
     }
     set_dpi_awareness();
-    whisper_rs::install_logging_hooks();
-    FIRST_RUN.with(|f| *f.borrow_mut() = !Settings::load().model.ready());
+    FIRST_RUN.with(|f| *f.borrow_mut() = !crate::tiny::ready());
 
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) } as HINSTANCE;
     let main = create_main_window(instance);
@@ -2290,20 +2168,13 @@ pub fn run() -> i32 {
     let settings = Settings::load();
     let talk = Mode::from_setting(settings.talk_key);
     let events_tx = ev_tx.clone();
-    let worker = spawn_worker(main, ev_tx, settings.engine_choice());
-    // Pieces of a long recording go straight from the recorder to the engine.
-    let chunk_tx = Mutex::new(worker.clone());
+    let worker = spawn_worker(main, ev_tx);
     let recorder = Recorder::spawn(
         move |e| {
             if let Ok(tx) = mic_err_tx.lock() {
                 let _ = tx.send(Event::MicError(e));
             }
             unsafe { PostMessageW(main_usize as HWND, WM_WORKER, 0, 0) };
-        },
-        move |c| {
-            if let Ok(tx) = chunk_tx.lock() {
-                let _ = tx.send(WorkerMsg::Chunk(c));
-            }
         },
     );
     let icon_idle = make_icon(false);
@@ -2340,7 +2211,6 @@ pub fn run() -> i32 {
         last_text: None,
         carry: None,
         menu_target: 0,
-        take: 0,
         ticked: false,
     };
     tray(main, NIM_ADD, icon_idle, &app.status_line(), None);
@@ -2548,16 +2418,13 @@ mod tests {
             std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.used", "--format=csv,noheader"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
         };
         let (pcm, _) = audio::read_wav_16k(std::path::Path::new(&wav)).unwrap();
-        // SUSSURRO_TEST_TINY=1 runs the same checks on TinyASR.
-        let model = if std::env::var_os("SUSSURRO_TEST_TINY").is_some() { SpeechModel::Tiny } else { SpeechModel::Whisper };
-        let choice = EngineChoice { model, pref: EnginePref::Auto };
         let (tx, rx) = channel::<WorkerMsg>();
         let (ev_tx, ev) = channel::<Event>();
         println!("before start     {}", vram());
-        let h = std::thread::spawn(move || worker(rx, ev_tx, 0, choice, || Some(Duration::from_millis(1500))));
+        let h = std::thread::spawn(move || worker(rx, ev_tx, 0, || Some(Duration::from_millis(1500))));
         let text = |tx: &Sender<WorkerMsg>| {
             let t0 = Instant::now();
-            let rec = audio::Recording { samples_16k: pcm.clone(), error: None, take: 0, cuts: Vec::new() };
+            let rec = audio::Recording { samples_16k: pcm.clone(), error: None };
             tx.send(WorkerMsg::Audio { rec, lang: Language::English, hint: None }).unwrap();
             let mut loads = 0;
             loop {
@@ -2590,9 +2457,8 @@ mod tests {
         tx.send(WorkerMsg::Wake).unwrap();
         std::thread::sleep(Duration::from_millis(1300));
         println!("window opened    {}", vram());
-        // Changing the processor while freed still answers.
+        // A retry while freed still answers.
         std::thread::sleep(Duration::from_millis(3000));
-        tx.send(WorkerMsg::SetEngine(choice)).unwrap();
         tx.send(WorkerMsg::Retry).unwrap();
         assert_eq!(text(&tx).0, first);
         drop(tx);

@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(fit("I use ", "", "Sussurros daily.", &keep), "sussurros daily.");
         // A lowercase dictionary word doesn't keep a capital.
         assert_eq!(fit("I use ", "", "Kubernetes daily.", &keep), "kubernetes daily.");
-        // Names Whisper capitalised that aren't in the dictionary: lowercased (accepted).
+        // Names the model capitalised that aren't in the dictionary: lowercased (accepted).
         assert_eq!(fit("I met ", "", "Joana today.", &keep), "joana today.");
     }
 

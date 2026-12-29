@@ -1,5 +1,5 @@
-//! TinyASR, the experimental speech model: small and quick on any processor,
-//! but it gets more words wrong than Whisper. The library is in vendor/tinyasr.
+//! TinyASR, the speech model: small and quick on any processor. The library is
+//! in vendor/tinyasr; the model files are downloaded once (model.rs).
 
 use crate::config::{self, Language};
 use std::path::PathBuf;
