@@ -249,7 +249,7 @@ const FREE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Dictated text on its way out: filler words, question marks, then your dictionary.
 /// `asked`: the voice went up at the end.
 /// Returns it with how many words the dictionary changed.
-fn finish_text(raw: &str, lang: &str, asked: bool, words: &Words) -> (String, u32) {
+pub fn finish_text(raw: &str, lang: &str, asked: bool, words: &Words) -> (String, u32) {
     if raw.is_empty() {
         return (String::new(), 0);
     }
@@ -353,7 +353,9 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_afte
                         post(main, &events, Event::Failed(e));
                         continue;
                     }
-                    if !stt::has_voice(&rec.samples_16k) {
+                    // Under a quarter of a second isn't a word. Silence and noise are left
+                    // to the model: unlike Whisper, it writes nothing for them.
+                    if rec.samples_16k.len() < 16_000 / 4 {
                         post(main, &events, Event::Text { text: String::new(), lang: String::new(), pt_share: None, fixes: 0 });
                         continue;
                     }

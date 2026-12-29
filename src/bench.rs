@@ -2,7 +2,7 @@
 //! the text and how long it took.
 
 use crate::config::Language;
-use crate::stt::{self, Engine};
+use crate::stt::Engine;
 use std::time::Duration;
 
 fn ms(d: Duration) -> String {
@@ -50,13 +50,16 @@ fn bench(wav: &std::path::Path, lang: Language) -> Result<(), String> {
     }
     let engine = Engine::load()?;
     println!("load    {}", ms(engine.load_time));
-    // The app checks this first: with no voice in it, nothing is written.
-    println!("voice   {}", if stt::has_voice(&pcm) { "yes" } else { "no" });
     let first = engine.transcribe(&pcm, lang, None)?;
     let t = engine.transcribe(&pcm, lang, None)?;
     println!("first   {}", ms(first.elapsed));
     println!("warm    {}  ({:.0}x real time)", ms(t.elapsed), secs as f64 / t.elapsed.as_secs_f64().max(1e-6));
     println!("lang    {}  (pt share {})", t.language, t.pt_share.map(|s| format!("{s:.3}")).unwrap_or("-".into()));
+    // What the model wrote on its own, then what Sussurro makes of it.
+    let (raw, ..) = crate::tiny::Tiny::load()?.write(&pcm, lang, None)?;
+    println!("model   {raw}");
     println!("text    {}", t.text);
+    let asked = crate::stt::sounds_asked(&pcm);
+    println!("final   {}", crate::app::finish_text(&t.text, t.language, asked, &crate::words::Words::load()).0);
     Ok(())
 }

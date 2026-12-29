@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - New speech model: TinyASR replaces Whisper. It's a 38 MB download instead of 874 MB, runs on the processor of any PC and leaves the graphics card free. A sentence takes about a tenth of a second, with or without a good graphics card. It gets more words wrong than Whisper did, mostly names and technical words; the Dictionary helps with the ones you use often.
+- Quiet speech is no longer thrown away as "Nothing heard". The strict check for a voice is gone (the new model doesn't make up words from silence), and if nothing comes out it tries again with the sound turned up.
 - The program is about a quarter of its old size.
 - Your dictionary is applied after the text is written. It no longer guides the speech model while it listens.
 

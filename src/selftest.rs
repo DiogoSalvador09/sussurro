@@ -5,7 +5,7 @@
 use crate::audio::{self, Sink};
 use crate::hotkey::{self, Action, Chord};
 use crate::render::{self, BARS, PillFrame, PillState};
-use crate::{paste, stt, text};
+use crate::{paste, text};
 use std::sync::atomic::AtomicU32;
 use windows_sys::Win32::Foundation::HINSTANCE;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -65,7 +65,7 @@ fn step_move() -> Step {
     let pcm = audio::resample(&raw, rate, audio::MODEL_RATE);
     let expect = (secs * audio::MODEL_RATE as f32) as usize;
     let size_ok = pcm.len().abs_diff(expect) <= 2;
-    let speech = stt::has_speech(&pcm);
+    let speech = pcm.iter().any(|v| v.abs() > 0.01);
     chord.key(hotkey::VK_LCONTROL, false);
 
     // A Windows shortcut (Ctrl+Win+D) must cancel instead of transcribing.

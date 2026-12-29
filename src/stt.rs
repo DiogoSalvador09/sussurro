@@ -108,68 +108,12 @@ impl Engine {
     /// ("pt" / "en"), which settles close calls on Auto.
     pub fn transcribe(&self, pcm_16k: &[f32], lang: Language, hint: Option<&str>) -> Result<Transcript, String> {
         let t0 = Instant::now();
-        // A short silence tail helps the last word come out whole.
-        let mut pcm = pcm_16k.to_vec();
-        pcm.extend(std::iter::repeat_n(0.0, 16_000 * 3 / 10));
-        let (raw, language, pt_share) = self.model.write(&pcm, lang, hint)?;
-        let mut out = text::tidy(&raw);
-        if language == "pt" {
-            out = text::to_pt_pt(&out);
-        }
-        let (peak, voiced_secs) = speech_stats(pcm_16k);
-        if text::drop_as_hallucination(&out, &text::Evidence { peak, voiced_secs }) {
-            out.clear();
-        }
+        // The audio goes in exactly as recorded: added silence only made it worse.
+        let (raw, language, pt_share) = self.model.write(pcm_16k, lang, hint)?;
+        let out = text::tidy(&raw);
+        let out = if language == "pt" { text::to_pt_pt(&out) } else { out };
         Ok(Transcript { text: out, language, elapsed: t0.elapsed(), pt_share })
     }
-}
-
-/// A 30 ms window louder than this (roughly -45 dBFS) may hold speech.
-const SPEECH_RMS: f32 = 0.0056;
-
-/// Loudness of each 30 ms window.
-fn window_rms(pcm_16k: &[f32]) -> impl Iterator<Item = f32> + '_ {
-    pcm_16k.chunks(480).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt())
-}
-
-/// Loudness check so silence never reaches the model (which would invent words).
-pub fn has_speech(pcm_16k: &[f32]) -> bool {
-    if pcm_16k.len() < 16_000 / 4 {
-        return false;
-    }
-    // Loudest 30 ms window must clear the speech level.
-    window_rms(pcm_16k).fold(0.0f32, f32::max) > SPEECH_RMS
-}
-
-/// For a whole dictation: something must stand out from the room (a voice,
-/// not a fan, hiss or a key click) for a moment, or the model only invents words.
-pub fn has_voice(pcm_16k: &[f32]) -> bool {
-    if !has_speech(pcm_16k) {
-        return false;
-    }
-    let (peak, voiced) = speech_stats(pcm_16k);
-    peak > 0.0 && voiced >= 0.12
-}
-
-/// (loudest 30 ms window, seconds of windows that stand out as a voice).
-/// "Stand out" is measured against the room: a window counts only if it is
-/// over the speech level AND about 4x (12 dB) louder than the quiet floor of
-/// this recording, so a fan, hiss or a loud mic gain doesn't count as talking.
-pub fn speech_stats(pcm_16k: &[f32]) -> (f32, f32) {
-    let rms: Vec<f32> = window_rms(pcm_16k).collect();
-    if rms.is_empty() {
-        return (0.0, 0.0);
-    }
-    let mut sorted = rms.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    // The quietest bit of the recording (the room before/after you talk).
-    let floor = sorted[sorted.len() / 20];
-    let gate = SPEECH_RMS.max(floor * 3.0);
-    let peak = *sorted.last().unwrap();
-    let voiced = rms.iter().filter(|&&r| r > gate).count();
-    // Relative to the room too: a peak barely over the floor isn't a voice.
-    let peak = if peak > floor * 4.0 { peak } else { 0.0 };
-    (peak, voiced as f32 * 0.03)
 }
 
 #[cfg(test)]

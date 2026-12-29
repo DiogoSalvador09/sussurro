@@ -53,13 +53,19 @@ impl Tiny {
                 (if share > 0.5 { "pt" } else { "en" }, Some(share))
             }
         };
-        let mut out = self.pass(pcm, language)?;
-        if out.is_empty() && share.is_some() {
-            // Heard as the wrong language, it often writes nothing at all.
-            let other = if language == "pt" { "en" } else { "pt" };
-            out = self.pass(pcm, other)?;
-            if !out.is_empty() {
-                language = other;
+        // Nothing written: heard as the wrong language, or too quiet. Try the
+        // other language, then both again with the sound turned up.
+        let other = if language == "pt" { "en" } else { "pt" };
+        let tries: &[&'static str] = if share.is_some() { &[language, other] } else { &[language] };
+        let mut out = String::new();
+        'done: for loud in [false, true] {
+            let louder = if loud { turned_up(pcm) } else { Vec::new() };
+            for &l in tries {
+                out = self.pass(if loud { &louder } else { pcm }, l)?;
+                if !out.is_empty() {
+                    language = l;
+                    break 'done;
+                }
             }
         }
         Ok((plain_end(&out), language, share))
@@ -91,6 +97,13 @@ impl Tiny {
     }
 }
 
+/// The same audio with its loudest moment at a normal speaking level.
+fn turned_up(pcm: &[f32]) -> Vec<f32> {
+    let loudest = pcm.chunks(480).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).fold(0.0, f32::max);
+    let gain = (0.2 / loudest.max(1e-6)).clamp(1.0, 60.0);
+    pcm.iter().map(|v| (v * gain).clamp(-1.0, 1.0)).collect()
+}
+
 /// Portuguese share of the two, with 0.35 counting as even: on 166 test clips
 /// English never measured above 0.15, but Portuguese often fell under 0.5.
 fn lean_pt(pt: f32, en: f32) -> f32 {
@@ -109,7 +122,16 @@ fn plain_end(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{lean_pt, plain_end};
+    use super::{lean_pt, plain_end, turned_up};
+
+    #[test]
+    fn quiet_audio_is_turned_up_loud_audio_is_not() {
+        let peak = |v: Vec<f32>| v.into_iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!((peak(turned_up(&[0.01; 960])) - 0.2).abs() < 1e-3);
+        assert_eq!(peak(turned_up(&[0.5; 960])), 0.5);
+        assert_eq!(peak(turned_up(&[0.0; 960])), 0.0);
+        assert!(turned_up(&[]).is_empty());
+    }
 
     #[test]
     fn close_calls_lean_portuguese() {
