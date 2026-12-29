@@ -13,7 +13,7 @@
 
 <br>
 
-<img src="docs/screenshots/home-dark-v132.png" width="820" alt="Sussurro home screen in dark mode">
+<img src="docs/screenshots/home-dark-v200.png" width="820" alt="Sussurro home screen in dark mode">
 
 <br><br>
 
@@ -57,6 +57,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **English and European Portuguese** | Picks the language automatically for each dictation, or set one in Settings. Portuguese is always written the European way. |
 | **Dictionary that learns** | Names, slang and uncommon words, spelled exactly the way you want them. Fix a misheard word right after dictating and Sussurro adds it by itself. |
 | **Fix from History** | Click any word in a past dictation, type the right spelling, and it goes into your Dictionary. |
+| **Writing style per app** | Formal, Casual or Very casual, set separately for chats, work chat, email and everything else. Sussurro sees which app or site you're in. |
 | **Snippets** | Say a short phrase and Sussurro inserts the full text: an address, a sign-off, a link. |
 | **History with search** | Find and copy anything you dictated before. Can be turned off. |
 | **Hands-free** | Double-tap the talk key to keep recording without holding it; tap once more to stop. |
@@ -71,7 +72,6 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Microphone picker** | Choose any input device and check its level live. |
 | **Start with Windows** | Runs quietly in the tray after you sign in. |
 | **Updates** | Tells you when a new version is out and installs it only when you say yes, after checking its SHA-256. |
-| **Light and dark** | Follows your Windows appearance setting. |
 
 <p align="center">
   <img src="docs/screenshots/pill-demo-v161.gif" width="560" alt="The pill: the round logo opens, its bars move while you talk, it writes, then folds back into the logo">
@@ -80,12 +80,15 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/insights-dark-v132.png" alt="Insights: time saved, a calendar of every day you dictated, where you talk and your speed"></td>
-    <td width="50%"><img src="docs/screenshots/history-fix-light-v132.png" alt="History: click a word to fix how it is spelled"><br><br><img src="docs/screenshots/dictionary-light-v132.png" alt="Dictionary with a learned word"></td>
+    <td width="50%"><img src="docs/screenshots/insights-dark-v200.png" alt="Insights: time saved, a calendar of every day you dictated, where you talk and your speed"></td>
+    <td width="50%"><img src="docs/screenshots/history-fix-light-v200.png" alt="History: click a word to fix how it is spelled"><br><br><img src="docs/screenshots/dictionary-light-v200.png" alt="Dictionary with a learned word"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/snippets-dark-v132.png" alt="Snippets page"></td>
-    <td><img src="docs/screenshots/settings-light-v132.png" alt="Settings page"></td>
+    <td><img src="docs/screenshots/style-dark-v200.png" alt="Style page: Formal, Casual or Very casual for each kind of app"></td>
+    <td><img src="docs/screenshots/settings-light-v200.png" alt="Settings page"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/screenshots/snippets-dark-v200.png" width="50%" alt="Snippets page"></td>
   </tr>
 </table>
 
@@ -119,7 +122,7 @@ Time from releasing the talk key to having the text, measured with `sussurro ben
 
 Measured on an AMD Ryzen 7 7800X3D, using four threads and no graphics card. Loading the model takes about 0.2 s.
 
-On harder recordings of real people it got about 21% of words wrong in European Portuguese (80 short voice commands, some noisy) and 9% in English (60 audiobook clips).
+On harder recordings of real people it got about 20% of words wrong in European Portuguese (mostly short voice commands, some noisy) and 8% in English (mostly audiobook clips), so give longer texts a quick read.
 <!-- /BENCH -->
 
 ## Requirements
