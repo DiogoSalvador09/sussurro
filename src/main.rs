@@ -44,6 +44,7 @@ mod traymenu;
 mod ui;
 mod uia;
 mod update;
+mod tiny;
 mod vulkan;
 mod words;
 

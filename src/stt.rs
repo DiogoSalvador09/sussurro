@@ -91,11 +91,19 @@ pub fn sounds_asked(pcm_16k: &[f32]) -> bool {
     rise(pcm_16k) >= 1.18
 }
 
-pub struct Engine {
-    /// Kept alive for as long as the state that was made from it.
-    _ctx: WhisperContext,
+struct Whisper {
+    ctx: WhisperContext,
     /// Kept between dictations: building a fresh one each time costs GPU setup.
     state: RefCell<WhisperState>,
+}
+
+enum Model {
+    Whisper(Whisper),
+    Tiny(crate::tiny::Tiny),
+}
+
+pub struct Engine {
+    model: Model,
     pub backend: Backend,
     pub gpu_name: Option<String>,
     pub load_time: Duration,
@@ -188,7 +196,18 @@ impl Engine {
         let ctx = WhisperContext::new_with_params(model, p)
             .map_err(|e| format!("model load failed on {}: {e:?}", backend.label()))?;
         let state = ctx.create_state().map_err(|e| format!("{e:?}"))?;
-        Ok(Engine { _ctx: ctx, state: RefCell::new(state), backend, gpu_name, load_time: t0.elapsed() })
+        Ok(Engine { model: Model::Whisper(Whisper { ctx, state: RefCell::new(state) }), backend, gpu_name, load_time: t0.elapsed() })
+    }
+
+    /// TinyASR, always on the processor.
+    pub fn load_tiny() -> Result<Engine, String> {
+        let t0 = Instant::now();
+        let model = Model::Tiny(crate::tiny::Tiny::load()?);
+        Ok(Engine { model, backend: Backend::Cpu, gpu_name: None, load_time: t0.elapsed() })
+    }
+
+    pub fn is_tiny(&self) -> bool {
+        matches!(self.model, Model::Tiny(_))
     }
 
     /// Runs one throwaway pass so the GPU builds its pipelines now, not on the
@@ -207,13 +226,13 @@ impl Engine {
     }
 
     /// Portuguese share of Whisper's English-or-Portuguese guess for this audio (0..1).
-    fn pt_share(&self, pcm: &[f32]) -> Result<f32, String> {
+    fn pt_share(&self, w: &Whisper, pcm: &[f32]) -> Result<f32, String> {
         let mut voice = voiced_part(pcm).to_vec();
         if voice.len() < 16_000 + 1_600 {
             voice.resize(16_000 + 1_600, 0.0);
         }
         // Reuses the engine's state, so no fresh GPU setup for this check.
-        let mut st = self.state.borrow_mut();
+        let mut st = w.state.borrow_mut();
         st.pcm_to_mel(&voice, threads()).map_err(|e| format!("{e:?}"))?;
         let (_, probs) = st.lang_detect(0, threads()).map_err(|e| format!("{e:?}"))?;
         let en = whisper_rs::get_lang_id("en").unwrap_or(0) as usize;
@@ -249,11 +268,22 @@ impl Engine {
         if pcm.len() < 16_000 + 1_600 {
             pcm.resize(16_000 + 1_600, 0.0);
         }
+        let w = match &self.model {
+            Model::Whisper(w) => w,
+            Model::Tiny(t) => {
+                let (raw, language, pt_share) = t.write(&pcm, lang, hint)?;
+                let mut out = text::tidy(&raw);
+                if language == "pt" {
+                    out = text::to_pt_pt(&out);
+                }
+                return Ok(Transcript { text: out, language, elapsed: t0.elapsed(), pt_share });
+            }
+        };
         let (language, pt_share, both) = match lang {
             Language::English => ("en", None, false),
             Language::Portuguese => ("pt", None, false),
             Language::Auto => {
-                let share = apply_hint(self.pt_share(&pcm)?, hint);
+                let share = apply_hint(self.pt_share(w, &pcm)?, hint);
                 let force = std::env::var_os("SUSSURRO_LANG_BOTH").is_some();
                 let unsure = force || (share > UNSURE.0 && share < UNSURE.1);
                 (if share > 0.5 { "pt" } else { "en" }, Some(share), unsure)
@@ -263,11 +293,11 @@ impl Engine {
             // Close call: write it both ways and keep the one Whisper is surer of.
             // Whisper sounds sure of a wrong-language version too, so the
             // check only adds to the guess: a clear guess can't be overruled.
-            let a = self.decode(&pcm, "pt", terms, before)?;
-            let b = self.decode(&pcm, "en", terms, before)?;
+            let a = self.decode(w, &pcm, "pt", terms, before)?;
+            let b = self.decode(w, &pcm, "en", terms, before)?;
             if prefer_pt(pt_share.unwrap_or(0.5), a.1, b.1) { ("pt", a) } else { ("en", b) }
         } else {
-            (language, self.decode(&pcm, language, terms, before)?)
+            (language, self.decode(w, &pcm, language, terms, before)?)
         };
         let mut out = text::tidy(&raw);
         if language == "pt" {
@@ -287,7 +317,7 @@ impl Engine {
 
     /// One pass of Whisper in `language`: (raw text, mean token probability, no-speech).
     /// `before`: the text just before this audio, or "" for a whole dictation.
-    fn decode(&self, pcm: &[f32], language: &'static str, terms: &str, before: &str) -> Result<(String, f32, f32), String> {
+    fn decode(&self, w: &Whisper, pcm: &[f32], language: &'static str, terms: &str, before: &str) -> Result<(String, f32, f32), String> {
         // Beam search: weighs five candidate sentences and keeps the best.
         let mut params = FullParams::new(SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 });
         params.set_n_threads(threads() as i32);
@@ -314,7 +344,7 @@ impl Engine {
         params.set_initial_prompt(&prompt);
         params.set_audio_ctx(audio_ctx_for(pcm.len()));
 
-        let mut st = self.state.borrow_mut();
+        let mut st = w.state.borrow_mut();
         st.full(params, pcm).map_err(|e| format!("transcription failed: {e:?}"))?;
         let mut raw = String::new();
         let mut no_speech = 0.0f32;
@@ -328,7 +358,7 @@ impl Engine {
             for i in 0..seg.n_tokens() {
                 if let Some(tok) = seg.get_token(i) {
                     // Text tokens only: special ones (timestamps, [_BEG_]) come after end-of-text.
-                    if tok.token_data().id < self._ctx.token_eot() {
+                    if tok.token_data().id < w.ctx.token_eot() {
                         psum += tok.token_probability();
                         pn += 1;
                     }

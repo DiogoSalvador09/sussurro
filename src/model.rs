@@ -235,6 +235,55 @@ pub fn download(mut progress: impl FnMut(u64, Option<u64>)) -> Result<PathBuf, S
     Ok(dest)
 }
 
+/// Downloads TinyASR's three small files, checks each against its SHA-256 and
+/// unpacks it. Files already in place are kept.
+pub fn download_tiny(mut progress: impl FnMut(u64, Option<u64>)) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let dir = crate::tiny::dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't create models folder: {e}"))?;
+    let agent = agent();
+    let all: u64 = crate::tiny::FILES.iter().map(|f| f.1).sum();
+    let mut before = 0;
+    for (name, size, sha, unpacked) in crate::tiny::FILES {
+        let dest = dir.join(name);
+        if file_len(&dest) != unpacked {
+            let part = dir.join(format!("{name}.gz.part"));
+            let url = format!("{}/{name}.gz", crate::tiny::URL);
+            let mut last_err = String::new();
+            let mut data = None;
+            for attempt in 0..ATTEMPTS {
+                if attempt > 0 {
+                    std::thread::sleep(backoff(attempt - 1));
+                }
+                match fetch_once(&agent, &url, &part, Some(size), &mut |done, _| progress(before + done, Some(all))) {
+                    Ok(_) if file_len(&part) < size => last_err = "download incomplete".into(),
+                    Ok(_) => {
+                        let gz = std::fs::read(&part).map_err(|e| format!("can't read model file: {e}"))?;
+                        let _ = std::fs::remove_file(&part);
+                        let got: String = Sha256::digest(&gz).iter().map(|b| format!("{b:02x}")).collect();
+                        if got == sha {
+                            data = Some(gz);
+                            break;
+                        }
+                        last_err = "the downloaded model file is damaged".into();
+                    }
+                    Err(Failure::Fatal(e)) => return Err(e),
+                    Err(Failure::Retry(e)) => last_err = e,
+                }
+            }
+            let Some(gz) = data else { return Err(last_err) };
+            let mut raw = Vec::with_capacity(unpacked as usize);
+            flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut raw).map_err(|e| format!("can't unpack model file: {e}"))?;
+            // Under its real name only once it's whole.
+            let tmp = dir.join(format!("{name}.tmp"));
+            std::fs::write(&tmp, &raw).map_err(|e| format!("can't write model file: {e}"))?;
+            std::fs::rename(&tmp, &dest).map_err(|e| format!("can't finish model file: {e}"))?;
+        }
+        before += size;
+    }
+    if crate::tiny::ready() { Ok(()) } else { Err("the model files have the wrong size".into()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

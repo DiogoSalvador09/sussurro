@@ -65,6 +65,7 @@ Hold a key, say what you want to write, let go. Sussurro turns your speech into 
 | **Mutes other audio** | Apps that are playing go quiet while you talk and come back when you stop. Apps you muted yourself stay muted. |
 | **Leave out filler words** | Drops um, uh and hum, and like, you know and tipo when they're only filler, in English and Portuguese. Only removes words, never rewrites them. |
 | **Free memory when idle** | After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, while you talk. |
+| **Experimental model** | TinyASR: a 38 MB model that is very fast on any processor and leaves the graphics card free, but gets more words wrong. Pick it in Settings › Advanced; Whisper is the default. |
 | **Smart spacing and capitals** | Reads the text around your cursor: adds a space only when needed, starts lowercase mid-sentence, and skips the full stop if the sentence carries on. Stop mid-sentence and talk again within 20 s, and it picks up where you left off, even in a terminal. |
 | **Stutters written once** | Say the same words twice by accident ("is it, is it possible") and they're written once. Repeats you mean, like "No, no", stay. |
 | **Your look, your language** | Light, dark or follow Windows. The window comes in English or Portuguese (Portugal). Keyboard shortcuts for every page. |
@@ -160,9 +161,10 @@ Choose the talk key, microphone, language and the rest in **Settings**. Click th
 
 ## Privacy
 
-Everything happens on your PC. Sussurro only uses the network for two things:
+Everything happens on your PC. Sussurro only uses the network for these:
 
 - **The speech model**, downloaded once from [Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) on first run.
+- **TinyASR**, only if you pick this experimental model in Settings: 38 MB, once, from its [GitHub repository](https://github.com/dkaraush/tinyasr).
 - **An update check**, every 5 minutes while Sussurro runs (an unchanged answer is a tiny "not modified" reply) and when you open its window, against this repository's [GitHub Releases](https://github.com/DiogoSalvador09/sussurro/releases).
 
 To learn from your corrections, Sussurro reads back the text box it just typed into for a few seconds after a dictation (never password fields or apps running as administrator), keeps only the corrected words, and can be switched off in Settings.
@@ -217,6 +219,7 @@ Sussurro is built on the work of others:
 - [whisper.cpp](https://github.com/ggml-org/whisper.cpp) by Georgi Gerganov and contributors (MIT)
 - [Whisper](https://github.com/openai/whisper) speech recognition model by OpenAI (MIT)
 - [whisper-rs](https://codeberg.org/tazz4843/whisper-rs) Rust bindings (Unlicense)
+- [tinyasr](https://github.com/dkaraush/tinyasr) by dkaraush, the experimental speech model (Apache-2.0)
 - [egui / eframe](https://github.com/emilk/egui) for the window (MIT or Apache-2.0)
 - [cpal](https://github.com/RustAudio/cpal) for audio capture (Apache-2.0)
 - Start and stop sounds: Google's [Material Design product sounds](https://m2.material.io/design/sound/sound-resources.html) (CC BY 4.0), trimmed and turned down; see `assets/sounds/NOTICE`

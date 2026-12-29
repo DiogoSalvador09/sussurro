@@ -5,6 +5,11 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Experimental speech model: TinyASR (Settings › Advanced › Speech model). A 38 MB download that runs on any processor, writes a sentence in about a tenth of a second and leaves the graphics card free. It gets more words wrong than Whisper, mostly names and technical words. Whisper stays the default.
+
 ## [1.9.0] - 2026-12-28
 
 ### Added

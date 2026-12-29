@@ -23,6 +23,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut gpu_only = false;
     let mut cpu_only = false;
     let mut stream = false;
+    let mut tiny = false;
     let mut tick = false;
     let mut i = 0;
     while i < args.len() {
@@ -45,6 +46,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--full-ctx" => unsafe { std::env::set_var("SUSSURRO_FULLCTX", "1") },
             "--cpu-only" => cpu_only = true,
+            "--tiny" => tiny = true,
             "--stream" => stream = true,
             "--tick" => tick = true,
             a => wav = Some(std::path::PathBuf::from(a)),
@@ -71,6 +73,10 @@ pub fn run(args: &[String]) -> i32 {
         secs = pcm.len() as f32 / 16_000.0;
     }
     println!("audio   {} ({secs:.1} s)", wav.display());
+
+    if tiny {
+        return run_tiny(&pcm, lang);
+    }
 
     if !config::model_ready() {
         println!("model   not found, downloading {} once...", config::model_file());
@@ -136,6 +142,27 @@ pub fn run(args: &[String]) -> i32 {
         println!("GPU vs CPU (warm): {:.1}x faster", c.as_secs_f64() / g.as_secs_f64().max(1e-6));
     }
     0
+}
+
+/// `--tiny`: the same clip through TinyASR, downloading it if needed.
+fn run_tiny(pcm: &[f32], lang: Language) -> i32 {
+    let r = crate::model::download_tiny(|_, _| {}).and_then(|_| Engine::load_tiny()).and_then(|e| {
+        println!("load    {}", ms(e.load_time));
+        e.transcribe(pcm, lang)?;
+        e.transcribe(pcm, lang)
+    });
+    match r {
+        Ok(t) => {
+            println!("warm    {}", ms(t.elapsed));
+            println!("lang    {}  (pt share {})", t.language, t.pt_share.map(|s| format!("{s:.3}")).unwrap_or("-".into()));
+            println!("text    {}", t.text);
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 enum Job {

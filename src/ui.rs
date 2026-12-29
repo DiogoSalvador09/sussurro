@@ -4,7 +4,7 @@
 
 use crate::style::{Kind, Style};
 use crate::audio::BackgroundMeter;
-use crate::config::{self, EnginePref, InsertMode, Language, Settings, TalkKey, Theme, UiLang};
+use crate::config::{self, EnginePref, InsertMode, Language, Settings, SpeechModel, TalkKey, Theme, UiLang};
 use crate::fix;
 use crate::history::{self, Entry, Stats};
 use crate::i18n::{self, t};
@@ -2912,12 +2912,20 @@ impl Hub {
             });
         });
         group(ui, &p, t("Speech engine"), |ui| {
-            setting_row(ui, &p, true, t("Run on"), &tf!("Now {now}.", now = now), t("The processor works on any PC but is slower."), |ui| {
-                changed |= segmented(ui, &p, &mut self.settings.engine, &[(EnginePref::Auto, t("Graphics card")), (EnginePref::CpuOnly, t("Processor only"))]);
+            let tiny = self.settings.model == SpeechModel::Tiny;
+            let line = if tiny { tf!("Now {now}.", now = now) } else { t("Whisper is the most accurate.").to_string() };
+            setting_row(ui, &p, true, t("Speech model"), &line, t("TinyASR is experimental. It's a 38 MB download, very fast on any processor and leaves the graphics card free, but it gets more words wrong, mostly names and technical words."), |ui| {
+                changed |= segmented(ui, &p, &mut self.settings.model, &[(SpeechModel::Whisper, "Whisper"), (SpeechModel::Tiny, t("TinyASR (experimental)"))]);
             });
-            setting_row(ui, &p, false, t("Write while I talk"), t("Long dictations are ready the moment you let go."), t("Long dictations are written in pieces while you talk, so they're ready the moment you let go."), |ui| {
-                changed |= switch(ui, &p, &mut self.settings.stream);
-            });
+            // TinyASR always runs on the processor and writes everything at the end.
+            if !tiny {
+                setting_row(ui, &p, false, t("Run on"), &tf!("Now {now}.", now = now), t("The processor works on any PC but is slower."), |ui| {
+                    changed |= segmented(ui, &p, &mut self.settings.engine, &[(EnginePref::Auto, t("Graphics card")), (EnginePref::CpuOnly, t("Processor only"))]);
+                });
+                setting_row(ui, &p, false, t("Write while I talk"), t("Long dictations are ready the moment you let go."), t("Long dictations are written in pieces while you talk, so they're ready the moment you let go."), |ui| {
+                    changed |= switch(ui, &p, &mut self.settings.stream);
+                });
+            }
             setting_row(ui, &p, false, t("Free memory when idle"), t("Unloads the speech model after 10 minutes."), t("After 10 minutes without dictating, the speech model leaves memory. It loads again when you press the talk key, so the first dictation can take a second or two longer."), |ui| {
                 changed |= switch(ui, &p, &mut self.settings.free_idle);
             });

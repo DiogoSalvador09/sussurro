@@ -297,6 +297,32 @@ pub enum EnginePref {
     CpuOnly,
 }
 
+/// Which speech model writes your words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpeechModel {
+    /// Whisper large-v3-turbo: the most accurate.
+    Whisper,
+    /// Experimental: small and quick on any processor, with more mistakes.
+    Tiny,
+}
+
+impl SpeechModel {
+    /// Its files are on this PC.
+    pub fn ready(self) -> bool {
+        match self {
+            SpeechModel::Whisper => model_ready(),
+            SpeechModel::Tiny => crate::tiny::ready(),
+        }
+    }
+}
+
+/// What the engine loads: the model, and what it runs on (Whisper only).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EngineChoice {
+    pub model: SpeechModel,
+    pub pref: EnginePref,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub language: Language,
@@ -305,6 +331,7 @@ pub struct Settings {
     /// Microphone by name; None = the Windows default.
     pub mic: Option<String>,
     pub engine: EnginePref,
+    pub model: SpeechModel,
     pub keep_history: bool,
     /// The first-run screens in the window were finished or skipped.
     pub welcomed: bool,
@@ -365,6 +392,7 @@ impl Default for Settings {
             talk_key: TalkKey::CtrlWin,
             mic: None,
             engine: EnginePref::Auto,
+            model: SpeechModel::Whisper,
             keep_history: true,
             welcomed: false,
             learn_words: true,
@@ -397,6 +425,10 @@ pub fn settings_modified() -> Option<std::time::SystemTime> {
 }
 
 impl Settings {
+    pub fn engine_choice(&self) -> EngineChoice {
+        EngineChoice { model: self.model, pref: self.engine }
+    }
+
     pub fn load() -> Settings {
         Settings::parse(&std::fs::read_to_string(settings_path()).unwrap_or_default())
     }
@@ -424,6 +456,8 @@ impl Settings {
                 ("mic", name) => s.mic = Some(name.to_string()),
                 ("engine", "auto") => s.engine = EnginePref::Auto,
                 ("engine", "cpu") => s.engine = EnginePref::CpuOnly,
+                ("model", "whisper") => s.model = SpeechModel::Whisper,
+                ("model", "tinyasr") => s.model = SpeechModel::Tiny,
                 ("history", "on") => s.keep_history = true,
                 ("history", "off") => s.keep_history = false,
                 ("welcomed", "yes") => s.welcomed = true,
@@ -502,6 +536,10 @@ impl Settings {
             EnginePref::Auto => "auto",
             EnginePref::CpuOnly => "cpu",
         };
+        let model = match self.model {
+            SpeechModel::Whisper => "whisper",
+            SpeechModel::Tiny => "tinyasr",
+        };
         let mic = self.mic.clone().unwrap_or_default().replace(['\r', '\n'], " ");
         let history = if self.keep_history { "on" } else { "off" };
         let welcomed = if self.welcomed { "yes" } else { "no" };
@@ -522,7 +560,7 @@ impl Settings {
             UiLang::English => "en",
             UiLang::Portuguese => "pt",
         };
-        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\nfillers={fillers}\nfree_idle={free_idle}\nstyle_chat={}\nstyle_work={}\nstyle_email={}\nstyle_other={}\n", self.style_chat.key(), self.style_work.key(), self.style_email.key(), self.style_other.key(), pill_idle = if self.pill_idle { "on" } else { "off" }, fillers = if self.fillers { "on" } else { "off" }, free_idle = if self.free_idle { "on" } else { "off" })
+        format!("language={lang}\ninsert={insert}\ntalk_key={key}\nmic={mic}\nengine={engine}\nmodel={model}\nhistory={history}\nwelcomed={welcomed}\nlearn={learn}\nhands_free={hands_free}\ntip_fix={tip_fix}\nstream={stream}\nsounds={sounds}\nmute_audio={mute_audio}\nsmart_text={smart_text}\ntheme={theme}\nui_lang={ui_lang}\npill_idle={pill_idle}\nfillers={fillers}\nfree_idle={free_idle}\nstyle_chat={}\nstyle_work={}\nstyle_email={}\nstyle_other={}\n", self.style_chat.key(), self.style_work.key(), self.style_email.key(), self.style_other.key(), pill_idle = if self.pill_idle { "on" } else { "off" }, fillers = if self.fillers { "on" } else { "off" }, free_idle = if self.free_idle { "on" } else { "off" })
     }
 
     /// `disk` with only the fields that differ between `base` (what this copy
@@ -544,6 +582,9 @@ impl Settings {
         }
         if mine.engine != base.engine {
             out.engine = mine.engine;
+        }
+        if mine.model != base.model {
+            out.model = mine.model;
         }
         if mine.keep_history != base.keep_history {
             out.keep_history = mine.keep_history;
@@ -804,6 +845,18 @@ mod tests {
         disk.free_idle = false;
         let out = Settings::merged(&d, &mine, disk);
         assert!(!out.fillers && !out.free_idle);
+    }
+
+    #[test]
+    fn speech_model_round_trip_and_merge() {
+        // Files from before the choice existed, and unknown values, mean Whisper.
+        let d = Settings::parse("engine=cpu\nmodel=other\n");
+        assert_eq!(d.model, SpeechModel::Whisper);
+        let mut mine = d.clone();
+        mine.model = SpeechModel::Tiny;
+        assert_eq!(Settings::parse(&mine.to_ini()).model, SpeechModel::Tiny);
+        assert_eq!(Settings::merged(&d, &mine, d.clone()).model, SpeechModel::Tiny);
+        assert_eq!(Settings::merged(&d, &d, mine.clone()).model, SpeechModel::Tiny);
     }
 
     #[test]

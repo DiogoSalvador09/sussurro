@@ -3563,11 +3563,13 @@ dependencies = [
  "cpal",
  "eframe",
  "embed-resource",
+ "flate2",
  "hound",
  "png",
  "serde",
  "serde_json",
  "sha2",
+ "tinyasr",
  "ureq",
  "whisper-rs",
  "windows",
@@ -3716,6 +3718,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

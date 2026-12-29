@@ -117,7 +117,7 @@ fn step_act(instance: HINSTANCE) -> Step {
     }
     unsafe { DestroyWindow(owner) };
 
-    let model = if crate::config::model_ready() { "model on disk" } else { "model not downloaded yet (fetched on first run)" };
+    let model = if crate::config::Settings::load().model.ready() { "model on disk" } else { "model not downloaded yet (fetched on first run)" };
     Step {
         step: "act",
         passed: pt_ok && clip_ok,

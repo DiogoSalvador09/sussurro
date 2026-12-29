@@ -2,7 +2,7 @@
 //! record -> transcribe -> paste loop.
 
 use crate::audio::{self, Recorder, Recording};
-use crate::config::{self, EnginePref, InsertMode, Language, Settings};
+use crate::config::{self, EngineChoice, EnginePref, InsertMode, Language, Settings, SpeechModel};
 use crate::history;
 use crate::words::Words;
 use crate::hotkey::{self, Action, Mode};
@@ -165,7 +165,7 @@ pub enum WorkerMsg {
     /// A piece of a long recording still going on (Write while I talk).
     Chunk(audio::Chunk),
     /// Settings changed which processor runs the model: load it again.
-    SetEngine(EnginePref),
+    SetEngine(EngineChoice),
     /// Try the model download (or load) again now (tray menu).
     Retry,
     /// The talk key went down: have the model in memory by the time you stop.
@@ -191,7 +191,7 @@ pub enum Event {
     Learned(Vec<String>),
 }
 
-fn spawn_worker(main: HWND, events: Sender<Event>, pref: EnginePref) -> Sender<WorkerMsg> {
+fn spawn_worker(main: HWND, events: Sender<Event>, pref: EngineChoice) -> Sender<WorkerMsg> {
     let (tx, rx) = channel::<WorkerMsg>();
     let main = main as usize;
     std::thread::Builder::new()
@@ -227,8 +227,11 @@ fn spawn_update_checker(main: usize, events: Sender<Event>) {
     });
 }
 
-fn load_engine(pref: EnginePref) -> Result<Engine, String> {
-    match pref {
+fn load_engine(pref: EngineChoice) -> Result<Engine, String> {
+    if pref.model == SpeechModel::Tiny {
+        return Engine::load_tiny();
+    }
+    match pref.pref {
         EnginePref::Auto => Engine::load_best(&config::model_path()),
         EnginePref::CpuOnly => Engine::load(&config::model_path(), Backend::Cpu),
     }
@@ -240,13 +243,17 @@ const DOWNLOAD_RETRY: [Duration; 4] =
     [Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(300), Duration::from_secs(600)];
 
 /// Downloads the model if needed, loads it and warms it up.
-fn prepare(pref: EnginePref, events: &Sender<Event>, main: usize) -> Result<Engine, String> {
-    if !config::model_ready() {
+fn prepare(pref: EngineChoice, events: &Sender<Event>, main: usize) -> Result<Engine, String> {
+    if !pref.model.ready() {
         post(main, events, Event::Downloading(0.0));
-        crate::model::download(|done, total| {
+        let progress = |done: u64, total: Option<u64>| {
             let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
             post(main, events, Event::Downloading(p));
-        })?;
+        };
+        match pref.model {
+            SpeechModel::Whisper => crate::model::download(progress).map(|_| ())?,
+            SpeechModel::Tiny => crate::model::download_tiny(progress)?,
+        }
     }
     post(main, events, Event::Loading);
     let engine = load_engine(pref)?;
@@ -288,7 +295,7 @@ fn finish_text(raw: &str, lang: &str, asked: bool, words: &Words) -> (String, u3
 
 /// `free_after`: how long without a dictation until the model leaves memory
 /// (None = never), asked again each time.
-fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EnginePref, free_after: impl Fn() -> Option<Duration>) {
+fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: EngineChoice, free_after: impl Fn() -> Option<Duration>) {
     let mut pref = pref;
     let mut failures = 0usize;
     // Pieces already written, kept across an engine reload.
@@ -302,7 +309,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
             Err(e) => {
                 // Stay alive: show the error, answer dictations, try again later
                 // (a failed download on a timer; a failed load when asked).
-                let wait = (!config::model_ready()).then(|| DOWNLOAD_RETRY[failures.min(DOWNLOAD_RETRY.len() - 1)]);
+                let wait = (!pref.model.ready()).then(|| DOWNLOAD_RETRY[failures.min(DOWNLOAD_RETRY.len() - 1)]);
                 failures += 1;
                 let shown = match wait {
                     Some(w) => format!("{e} (trying again in {} min)", w.as_secs().div_ceil(60)),
@@ -392,6 +399,8 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
             };
             match msg {
                 WorkerMsg::Retry | WorkerMsg::Wake | WorkerMsg::Free | WorkerMsg::SetEngine(_) => {}
+                // Quick enough to write it all at the end, which also reads better.
+                WorkerMsg::Chunk(_) if engine.is_tiny() => {}
                 WorkerMsg::Chunk(c) => {
                     let take = c.tag.take;
                     // Thrown away meanwhile: skip it, a new dictation shouldn't wait.
@@ -412,7 +421,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         post(main, &events, Event::Failed(e));
                         continue;
                     }
-                    if !rec.cuts.is_empty() {
+                    if !rec.cuts.is_empty() && !engine.is_tiny() {
                         // Written in pieces while you talked: only the tail is left.
                         let words = Words::load();
                         let terms = words.prompt_terms();
@@ -432,6 +441,8 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, pref: Eng
                         }
                         continue;
                     }
+                    // Pieces another model wrote before a switch mid-dictation.
+                    streams.forget(rec.take);
                     if !stt::has_voice(&rec.samples_16k) {
                         post(main, &events, Event::Text { text: String::new(), lang: String::new(), pt_share: None, fixes: 0 });
                         continue;
@@ -1320,7 +1331,7 @@ impl App {
     /// The tray menu's retry item, when the model failed.
     fn retry_label(&self) -> Option<String> {
         matches!(self.engine, Engine_::Failed(_))
-            .then(|| if config::model_ready() { "Retry loading the model" } else { "Retry download" }.to_string())
+            .then(|| if self.settings.model.ready() { "Retry loading the model" } else { "Retry download" }.to_string())
     }
 
     /// A choice made in the tray menu (posted by traymenu as WM_MENU_ACTION).
@@ -1627,7 +1638,10 @@ impl App {
                     self.download_announced = true;
                     self.update_tray(Some((
                         "Sussurro",
-                        "Downloading the speech model once (under 1 GB). It stays on this PC.",
+                        match self.settings.model {
+                            SpeechModel::Whisper => "Downloading the speech model once (under 1 GB). It stays on this PC.",
+                            SpeechModel::Tiny => "Downloading TinyASR once (38 MB). It stays on this PC.",
+                        },
                     )));
                 } else {
                     self.update_tray(None);
@@ -1891,8 +1905,10 @@ impl App {
     /// The window changed settings: pick them up without a restart.
     fn reload(&mut self) {
         let new = Settings::load();
-        if new.engine != self.settings.engine {
-            let _ = self.worker.send(WorkerMsg::SetEngine(new.engine));
+        if new.engine_choice() != self.settings.engine_choice() {
+            // Another model's download gets its own message.
+            self.download_announced &= new.model == self.settings.model;
+            let _ = self.worker.send(WorkerMsg::SetEngine(new.engine_choice()));
         }
         hotkey::set_mode(Mode::from_setting(new.talk_key));
         hotkey::set_hands_free(new.hands_free);
@@ -2072,7 +2088,7 @@ fn show_classic_menu(main: HWND) {
         add(menu, MF_STRING | MF_DEFAULT, ID_OPEN_WINDOW, "Open Sussurro");
         add(menu, MF_STRING, ID_HIDE_PILL, "Hide for 1 hour");
         if failed {
-            let retry = if config::model_ready() { "Retry loading the model" } else { "Retry download" };
+            let retry = if Settings::load().model.ready() { "Retry loading the model" } else { "Retry download" };
             add(menu, MF_STRING, ID_RETRY, retry);
         }
         add(menu, MF_SEPARATOR, 0, "");
@@ -2262,7 +2278,7 @@ pub fn run() -> i32 {
     }
     set_dpi_awareness();
     whisper_rs::install_logging_hooks();
-    FIRST_RUN.with(|f| *f.borrow_mut() = !config::model_ready());
+    FIRST_RUN.with(|f| *f.borrow_mut() = !Settings::load().model.ready());
 
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) } as HINSTANCE;
     let main = create_main_window(instance);
@@ -2274,7 +2290,7 @@ pub fn run() -> i32 {
     let settings = Settings::load();
     let talk = Mode::from_setting(settings.talk_key);
     let events_tx = ev_tx.clone();
-    let worker = spawn_worker(main, ev_tx, settings.engine);
+    let worker = spawn_worker(main, ev_tx, settings.engine_choice());
     // Pieces of a long recording go straight from the recorder to the engine.
     let chunk_tx = Mutex::new(worker.clone());
     let recorder = Recorder::spawn(
@@ -2532,10 +2548,13 @@ mod tests {
             std::process::Command::new("nvidia-smi").args(["--query-gpu=memory.used", "--format=csv,noheader"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
         };
         let (pcm, _) = audio::read_wav_16k(std::path::Path::new(&wav)).unwrap();
+        // SUSSURRO_TEST_TINY=1 runs the same checks on TinyASR.
+        let model = if std::env::var_os("SUSSURRO_TEST_TINY").is_some() { SpeechModel::Tiny } else { SpeechModel::Whisper };
+        let choice = EngineChoice { model, pref: EnginePref::Auto };
         let (tx, rx) = channel::<WorkerMsg>();
         let (ev_tx, ev) = channel::<Event>();
         println!("before start     {}", vram());
-        let h = std::thread::spawn(move || worker(rx, ev_tx, 0, EnginePref::Auto, || Some(Duration::from_millis(1500))));
+        let h = std::thread::spawn(move || worker(rx, ev_tx, 0, choice, || Some(Duration::from_millis(1500))));
         let text = |tx: &Sender<WorkerMsg>| {
             let t0 = Instant::now();
             let rec = audio::Recording { samples_16k: pcm.clone(), error: None, take: 0, cuts: Vec::new() };
@@ -2573,7 +2592,7 @@ mod tests {
         println!("window opened    {}", vram());
         // Changing the processor while freed still answers.
         std::thread::sleep(Duration::from_millis(3000));
-        tx.send(WorkerMsg::SetEngine(EnginePref::Auto)).unwrap();
+        tx.send(WorkerMsg::SetEngine(choice)).unwrap();
         tx.send(WorkerMsg::Retry).unwrap();
         assert_eq!(text(&tx).0, first);
         drop(tx);
