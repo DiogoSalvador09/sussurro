@@ -34,7 +34,7 @@ macro_rules! logos {
 }
 const PNGS: &[(&str, &[u8])] = logos!(
     "discord", "whatsapp", "telegram", "signal", "messenger", "instagram", "slack", "teams", "outlook", "thunderbird", "gmail", "proton-mail", "chrome", "vscode",
-    "word", "notion", "obsidian"
+    "word", "claude-code", "chatgpt"
 );
 
 /// (file, name) of the apps shown for each kind.
@@ -43,7 +43,7 @@ fn apps(kind: Kind) -> &'static [(&'static str, &'static str)] {
         Kind::Chat => &[("discord", "Discord"), ("whatsapp", "WhatsApp"), ("instagram", "Instagram"), ("telegram", "Telegram"), ("messenger", "Messenger"), ("signal", "Signal")],
         Kind::Work => &[("slack", "Slack"), ("teams", "Teams")],
         Kind::Email => &[("gmail", "Gmail"), ("outlook", "Outlook"), ("proton-mail", "Proton Mail"), ("thunderbird", "Thunderbird")],
-        Kind::Other => &[("chrome", "Chrome"), ("word", "Word"), ("notion", "Notion"), ("vscode", "VS Code"), ("obsidian", "Obsidian")],
+        Kind::Other => &[("chrome", "Chrome"), ("word", "Word"), ("claude-code", "Claude Code"), ("vscode", "VS Code"), ("chatgpt", "ChatGPT")],
     }
 }
 
