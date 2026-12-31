@@ -1,4 +1,5 @@
 tinyasr by dkaraush (https://github.com/dkaraush/tinyasr), Apache License 2.0.
-Source copied unchanged from commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84;
-only the readme line was removed from Cargo.toml. The models are not included:
+Source copied from commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84, with two
+changes: the readme line was removed from Cargo.toml, and src/file.rs keeps the
+last second of a silence while audio is still coming in (marked "Sussurro:"). The models are not included:
 Sussurro downloads them from the same commit when TinyASR is picked.

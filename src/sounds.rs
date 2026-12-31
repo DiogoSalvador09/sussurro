@@ -49,7 +49,7 @@ fn play_now(bytes: &'static [u8]) -> bool {
 }
 
 enum Req {
-    One(Sound),
+    One(Sound, Duration),
     Preview,
 }
 
@@ -60,11 +60,11 @@ fn sender() -> Option<Sender<Req>> {
         let _ = std::thread::Builder::new().name("sussurro-sound".into()).spawn(move || {
             while let Ok(r) = rx.recv() {
                 match r {
-                    Req::One(s) => {
+                    Req::One(s, mic) => {
                         if s == Sound::Stop {
                             // The microphone takes a moment to close: wait so the
                             // tick can't end up at the end of the dictation.
-                            std::thread::sleep(Duration::from_millis(60));
+                            std::thread::sleep(mic + Duration::from_millis(30));
                         }
                         play_now(wav(s));
                     }
@@ -84,7 +84,14 @@ fn sender() -> Option<Sender<Req>> {
 /// Plays a sound in the background; returns at once.
 pub fn play(s: Sound) {
     if let Some(tx) = sender() {
-        let _ = tx.send(Req::One(s));
+        let _ = tx.send(Req::One(s, crate::audio::LAST_BUFFER));
+    }
+}
+
+/// The stop tick, once the microphone has listened `mic` longer.
+pub fn play_stop(mic: Duration) {
+    if let Some(tx) = sender() {
+        let _ = tx.send(Req::One(Sound::Stop, mic));
     }
 }
 

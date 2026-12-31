@@ -3,8 +3,9 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const MODEL_RATE: u32 = 16_000;
 
@@ -52,6 +53,11 @@ impl Sink {
         self.samples.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
     }
 
+    /// The samples so far, handed over while the recording goes on.
+    fn drain(&self) -> Vec<f32> {
+        self.samples.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+    }
+
     pub fn clear(&self) {
         let _ = self.take();
     }
@@ -70,53 +76,126 @@ pub fn level_of(h: &AtomicU32) -> f32 {
 
 /// Band-limited (windowed-sinc) resampler, any ratio.
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || input.is_empty() {
-        return input.to_vec();
-    }
-    let ratio = to as f64 / from as f64;
-    let out_len = ((input.len() as f64) * ratio).floor() as usize;
-    let fc = ratio.min(1.0) * 0.95; // cutoff relative to the input Nyquist, small guard band
-    let half = (12.0 / fc).ceil() as isize;
-    let step = from as f64 / to as f64;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let t = i as f64 * step;
-        let centre = t.floor() as isize;
-        let mut acc = 0.0f64;
-        let mut wsum = 0.0f64;
-        for k in (centre - half + 1)..=(centre + half) {
-            if k < 0 || k as usize >= input.len() {
-                continue;
-            }
-            let x = t - k as f64;
-            let sinc = if x.abs() < 1e-9 {
-                1.0
-            } else {
-                let a = std::f64::consts::PI * fc * x;
-                a.sin() / a
-            };
-            // Blackman window over [-half, half]
-            let wpos = (x / half as f64 + 1.0) * 0.5;
-            let w = if (0.0..=1.0).contains(&wpos) {
-                0.42 - 0.5 * (2.0 * std::f64::consts::PI * wpos).cos()
-                    + 0.08 * (4.0 * std::f64::consts::PI * wpos).cos()
-            } else {
-                0.0
-            };
-            let h = sinc * w;
-            acc += input[k as usize] as f64 * h;
-            wsum += h;
-        }
-        out.push(if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 });
-    }
+    let mut r = Resampler::new(from, to);
+    let mut out = r.push(input);
+    out.extend(r.finish());
     out
 }
 
+/// [`resample`] for audio that is still arriving: the pieces it gives back,
+/// put together, are exactly what the whole recording would have given.
+pub struct Resampler {
+    from: u32,
+    to: u32,
+    /// Input still needed, starting at sample `base` of the recording.
+    buf: Vec<f32>,
+    base: usize,
+    /// Output samples given so far.
+    done: usize,
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Resampler {
+        Resampler { from, to, buf: Vec::new(), base: 0, done: 0 }
+    }
+
+    /// Adds input; returns the output that no later input can change.
+    pub fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        if self.from == self.to {
+            return input.to_vec();
+        }
+        self.buf.extend_from_slice(input);
+        self.run(false)
+    }
+
+    /// The recording ended: the last bit of output.
+    pub fn finish(&mut self) -> Vec<f32> {
+        if self.from == self.to { Vec::new() } else { self.run(true) }
+    }
+
+    fn run(&mut self, last: bool) -> Vec<f32> {
+        let ratio = self.to as f64 / self.from as f64;
+        let len = self.base + self.buf.len();
+        let out_len = ((len as f64) * ratio).floor() as usize;
+        let fc = ratio.min(1.0) * 0.95; // cutoff relative to the input Nyquist, small guard band
+        let half = (12.0 / fc).ceil() as isize;
+        let step = self.from as f64 / self.to as f64;
+        let mut out = Vec::new();
+        while self.done < out_len {
+            let t = self.done as f64 * step;
+            let centre = t.floor() as isize;
+            if !last && centre + half >= len as isize {
+                break;
+            }
+            let mut acc = 0.0f64;
+            let mut wsum = 0.0f64;
+            for k in (centre - half + 1)..=(centre + half) {
+                if k < 0 || k as usize >= len {
+                    continue;
+                }
+                let x = t - k as f64;
+                let sinc = if x.abs() < 1e-9 {
+                    1.0
+                } else {
+                    let a = std::f64::consts::PI * fc * x;
+                    a.sin() / a
+                };
+                // Blackman window over [-half, half]
+                let wpos = (x / half as f64 + 1.0) * 0.5;
+                let w = if (0.0..=1.0).contains(&wpos) {
+                    0.42 - 0.5 * (2.0 * std::f64::consts::PI * wpos).cos()
+                        + 0.08 * (4.0 * std::f64::consts::PI * wpos).cos()
+                } else {
+                    0.0
+                };
+                let h = sinc * w;
+                acc += self.buf[k as usize - self.base] as f64 * h;
+                wsum += h;
+            }
+            out.push(if wsum.abs() > 1e-9 { (acc / wsum) as f32 } else { 0.0 });
+            self.done += 1;
+        }
+        // What the next output still reaches back to.
+        let next = (self.done as f64 * step).floor() as isize - half + 1;
+        let drop = (next.max(0) as usize).saturating_sub(self.base).min(self.buf.len());
+        self.buf.drain(..drop);
+        self.base += drop;
+        out
+    }
+}
+
+/// A recording on its way to the speech model while you talk. When the channel
+/// closes without an `End`, the recording was thrown away.
+pub enum Feed {
+    /// The next bit of audio, 16 kHz mono.
+    More(Vec<f32>),
+    End,
+}
+
+/// The last buffer needs this long to arrive after you let go.
+pub const LAST_BUFFER: Duration = Duration::from_millis(30);
+
+/// You have said something and stopped: the last 0.12 s (longer than the gap
+/// inside a word like "okay") is far below your voice. In a noisy room it may
+/// never say so.
+pub fn gone_quiet(pcm_16k: &[f32]) -> bool {
+    let loud = |s: &[f32]| s.chunks(320).map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32).sqrt()).fold(0.0, f32::max);
+    let Some(at) = pcm_16k.len().checked_sub(1_920) else { return false };
+    let voice = loud(&pcm_16k[..at]);
+    voice > 0.005 && loud(&pcm_16k[at..]) < voice * 0.1
+}
+
+/// How often the audio so far is converted and passed on while recording.
+const FEED_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub enum Cmd {
-    /// Start recording from this microphone (None = Windows default).
-    Start(Option<String>),
-    /// Stop and hand back the recording as 16 kHz mono.
-    Stop(Sender<Recording>),
+    /// Start recording from this microphone (None = Windows default). Once it's
+    /// open, the closure gets the audio as it comes in.
+    Start(Option<String>, Box<dyn FnOnce(Receiver<Feed>) + Send>),
+    /// Stop and hand over the recording as 16 kHz mono.
+    /// It listens up to this much longer first: until you stop talking or
+    /// another command comes.
+    Stop(Duration, Box<dyn FnOnce(Recording) + Send>),
     /// Stop and throw the recording away.
     Cancel,
 }
@@ -143,14 +222,13 @@ impl Recorder {
         Recorder { tx, level }
     }
 
-    pub fn start(&self, mic: Option<String>) {
-        let _ = self.tx.send(Cmd::Start(mic));
+    /// Both closures run on the recorder's thread, so what they pass on stays in order.
+    pub fn start(&self, mic: Option<String>, live: impl FnOnce(Receiver<Feed>) + Send + 'static) {
+        let _ = self.tx.send(Cmd::Start(mic, Box::new(live)));
     }
 
-    pub fn stop(&self) -> Receiver<Recording> {
-        let (tx, rx) = channel();
-        let _ = self.tx.send(Cmd::Stop(tx));
-        rx
+    pub fn stop(&self, tail: Duration, done: impl FnOnce(Recording) + Send + 'static) {
+        let _ = self.tx.send(Cmd::Stop(tail, Box::new(done)));
     }
 
     pub fn cancel(&self) {
@@ -158,20 +236,56 @@ impl Recorder {
     }
 }
 
+/// The recording running now. Converting it bit by bit leaves next to nothing
+/// to do at the end, so the microphone is free for the next one straight away.
+struct Take {
+    _stream: cpal::Stream,
+    resampler: Resampler,
+    samples_16k: Vec<f32>,
+    feed: Sender<Feed>,
+}
+
+impl Take {
+    fn add(&mut self, new: Vec<f32>) {
+        if !new.is_empty() {
+            self.samples_16k.extend_from_slice(&new);
+            let _ = self.feed.send(Feed::More(new));
+        }
+    }
+}
+
 fn audio_thread(rx: Receiver<Cmd>, sink: Sink, on_error: impl Fn(String)) {
-    let mut stream: Option<cpal::Stream> = None;
-    let mut rate = MODEL_RATE;
+    let mut take: Option<Take> = None;
     let mut last_error: Option<String> = None;
-    while let Ok(cmd) = rx.recv() {
+    // Came in while the end of a recording was still being heard.
+    let mut waiting: Option<Cmd> = None;
+    loop {
+        let cmd = match &mut take {
+            _ if waiting.is_some() => waiting.take().unwrap(),
+            Some(t) => match rx.recv_timeout(FEED_EVERY) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => {
+                    let new = t.resampler.push(&sink.drain());
+                    t.add(new);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+        };
         match cmd {
-            Cmd::Start(mic) => {
-                stream = None;
+            Cmd::Start(mic, live) => {
+                take = None;
                 sink.clear();
                 last_error = None;
                 match open_stream(&sink, mic.as_deref()) {
-                    Ok((s, r)) => {
-                        rate = r;
-                        stream = Some(s);
+                    Ok((stream, rate)) => {
+                        let (feed, audio) = channel();
+                        live(audio);
+                        take = Some(Take { _stream: stream, resampler: Resampler::new(rate, MODEL_RATE), samples_16k: Vec::new(), feed });
                     }
                     Err(e) => {
                         on_error(e.clone());
@@ -179,18 +293,29 @@ fn audio_thread(rx: Receiver<Cmd>, sink: Sink, on_error: impl Fn(String)) {
                     }
                 }
             }
-            Cmd::Stop(reply) => {
-                // Let the last buffer arrive before closing the device.
-                if stream.is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+            Cmd::Stop(tail, done) => {
+                let mut samples_16k = Vec::new();
+                if let Some(mut t) = take.take() {
+                    let let_go = Instant::now();
+                    std::thread::sleep(LAST_BUFFER);
+                    while waiting.is_none() && let_go.elapsed() < tail {
+                        let new = t.resampler.push(&sink.drain());
+                        t.add(new);
+                        if gone_quiet(&t.samples_16k) {
+                            break;
+                        }
+                        waiting = rx.recv_timeout(Duration::from_millis(10)).ok();
+                    }
+                    let mut new = t.resampler.push(&sink.take());
+                    new.extend(t.resampler.finish());
+                    t.add(new);
+                    let _ = t.feed.send(Feed::End);
+                    samples_16k = t.samples_16k;
                 }
-                stream = None;
-                let raw = sink.take();
-                let samples_16k = resample(&raw, rate, MODEL_RATE);
-                let _ = reply.send(Recording { samples_16k, error: last_error.take() });
+                done(Recording { samples_16k, error: last_error.take() });
             }
             Cmd::Cancel => {
-                stream = None;
+                take = None;
                 sink.clear();
             }
         }
@@ -403,4 +528,60 @@ pub fn read_wav_16k(path: &std::path::Path) -> Result<(Vec<f32>, f32), String> {
         .collect();
     let secs = mono.len() as f32 / spec.sample_rate as f32;
     Ok((resample(&mono, spec.sample_rate, MODEL_RATE), secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converting_bit_by_bit_changes_nothing() {
+        let input: Vec<f32> = (0..30_000).map(|i| ((i * i % 9973) as f32 / 9973.0 - 0.5) * 0.4).collect();
+        for from in [48_000, 44_100, 16_000, 8_000] {
+            let whole = resample(&input, from, MODEL_RATE);
+            assert_eq!(whole.len(), (input.len() as f64 * (MODEL_RATE as f64 / from as f64)).floor() as usize);
+            for size in [1, 37, 480, 4_801] {
+                let mut r = Resampler::new(from, MODEL_RATE);
+                let mut out = Vec::new();
+                for c in input.chunks(size) {
+                    out.extend(r.push(c));
+                }
+                out.extend(r.finish());
+                assert!(out == whole, "{from} Hz in pieces of {size}");
+            }
+        }
+        assert!(resample(&[], 48_000, MODEL_RATE).is_empty());
+    }
+
+    #[test]
+    fn quiet_only_after_talking() {
+        let tone = |n: usize, a: f32| (0..n).map(|i| (i as f32 * 0.1).sin() * a).collect::<Vec<f32>>();
+        assert!(!gone_quiet(&[]));
+        assert!(!gone_quiet(&tone(8_000, 0.001)), "nothing said yet");
+        assert!(!gone_quiet(&tone(8_000, 0.2)), "still talking");
+        assert!(!gone_quiet(&[tone(8_000, 0.2), tone(1_280, 0.001)].concat()), "a gap inside a word");
+        assert!(gone_quiet(&[tone(8_000, 0.2), tone(2_400, 0.001)].concat()), "done");
+    }
+
+    /// Uses the real microphone: pressing again right after letting go records
+    /// from the start. SUSSURRO_TALK=<seconds> for the first recording.
+    #[test]
+    #[ignore]
+    fn press_again_straight_away() {
+        let secs = std::env::var("SUSSURRO_TALK").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+        let rec = Recorder::spawn(|e| panic!("{e}"));
+        let (tx, rx) = channel();
+        let (tx2, t0) = (tx.clone(), Instant::now());
+        rec.start(None, |_| {});
+        std::thread::sleep(Duration::from_secs(secs));
+        let let_go = Instant::now();
+        // A long tail, which the second press must cut short.
+        rec.stop(Duration::from_millis(800), move |r| tx.send((r.samples_16k.len(), let_go.elapsed())).unwrap());
+        rec.start(None, |_| {});
+        std::thread::sleep(Duration::from_millis(1000));
+        rec.stop(LAST_BUFFER, move |r| tx2.send((r.samples_16k.len(), t0.elapsed())).unwrap());
+        let ((a, took), (b, _)) = (rx.recv().unwrap(), rx.recv().unwrap());
+        println!("first: {} ms heard of {secs} s, handed over {took:?} after letting go; second: {} ms heard of 1000", a / 16, b / 16);
+        assert!(b > 14_000, "the start of the second one was missed");
+    }
 }

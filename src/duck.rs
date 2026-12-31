@@ -35,7 +35,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 enum Msg {
     Mute,
-    Restore,
+    /// Unmute, after waiting this long.
+    Restore(Duration),
     Recover,
     Quit(SyncSender<()>),
 }
@@ -56,7 +57,8 @@ fn sender() -> Option<Sender<Msg>> {
                         }
                         None
                     }
-                    Msg::Restore => {
+                    Msg::Restore(wait) => {
+                        std::thread::sleep(wait);
                         restore(&mut held);
                         None
                     }
@@ -95,10 +97,15 @@ pub fn start() {
 /// The dictation ended (any way): unmute what `start` muted. Returns at once.
 /// Safe to call when nothing was muted.
 pub fn end() {
+    end_after(Duration::ZERO);
+}
+
+/// Like `end`, once the microphone has listened this much longer.
+pub fn end_after(wait: Duration) {
     let was = ACTIVE.swap(false, Ordering::SeqCst);
     if was {
         if let Some(tx) = sender() {
-            let _ = tx.send(Msg::Restore);
+            let _ = tx.send(Msg::Restore(wait));
         }
     }
 }

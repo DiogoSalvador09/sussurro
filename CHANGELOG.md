@@ -5,6 +5,13 @@ All notable changes to Sussurro are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-31
+
+### Fixed
+- One or two quick words no longer come back as "Nothing heard" when you let go fast. If you let go mid-word on a short press, Sussurro listens up to a quarter of a second longer, so the end of the word isn't cut off.
+- Long dictations are ready almost as soon as you let go again: each sentence is written while you talk, and only the last one is left for the end. The text is the same as before.
+- Pressing the talk key again right after a dictation no longer misses your first words. The microphone was still busy with the last recording, longer the longer you had talked.
+
 ## [2.0.0] - 2026-12-29
 
 ### Changed

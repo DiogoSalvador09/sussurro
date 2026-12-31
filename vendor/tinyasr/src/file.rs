@@ -273,7 +273,9 @@ impl Transcription<'_> {
             let Some(first) = self.speech_from(self.open0) else {
                 if !self.audio_eof && self.ctx == 0 {
                     // Discard pure silence behind `open0` so long silent stretches don't grow the buffer.
-                    self.open0 = n;
+                    // Sussurro: all but the last second, which `compress` keeps before speech. The VAD marks speech
+                    // a little late, so dropping it all cut into the next word; now it's as in one go.
+                    self.open0 = self.open0.max(n.saturating_sub(25));
                     self.eou_tried_to = 0;
                     self.drain_old();
                 }

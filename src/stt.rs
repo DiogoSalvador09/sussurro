@@ -1,8 +1,10 @@
 //! Speech to text with TinyASR (tiny.rs), on the processor.
 
+use crate::audio::Feed;
 use crate::config::Language;
 use crate::text;
-use crate::tiny::Tiny;
+use crate::tiny::{Tiny, Written};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// How much higher the voice ends than it was just before: 1.0 is level, a
@@ -109,10 +111,67 @@ impl Engine {
     pub fn transcribe(&self, pcm_16k: &[f32], lang: Language, hint: Option<&str>) -> Result<Transcript, String> {
         let t0 = Instant::now();
         // The audio goes in exactly as recorded: added silence only made it worse.
-        let (raw, language, pt_share) = self.model.write(pcm_16k, lang, hint)?;
-        let out = text::tidy(&raw);
-        let out = if language == "pt" { text::to_pt_pt(&out) } else { out };
-        Ok(Transcript { text: out, language, elapsed: t0.elapsed(), pt_share })
+        Ok(transcript(self.model.write(pcm_16k, lang, hint)?, t0))
+    }
+
+    /// Like `transcribe`, for a recording still going on: most of it is written
+    /// by the time it ends. `elapsed` counts from there. None when the recording
+    /// was thrown away.
+    pub fn listen(&self, feed: &Receiver<Feed>, lang: Language, hint: Option<&str>) -> Option<Result<Transcript, String>> {
+        Some(self.model.listen(feed, lang, hint)?.map(|(w, ended)| transcript(w, ended)))
+    }
+}
+
+fn transcript((raw, language, pt_share): Written, since: Instant) -> Transcript {
+    let out = text::tidy(&raw);
+    let out = if language == "pt" { text::to_pt_pt(&out) } else { out };
+    Transcript { text: out, language, elapsed: since.elapsed(), pt_share }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    /// Every clip in SUSSURRO_CLIPS written while it "plays" (SUSSURRO_SPEED times
+    /// as fast, default 8) must come out the same as written whole. Prints how long
+    /// each takes after the end. Needs the model.
+    #[test]
+    #[ignore]
+    fn live_text_is_the_same() {
+        let Ok(dir) = std::env::var("SUSSURRO_CLIPS") else { return };
+        let speed: f64 = std::env::var("SUSSURRO_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0);
+        let e = Engine::load().unwrap();
+        let mut clips: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|f| f.ok()).map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+        clips.sort();
+        let mut wrong = 0;
+        for p in &clips {
+            let (pcm, secs) = crate::audio::read_wav_16k(p).unwrap();
+            let whole = e.transcribe(&pcm, Language::Auto, None).unwrap();
+            let (tx, rx) = channel();
+            let x = pcm.clone();
+            let play = std::thread::spawn(move || {
+                for c in x.chunks(1_600) {
+                    std::thread::sleep(Duration::from_secs_f64(0.1 / speed));
+                    let _ = tx.send(Feed::More(c.to_vec()));
+                }
+                let _ = tx.send(Feed::End);
+            });
+            let live = e.listen(&rx, Language::Auto, None).unwrap().unwrap();
+            play.join().unwrap();
+            let same = live.text == whole.text && live.language == whole.language && live.pt_share == whole.pt_share;
+            println!("{} {:>6.1} s  whole {:>5} ms  live {:>4} ms  {}", if same { "same" } else { "DIFF" }, secs, whole.elapsed.as_millis(), live.elapsed.as_millis(), p.file_name().unwrap().to_string_lossy());
+            if !same {
+                wrong += 1;
+                println!("  whole {} {:?} {}\n  live  {} {:?} {}", whole.language, whole.pt_share, whole.text, live.language, live.pt_share, live.text);
+            }
+        }
+        assert_eq!(wrong, 0, "of {}", clips.len());
+        // Thrown away: no answer.
+        let (tx, rx) = channel();
+        tx.send(Feed::More(vec![0.1; 16_000])).unwrap();
+        drop(tx);
+        assert!(e.listen(&rx, Language::Auto, None).is_none());
     }
 }
 

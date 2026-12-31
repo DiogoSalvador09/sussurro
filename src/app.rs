@@ -132,6 +132,11 @@ const START_SOUND_DELAY_MS: u32 = 120;
 
 /// Holds shorter than this are treated as an accidental tap.
 pub const MIN_HOLD_MS: u64 = 300;
+/// A recording shorter than this keeps listening for up to [`BRIEF_TAIL`] after you
+/// let go: the key often comes up before the word is over, and of a clipped
+/// word the model writes nothing.
+const BRIEF: Duration = Duration::from_millis(1000);
+const BRIEF_TAIL: Duration = Duration::from_millis(250);
 /// A recording cut short after this long is kept in history (shorter ones are stray taps).
 pub const SAVE_ON_CANCEL_MS: u64 = 1000;
 /// The clipboard is put back no sooner than this after Ctrl+V...
@@ -161,7 +166,11 @@ fn copy_wide(dst: &mut [u16], s: &str) {
 // ---------------------------------------------------------------- worker ----
 
 pub enum WorkerMsg {
-    Audio { rec: Recording, lang: Language, hint: Option<String> },
+    /// A recording that has just started: written while you talk. Its `Audio`
+    /// comes right after it ends (unless it's thrown away).
+    Live { feed: Receiver<audio::Feed>, lang: Language, app: String },
+    /// A finished recording: answered with its text.
+    Audio { rec: Recording, lang: Language, app: String },
     /// Try the model download (or load) again now (tray menu).
     Retry,
     /// The talk key went down: have the model in memory by the time you stop.
@@ -260,6 +269,11 @@ pub fn finish_text(raw: &str, lang: &str, asked: bool, words: &Words) -> (String
     (text, fixes)
 }
 
+/// On Auto, the language you just used in this app settles close calls.
+fn recent(lang: Language, app: &str) -> Option<String> {
+    if lang == Language::Auto { history::recent_lang(app, 15 * 60 * 1000) } else { None }
+}
+
 /// `free_after`: how long without a dictation until the model leaves memory
 /// (None = never), asked again each time.
 fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_after: impl Fn() -> Option<Duration>) {
@@ -290,7 +304,8 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_afte
                         Ok(WorkerMsg::Audio { .. }) => {
                             post(main, &events, Event::Failed("The speech model isn't ready yet".into()))
                         }
-                        Ok(WorkerMsg::Wake | WorkerMsg::Free) => {}
+                        // A recording in progress is answered by its `Audio`.
+                        Ok(WorkerMsg::Live { .. } | WorkerMsg::Wake | WorkerMsg::Free) => {}
                         Ok(WorkerMsg::Retry) | Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -301,6 +316,8 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_afte
 
         // None = freed while idle.
         let mut slot = Some(engine);
+        // The recording that just ended, already written while you talked.
+        let mut written: Option<(Language, stt::Transcript)> = None;
         loop {
             let wait = if slot.is_some() { free_after() } else { None };
             let msg = match wait {
@@ -320,7 +337,7 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_afte
                     Err(_) => return,
                 },
             };
-            if slot.is_none() && matches!(msg, WorkerMsg::Wake | WorkerMsg::Audio { .. }) {
+            if slot.is_none() && matches!(msg, WorkerMsg::Wake | WorkerMsg::Live { .. } | WorkerMsg::Audio { .. }) {
                 post(main, &events, Event::Loading);
                 match Engine::load() {
                     Ok(e) => {
@@ -348,7 +365,12 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_afte
             };
             match msg {
                 WorkerMsg::Retry | WorkerMsg::Wake | WorkerMsg::Free => {}
-                WorkerMsg::Audio { rec, lang, hint } => {
+                WorkerMsg::Live { feed, lang, app } => {
+                    // A failure here is left for the whole recording to try again.
+                    written = engine.listen(&feed, lang, recent(lang, &app).as_deref()).and_then(Result::ok).map(|t| (lang, t));
+                }
+                WorkerMsg::Audio { rec, lang, app } => {
+                    let written = written.take().filter(|(l, _)| *l == lang);
                     if let Some(e) = rec.error {
                         post(main, &events, Event::Failed(e));
                         continue;
@@ -360,7 +382,10 @@ fn worker(rx: Receiver<WorkerMsg>, events: Sender<Event>, main: usize, free_afte
                         continue;
                     }
                     let words = Words::load();
-                    let res = engine.transcribe(&rec.samples_16k, lang, hint.as_deref());
+                    let res = match written {
+                        Some((_, t)) => Ok(t),
+                        None => engine.transcribe(&rec.samples_16k, lang, recent(lang, &app).as_deref()),
+                    };
                     match res {
                         Ok(t) => {
                             let (text, fixes) = finish_text(&t.text, t.language, stt::sounds_asked(&rec.samples_16k), &words);
@@ -1029,6 +1054,37 @@ struct Take {
     /// Cut short (a popup, a stray key, the screen locking): written to
     /// history only, never pasted (the box you were in may not be in front).
     save_only: bool,
+    timing: Timing,
+}
+
+/// How long each step took after you let go, in ms. Written to timing.txt in the
+/// data folder, only when that file is already there. Numbers only, never text.
+#[derive(Clone)]
+struct Timing {
+    let_go: Instant,
+    /// The recorder handed the recording over.
+    handed: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    written: u32,
+    keys_up: u32,
+}
+
+impl Timing {
+    fn new() -> Timing {
+        Timing { let_go: Instant::now(), handed: Default::default(), written: 0, keys_up: 0 }
+    }
+
+    fn ms(&self) -> u32 {
+        self.let_go.elapsed().as_millis() as u32
+    }
+
+    fn save(&self, spoke_ms: u64) {
+        use std::io::Write;
+        let pasted = self.ms();
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(config::data_dir().join("timing.txt")) {
+            let handed = self.handed.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = writeln!(f, "{} spoke={spoke_ms} handed={handed} written={} keys_up={} pasted={pasted}", history::now_ms(), self.written, self.keys_up);
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1459,7 +1515,11 @@ impl App {
                 crate::uia::cancel();
                 self.ticked = false;
                 self.target_app = foreground_app();
-                self.recorder.start(self.settings.mic.clone());
+                // Written while you talk, so little is left to do when you let go.
+                let (worker, lang, app) = (self.worker.clone(), self.settings.language, self.target_app.clone());
+                self.recorder.start(self.settings.mic.clone(), move |feed| {
+                    let _ = worker.send(WorkerMsg::Live { feed, lang, app });
+                });
                 self.rec_started = Instant::now();
                 self.flow.start();
                 // Other apps' sound off while you talk (on its own thread: never delays the recording).
@@ -1492,13 +1552,19 @@ impl App {
     fn finish_recording(&mut self, save_only: bool) {
         unsafe { KillTimer(self.main, TIMER_MAX_RECORD) };
         self.flow.stop(true);
-        crate::duck::end();
+        let brief = !save_only && self.rec_started.elapsed() < BRIEF;
+        let tail = if brief { BRIEF_TAIL } else { audio::LAST_BUFFER };
+        // Other apps stay quiet until the microphone is done.
+        crate::duck::end_after(if brief { tail } else { Duration::ZERO });
         unsafe { KillTimer(self.main, TIMER_START_SOUND) };
         // The stop tick follows a start tick (the sound thread lets the mic close first).
         if std::mem::take(&mut self.ticked) {
-            crate::sounds::play(crate::sounds::Sound::Stop);
+            crate::sounds::play_stop(tail);
         }
+        let timing = Timing::new();
+        let (let_go, handed) = (timing.let_go, timing.handed.clone());
         self.takes.push_back(Take {
+            timing,
             app: std::mem::take(&mut self.target_app),
             spoke_ms: self.rec_started.elapsed().as_millis() as u64,
             save_only,
@@ -1506,14 +1572,10 @@ impl App {
         let lang = self.settings.language;
         let app = self.takes.back().map(|t| t.app.clone()).unwrap_or_default();
         let worker = self.worker.clone();
-        let rx = self.recorder.stop();
-        // Hand the recording straight to the engine without blocking the UI thread.
-        std::thread::spawn(move || {
-            // On Auto, the language you just used in this app settles close calls.
-            let hint = if lang == Language::Auto { history::recent_lang(&app, 15 * 60 * 1000) } else { None };
-            if let Ok(rec) = rx.recv() {
-                let _ = worker.send(WorkerMsg::Audio { rec, lang, hint });
-            }
+        // Straight from the recorder to the engine, never blocking the UI thread.
+        self.recorder.stop(tail, move |rec| {
+            handed.store(let_go.elapsed().as_millis() as u32, std::sync::atomic::Ordering::Relaxed);
+            let _ = worker.send(WorkerMsg::Audio { rec, lang, app });
         });
         self.settle_pill();
         self.update_tray(None);
@@ -1574,7 +1636,8 @@ impl App {
             }
             Event::Text { text, lang, pt_share, fixes } => {
                 self.flow.answered();
-                let take = self.takes.pop_front().unwrap_or(Take { app: String::new(), spoke_ms: 0, save_only: false });
+                let mut take = self.takes.pop_front().unwrap_or(Take { app: String::new(), spoke_ms: 0, save_only: false, timing: Timing::new() });
+                take.timing.written = take.timing.ms();
                 if take.save_only {
                     self.save_cut(text, lang, pt_share, take, fixes);
                     return;
@@ -1663,7 +1726,9 @@ impl App {
             return;
         }
         unsafe { KillTimer(self.main, TIMER_PASTE) };
-        let PendingPaste { text, lang, pt_share, take, fixes, .. } = self.paste.take().unwrap();
+        let PendingPaste { text, lang, pt_share, mut take, fixes, .. } = self.paste.take().unwrap();
+        take.timing.keys_up = take.timing.ms();
+        let (timing, spoke_ms) = (take.timing.clone(), take.spoke_ms);
         // A trailing pause ("...") ends on "." but leaves the sentence open.
         let (text, open, dot) = crate::carry::finish(&text);
         let window = unsafe { GetForegroundWindow() } as isize;
@@ -1745,6 +1810,7 @@ impl App {
                 }
             }
         }
+        timing.save(spoke_ms);
         self.watch_for_fixes(text);
         self.update_tray(None);
     }
@@ -2410,6 +2476,46 @@ mod tests {
         }
     }
 
+    /// Recordings written while they go on, through the real engine thread:
+    /// thrown away, the language changed halfway, two in a row. Needs
+    /// SUSSURRO_TEST_WAV=<English clip.wav> and the model.
+    #[test]
+    #[ignore]
+    fn live_recordings_are_answered() {
+        let Ok(wav) = std::env::var("SUSSURRO_TEST_WAV") else { return };
+        let (pcm, _) = audio::read_wav_16k(std::path::Path::new(&wav)).unwrap();
+        let (tx, rx) = channel::<WorkerMsg>();
+        let (ev_tx, ev) = channel::<Event>();
+        let h = std::thread::spawn(move || worker(rx, ev_tx, 0, || None));
+        let live = |lang| {
+            let (feed, audio) = channel();
+            tx.send(WorkerMsg::Live { feed: audio, lang, app: String::new() }).unwrap();
+            for c in pcm.chunks(1_600) {
+                feed.send(audio::Feed::More(c.to_vec())).unwrap();
+            }
+            feed
+        };
+        let end = |feed: Sender<audio::Feed>, lang| {
+            feed.send(audio::Feed::End).unwrap();
+            let rec = audio::Recording { samples_16k: pcm.clone(), error: None };
+            tx.send(WorkerMsg::Audio { rec, lang, app: String::new() }).unwrap();
+        };
+        drop(live(Language::Auto));
+        end(live(Language::Auto), Language::Auto);
+        end(live(Language::Portuguese), Language::English);
+        end(live(Language::English), Language::English);
+        drop(tx);
+        h.join().unwrap();
+        let got: Vec<(String, String)> = ev.try_iter().filter_map(|e| match e {
+            Event::Text { text, lang, .. } => Some((lang, text)),
+            Event::Failed(e) | Event::ModelError(e) => panic!("{e}"),
+            _ => None,
+        }).collect();
+        println!("{got:#?}");
+        assert_eq!(got.len(), 3, "one answer each, none for the one thrown away");
+        assert!(got.iter().all(|g| g.0 == "en" && g.1 == got[0].1 && !g.1.is_empty()));
+    }
+
     /// The real model leaves memory when idle and comes back on the talk key:
     /// SUSSURRO_TEST_WAV=<clip.wav>, needs the model file. Prints the timings.
     #[test]
@@ -2427,7 +2533,7 @@ mod tests {
         let text = |tx: &Sender<WorkerMsg>| {
             let t0 = Instant::now();
             let rec = audio::Recording { samples_16k: pcm.clone(), error: None };
-            tx.send(WorkerMsg::Audio { rec, lang: Language::English, hint: None }).unwrap();
+            tx.send(WorkerMsg::Audio { rec, lang: Language::English, app: String::new() }).unwrap();
             let mut loads = 0;
             loop {
                 match ev.recv_timeout(Duration::from_secs(60)).expect("an answer") {
