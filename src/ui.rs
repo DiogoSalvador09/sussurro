@@ -932,6 +932,13 @@ impl Hub {
         self.show(page);
     }
 
+    /// Opens the update log ("What's new"), which lives in Settings, from any page.
+    fn open_whats_new(&mut self) {
+        self.go(Page::Settings);
+        self.whats_new = true;
+        self.page_at = Instant::now();
+    }
+
     /// Opens a page without touching Back/Forward.
     fn show(&mut self, page: Page) {
         self.whats_new = false;
@@ -2870,8 +2877,7 @@ impl Hub {
                 self.check_for_updates();
             }
             if log {
-                self.whats_new = true;
-                self.page_at = Instant::now();
+                self.open_whats_new();
             }
             let mut site = false;
             setting_row(ui, &p, false, t("Source code"), t("Free and open source under the MIT license."), "", |ui| {
@@ -3555,11 +3561,14 @@ impl Hub {
                 self.go(page);
             }
         }
+        let mut log = false;
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_space(6.0);
                 ui.label(RichText::new(tf!("Version {v}", v = update::current())).font(body(12.0)).color(p.muted));
+                log = text_button_ex(ui, &p, t("What's new"), p.ink, 12.0, true).clicked();
             });
             if !self.engine_running {
                 ui.horizontal(|ui| {
@@ -3568,6 +3577,9 @@ impl Hub {
                 });
             }
         });
+        if log {
+            self.open_whats_new();
+        }
     }
 
     /// Opening ("Zoom"): the contents grow from 96% to full size around the
